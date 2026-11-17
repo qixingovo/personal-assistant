@@ -1,0 +1,57 @@
+node_modules/
+dist/
+*.tsbuildinfo
+.vitest/
+coverage/
+.DS_Store
+*.log
+.env
+.env.local
+# Reverse-engineered samples, personal/runtime data and local tools
+/re/
+/cowork-data/
+/shots/
+/.drawai-cache/
+/.pytest_cache/
+/.demo-run.*
+/tmp-*
+/untitled.drawai
+
+# Local configuration, credentials and signing materials
+.env.*
+!.env.example
+!.env.sample
+**/local.properties
+**/key.properties
+**/keystore.properties
+*.keystore
+*.jks
+*.pem
+*.p12
+*.key
+
+# Build and editor output
+.gradle/
+.kotlin/
+build/
+.idea/
+.vscode/
+__pycache__/
+*.pyc
+*.apk
+*.aab
+*.hprof
+
+# Trial environments and artifacts are local; admit only reviewed synthetic R1 tools
+/trials/*
+!/trials/r1-*.py
+!/trials/run-r1-acceptance.ps1
+/trials/r1-live-replay.py
+# Historical pairing screenshot is malformed and not admitted to the baseline
+/docs/android-pair-screen.png
+# Reviewed synthetic evidence for the current Android baseline
+!/trials/r1-0514-header-test.txt
+!/trials/r1-0514-header-only-test.txt
+!/trials/header-0514-library.png
+!/trials/header-0514-menu.png
+!/trials/header-0514-diary.png

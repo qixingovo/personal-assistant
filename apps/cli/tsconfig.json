@@ -1,0 +1,23 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "rootDir": "src",
+    "outDir": "dist",
+    "tsBuildInfoFile": "dist/.tsbuildinfo",
+    "types": ["node"]
+  },
+  "include": ["src/**/*.ts"],
+  "references": [
+    { "path": "../../packages/contract" },
+    { "path": "../../packages/db" },
+    { "path": "../../packages/llm" },
+    { "path": "../../packages/planner" },
+    { "path": "../../packages/agent" },
+    { "path": "../../packages/memory" },
+    { "path": "../../packages/tools" },
+    { "path": "../../packages/connectors" },
+    { "path": "../../packages/scheduler" },
+    { "path": "../../packages/brief" },
+    { "path": "../../packages/server" }
+  ]
+}

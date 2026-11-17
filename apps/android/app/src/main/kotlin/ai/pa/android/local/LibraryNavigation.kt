@@ -1,0 +1,98 @@
+package ai.pa.android.local
+
+/** Display-only metadata. Paths remain the identity; no file is moved or rewritten. */
+internal data class LibrarySource(
+    val path: String,
+    val size: Long,
+    val content: String = "",
+    val todoTitle: String = ""
+)
+
+internal data class LibraryDocument(
+    val path: String,
+    val title: String,
+    val summary: String,
+    val size: Long,
+    val isIndex: Boolean,
+    val categoryId: String?
+)
+
+internal data class LibraryCategory(val id: String, val title: String, val description: String)
+internal data class LibraryCategoryCard(val category: LibraryCategory, val count: Int)
+internal data class LibraryFolder(val path: String, val title: String, val count: Int)
+internal data class LibraryFolderContents(
+    val folders: List<LibraryFolder>,
+    val documents: List<LibraryDocument>,
+    val descriptions: List<LibraryDocument>
+)
+
+internal val libraryCategories = listOf(
+    LibraryCategory("profile", "个人资料", "你明确记录的个人事实与偏好"),
+    LibraryCategory("life", "生活", "生活记录与日常资料"),
+    LibraryCategory("learning", "学习", "学习笔记与知识整理"),
+    LibraryCategory("projects", "项目", "项目资料与工作记录"),
+    LibraryCategory("todo", "待办", "事项原文与完成状态")
+)
+
+internal fun libraryCategoryId(path: String): String? {
+    val root = path.substringBefore('/')
+    return libraryCategories.firstOrNull { it.id == root || "${it.id}.md" == path }?.id
+}
+
+internal fun libraryDocument(source: LibrarySource): LibraryDocument {
+    // Metadata uses a bounded prefix only. The editor always reads the full original from the store.
+    val lines = source.content.take(8192).replace("\r\n", "\n").lineSequence().toList()
+    var frontMatter = lines.firstOrNull()?.trim() == "---"
+    var fence: String? = null
+    val body = mutableListOf<String>()
+    lines.forEachIndexed { index, raw ->
+        val line = raw.trim()
+        when {
+            index == 0 && frontMatter -> Unit
+            frontMatter -> if(line == "---" || line == "...") frontMatter = false
+            line.startsWith("```") || line.startsWith("~~~") -> {
+                val marker = line.take(3)
+                if(fence == null) fence = marker else if(fence == marker) fence = null
+            }
+            fence == null -> body.add(line)
+        }
+    }
+    val headingPattern = Regex("^#{1,6}\\s+(.+?)(?:\\s+#+)?$")
+    val heading = body.indices.firstNotNullOfOrNull { index ->
+        headingPattern.matchEntire(body[index])?.groupValues?.get(1)?.trim()
+            ?: body[index].takeIf { it.isNotBlank() && index < body.lastIndex && Regex("^(=+|-+)\\s*$").matches(body[index + 1]) }
+    }
+    val fileName = source.path.substringAfterLast('/')
+    val stem = fileName.substringBeforeLast('.', fileName)
+    val uuid = Regex("[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+    val title = source.todoTitle.trim().ifBlank { heading.orEmpty() }.ifBlank {
+        if(uuid.matches(stem)) "未命名文档" else stem
+    }.replace(Regex("[\\r\\n]+"), " ").take(160)
+    val summary = body.asSequence().filter { line ->
+        line.isNotBlank() && !headingPattern.matches(line) && line != heading &&
+            !Regex("^(=+|-+)\\s*$").matches(line) && !line.startsWith("<!--")
+    }.take(3).joinToString(" ").take(180)
+    return LibraryDocument(source.path, title, summary, source.size,
+        fileName.equals("index.md", true) || fileName.equals("readme.md", true), libraryCategoryId(source.path))
+}
+
+internal fun libraryCategoryCards(documents: List<LibraryDocument>): List<LibraryCategoryCard> =
+    libraryCategories.map { category -> LibraryCategoryCard(category, documents.count { it.categoryId == category.id && !it.isIndex }) }
+
+/** Immediate children only; counts include all descendant content documents, excluding indexes. */
+internal fun libraryFolderContents(documents: List<LibraryDocument>, folder: String): LibraryFolderContents {
+    val prefix = if(folder.isBlank()) "" else "${folder.trimEnd('/')}/"
+    val descendants = documents.filter { it.path.startsWith(prefix) }
+    val childPaths = descendants.mapNotNull { document ->
+        val relative = document.path.removePrefix(prefix)
+        if('/' in relative) prefix + relative.substringBefore('/') else null
+    }.distinct().sorted()
+    val folders = childPaths.map { path -> LibraryFolder(path,
+        if(path == "todo/active") "当前事项" else path.substringAfterLast('/'),
+        documents.count { it.path.startsWith("$path/") && !it.isIndex }) }
+    val direct = descendants.filter { '/' !in it.path.removePrefix(prefix) }
+    // Legacy root-level category documents remain visible without migration.
+    val legacy = if(libraryCategories.any { it.id == folder }) documents.filter { it.path == "$folder.md" } else emptyList()
+    return LibraryFolderContents(folders, (direct + legacy).filterNot { it.isIndex }.sortedBy { it.title },
+        direct.filter { it.isIndex }.sortedBy { it.path })
+}

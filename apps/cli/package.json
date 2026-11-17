@@ -1,0 +1,26 @@
+{
+  "name": "@pa/cli",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "test": "vitest run",
+    "typecheck": "tsc -b --pretty",
+    "build": "tsc -b && node -e \"require('node:fs').copyFileSync('src/demo.html','dist/demo.html')\"",
+    "start": "node dist/cli.js serve"
+  },
+  "dependencies": {
+    "@pa/agent": "workspace:*",
+    "@pa/brief": "workspace:*",
+    "@pa/contract": "workspace:*",
+    "@pa/db": "workspace:*",
+    "@pa/llm": "workspace:*",
+    "@pa/memory": "workspace:*",
+    "@pa/planner": "workspace:*",
+    "@pa/server": "workspace:*",
+    "@pa/tools": "workspace:*"
+  }
+}

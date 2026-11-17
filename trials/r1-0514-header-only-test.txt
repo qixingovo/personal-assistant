@@ -1,0 +1,8 @@
+﻿
+ai.pa.android.local.PageHeaderNavigationTest:.
+Test results for R1TestRunner=.
+Time: 25.388
+
+OK (1 test)
+
+

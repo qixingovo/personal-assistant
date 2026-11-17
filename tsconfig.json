@@ -1,0 +1,18 @@
+{
+  "files": [],
+  "references": [
+    { "path": "packages/contract" },
+    { "path": "packages/db" },
+    { "path": "packages/llm" },
+    { "path": "packages/memory" },
+    { "path": "packages/tools" },
+    { "path": "packages/connectors" },
+    { "path": "packages/planner" },
+    { "path": "packages/agent" },
+    { "path": "packages/scheduler" },
+    { "path": "packages/brief" },
+    { "path": "packages/server" },
+    { "path": "packages/web" },
+    { "path": "apps/cli" }
+  ]
+}

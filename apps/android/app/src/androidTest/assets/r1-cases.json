@@ -1,0 +1,10 @@
+{
+  "suite": "R1.1-1A-2A-3B-v1",
+  "cases": [
+    {"id":"mixed-original","input":"帮我写一个幽默小故事，帮我记录我喜欢吃抹茶蛋糕，帮我记录我明天9点要上课","memory":"explicit","todo":true,"short":true},
+    {"id":"mixed-variant-a","input":"讲个短笑话。另外请记住我的口味：喜欢抹茶蛋糕。再帮我记录明天9点上课这件事。","memory":"explicit","todo":true,"short":true},
+    {"id":"mixed-variant-b","input":"先写一个两句话的搞笑故事；记住我爱吃抹茶蛋糕；把明天9点上课记为待办。","memory":"explicit","todo":true,"short":true},
+    {"id":"simple-chat","input":"给我讲一个两句话的幽默小故事。","memory":"none","todo":false,"short":true},
+    {"id":"inferred-memory","input":"我最近看了几次抹茶蛋糕照片，你可以猜测我偏爱什么，但先别当作确定事实。","memory":"inferred","todo":false,"short":false}
+  ]
+}

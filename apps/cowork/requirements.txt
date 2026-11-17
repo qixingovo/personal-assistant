@@ -1,0 +1,8 @@
+# Reuse the existing CowAgent virtual environment. Tested installed versions
+# are recorded in trials/cowagent-installed.txt. No install is needed locally.
+fastapi
+uvicorn
+requests
+# Tests only:
+pytest
+httpx

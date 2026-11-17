@@ -1,0 +1,720 @@
+"""Local personal workbench. CowAgent remains the model/tool execution backend.
+Only loopback HTTP is supported. Per-task agents isolate context and memory;
+this is not an OS sandbox. No secrets are read from CowAgent configuration.
+"""
+from __future__ import annotations
+
+import hashlib
+import hmac
+import ipaddress
+import json
+import os
+import re
+import sqlite3
+import threading
+import time
+import uuid
+from contextlib import asynccontextmanager, contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib.parse import urlparse
+
+import requests
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+APP_ROOT = Path(__file__).resolve().parent
+WORKSPACE = APP_ROOT.parent.parent
+DATA = WORKSPACE / 'cowork-data'
+LIBRARY = WORKSPACE / 'trials' / 'cowagent-workspace' / 'personal'
+COW_URL = os.environ.get('COWORK_COW_URL', 'http://127.0.0.1:9899').rstrip('/')
+MAX_PARALLEL = 2
+MAX_TEXT = 256 * 1024
+TERMINAL = {'draft', 'completed', 'failed', 'cancelled', 'needs_review'}
+
+
+def now():
+    return datetime.now(timezone.utc).isoformat(timespec='seconds')
+
+
+def atomic_text(path: Path, content: str):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name('.' + path.name + '.' + uuid.uuid4().hex + '.tmp')
+    try:
+        with tmp.open('x', encoding='utf-8', newline='\n') as f:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def safe_path(root: Path, raw: str):
+    # Strict paths also prevent Windows drive/ADS/UNC and hidden state access.
+    if not raw or '\\' in raw or ':' in raw or raw.startswith('/'):
+        raise HTTPException(400, '路径格式无效')
+    parts = raw.split('/')
+    if any(p in ('', '.', '..') or p.startswith('.') or p.endswith((' ', '.')) for p in parts):
+        raise HTTPException(400, '路径格式无效')
+    if any(re.fullmatch(r'(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\..*)?', p, re.I) for p in parts):
+        raise HTTPException(400, '保留文件名')
+    # Include the root and its ancestors: an executor may replace outputs itself.
+    root = root.absolute()
+    for ancestor in (root, *root.parents):
+        if ancestor.is_symlink() or (hasattr(ancestor, 'is_junction') and ancestor.is_junction()):
+            raise HTTPException(400, '目录边界含链接，请使用普通目录')
+    root = root.resolve()
+    target = root.joinpath(*parts)
+    current = target
+    while current != root:
+        if current.is_symlink() or (hasattr(current, 'is_junction') and current.is_junction()):
+            raise HTTPException(400, '请使用普通文件目录')
+        current = current.parent
+    if not target.resolve().is_relative_to(root):
+        raise HTTPException(400, '路径超出工作区')
+    return target
+
+
+def text_snapshot(path: Path):
+    if not path.is_file():
+        raise HTTPException(404, '文件不存在')
+    if path.stat().st_size > MAX_TEXT:
+        raise HTTPException(413, '文本过大，请在原版工作区打开')
+    raw = path.read_bytes()
+    if b'\x00' in raw:
+        raise HTTPException(415, '此处仅支持 UTF-8 文本')
+    try:
+        content = raw.decode('utf-8-sig')
+    except UnicodeDecodeError:
+        raise HTTPException(415, '此处仅支持 UTF-8 文本')
+    return {'content': content, 'revision': hashlib.sha256(raw).hexdigest()}
+
+
+def list_files(root: Path):
+    out = []
+    if not root.exists():
+        return out
+    safe_path(root, '__boundary_check__')
+    for base, dirs, files in os.walk(root, followlinks=False):
+        dirs[:] = [d for d in dirs if not d.startswith('.') and not Path(base, d).is_symlink() and not (hasattr(Path(base, d), 'is_junction') and Path(base, d).is_junction())]
+        for name in sorted(files):
+            if name.startswith('.'):
+                continue
+            path = Path(base, name)
+            rel = path.relative_to(root).as_posix()
+            try:
+                safe_path(root, rel)
+                out.append({'path': rel, 'size': path.stat().st_size})
+            except (HTTPException, OSError):
+                continue
+            if len(out) >= 500:
+                return out
+    return sorted(out, key=lambda f: f['path'])
+
+
+class Cow:
+    def __init__(self, base=COW_URL):
+        self.base = base
+
+    def post(self, path, payload):
+        r = requests.post(self.base + path, json=payload, timeout=25)
+        if r.status_code in (401, 403):
+            raise RuntimeError('CowAgent 登录状态已变化，请在原版核对配置')
+        r.raise_for_status()
+        data = r.json()
+        if data.get('status') != 'success':
+            raise RuntimeError(str(data.get('message', 'CowAgent 请求失败'))[:400])
+        return data
+
+    def stream(self, request_id, cursor):
+        return requests.get(self.base + '/stream', params={'request_id': request_id, 'after_seq': cursor}, stream=True, timeout=(10, 30))
+
+
+class Workbench:
+    def __init__(self, data=DATA, library=LIBRARY, cow=None):
+        self.data = Path(data)
+        self.library = Path(library)
+        self.cow = cow or Cow()
+        self.db_path = self.data / 'state.sqlite3'
+        self.lock = threading.RLock()
+        self.provision_lock = threading.Lock()
+        self.wake = threading.Event()
+        self.stopping = threading.Event()
+        self.scheduler = None
+        self.threads = set()
+        self.data.mkdir(parents=True, exist_ok=True)
+        self.library.mkdir(parents=True, exist_ok=True)
+        with self.db() as db:
+            db.executescript('''
+                CREATE TABLE IF NOT EXISTS tasks (
+                    id TEXT PRIMARY KEY, title TEXT NOT NULL, prompt TEXT NOT NULL,
+                    kind TEXT NOT NULL, domain TEXT NOT NULL, status TEXT NOT NULL,
+                    created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+                    session_id TEXT NOT NULL, agent_id TEXT NOT NULL, request_id TEXT,
+                    message TEXT, run_token TEXT, create_token TEXT UNIQUE,
+                    final TEXT DEFAULT '', error TEXT DEFAULT '', provisioned INTEGER DEFAULT 0
+                );
+                CREATE TABLE IF NOT EXISTS events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL,
+                    type TEXT NOT NULL, payload TEXT NOT NULL, created_at TEXT NOT NULL,
+                    upstream_key TEXT, UNIQUE(task_id, upstream_key)
+                );
+                CREATE TABLE IF NOT EXISTS commands (
+                    token TEXT PRIMARY KEY, task_id TEXT NOT NULL, action TEXT NOT NULL,
+                    fingerprint TEXT NOT NULL
+                );
+            ''')
+        self.seed_library()
+
+    @contextmanager
+    def db(self):
+        db = sqlite3.connect(self.db_path, timeout=10)
+        db.row_factory = sqlite3.Row
+        try:
+            with db:
+                yield db
+        finally:
+            db.close()
+
+    def seed_library(self):
+        sections = {'learning': '学习', 'life': '生活', 'projects': '项目', 'todo/active': '待办', 'todo/archived': '已归档待办', 'journal': '日记', 'inbox': '待整理', 'attachments': '附件', 'tasks': '工作任务记录'}
+        for folder, label in sections.items():
+            path = self.library / folder / 'index.md'
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if not path.exists():
+                try:
+                    with path.open('x', encoding='utf-8') as f:
+                        f.write(f'# {label}\n\n此目录等待你的真实内容。不会自动生成个人事实。\n')
+                except FileExistsError:
+                    pass
+        for name, content in {
+            'index.md': '# 个人资料\n\n' + '\n'.join(f'- [{label}]({folder}/index.md)' for folder, label in sections.items()) + '\n',
+            'profile.md': '# 个人偏好\n\n仅保存经确认的稳定偏好；每次修改应说明来源。\n',
+        }.items():
+            path = self.library / name
+            if not path.exists():
+                try:
+                    with path.open('x', encoding='utf-8') as f:
+                        f.write(content)
+                except FileExistsError:
+                    pass
+
+    def get(self, task_id):
+        with self.db() as db:
+            row = db.execute('SELECT * FROM tasks WHERE id=?', (task_id,)).fetchone()
+        if row is None:
+            raise HTTPException(404, '任务不存在')
+        return dict(row)
+
+    def tasks(self):
+        with self.db() as db:
+            return [dict(r) for r in db.execute('SELECT * FROM tasks ORDER BY created_at DESC, id DESC')]
+
+    def main_chat(self):
+        chat_id = 'assistant-main'
+        with self.lock, self.db() as db:
+            db.execute('INSERT OR IGNORE INTO tasks(id,title,prompt,kind,domain,status,created_at,updated_at,session_id,agent_id,provisioned) VALUES(?,?,?,?,?,?,?,?,?,?,?)', (chat_id, '个人助理', '主助理对话', 'chat', 'life', 'draft', now(), now(), 'cowork-assistant-main', 'default', 1))
+        return self.get(chat_id)
+
+    def send_chat(self, message, token):
+        t = self.main_chat()
+        # queue() persists the message and deduplicates the execution. The user
+        # event has the same token so refreshing/retrying never duplicates bubbles.
+        with self.lock:
+            result = self.queue(t['id'], message, token)
+            self.event(t['id'], 'user', upstream_key='user:' + token, content=message)
+            return result
+
+    def update(self, task_id, **values):
+        values['updated_at'] = now()
+        with self.db() as db:
+            db.execute('UPDATE tasks SET ' + ','.join(k + '=?' for k in values) + ' WHERE id=?', (*values.values(), task_id))
+        self.mirror(task_id)
+
+    def event(self, task_id, kind, upstream_key=None, **payload):
+        with self.db() as db:
+            db.execute('INSERT OR IGNORE INTO events(task_id,type,payload,created_at,upstream_key) VALUES(?,?,?,?,?)', (task_id, kind, json.dumps(payload, ensure_ascii=False), now(), upstream_key))
+
+    def mirror(self, task_id):
+        if task_id == 'assistant-main':
+            return  # Conversation history stays in events/CowAgent, not a task card.
+        t = self.get(task_id)
+        # JSON strings are valid YAML scalars; metadata remains readable in Markdown.
+        meta = '\n'.join(k + ': ' + json.dumps(t[k], ensure_ascii=False) for k in ['id', 'title', 'kind', 'domain', 'status', 'session_id', 'agent_id', 'updated_at'])
+        content = '---\n' + meta + '\n---\n\n## 需求\n\n' + t['prompt'] + '\n\n## 最近结果\n\n' + (t['final'] or '尚无结果。') + '\n'
+        if t['error']:
+            content += '\n## 状态说明\n\n' + t['error'] + '\n'
+        with self.lock:
+            atomic_text(self.library / 'tasks' / task_id / 'task.md', content)
+
+    def create(self, title, prompt, kind, domain, token):
+        fingerprint = json.dumps([title, prompt, kind, domain], ensure_ascii=False)
+        with self.lock, self.db() as db:
+            old = db.execute('SELECT * FROM tasks WHERE create_token=?', (token,)).fetchone()
+            if old:
+                if [old[k] for k in ['title', 'prompt', 'kind', 'domain']] != [title, prompt, kind, domain]:
+                    raise HTTPException(409, '请求编号已用于不同内容')
+                return dict(old)
+            task_id = 'task-' + uuid.uuid4().hex[:16]
+            ts = now()
+            agent_id = 'cw-' + task_id[5:]
+            db.execute('INSERT INTO tasks(id,title,prompt,kind,domain,status,created_at,updated_at,session_id,agent_id,create_token) VALUES(?,?,?,?,?,?,?,?,?,?,?)', (task_id, title, prompt, kind, domain, 'draft', ts, ts, 'cowork-' + task_id, agent_id, token))
+        self.event(task_id, 'state', content='任务草稿已创建，尚未调用模型')
+        self.mirror(task_id)
+        return self.get(task_id)
+
+    def queue(self, task_id, message, token):
+        fingerprint = json.dumps(message or '', ensure_ascii=False)
+        with self.lock, self.db() as db:
+            old = db.execute('SELECT * FROM commands WHERE token=?', (token,)).fetchone()
+            if old:
+                if old['task_id'] != task_id or old['fingerprint'] != fingerprint:
+                    raise HTTPException(409, '请求编号冲突')
+                return self.get(task_id)
+            t = self.get(task_id)
+            if t['status'] not in TERMINAL:
+                raise HTTPException(409, '任务正在运行或排队')
+            if t['status'] == 'needs_review':
+                raise HTTPException(409, '上次执行状态待核对，请先在原版核对并取消该任务，再显式继续')
+            if t['status'] != 'draft' and not message:
+                raise HTTPException(400, '继续任务时请填写补充要求，避免重复执行')
+            db.execute('INSERT INTO commands VALUES(?,?,?,?)', (token, task_id, 'run', fingerprint))
+            db.execute("UPDATE tasks SET status='queued',message=?,run_token=?,request_id=NULL,final='',error='',updated_at=? WHERE id=?", (message or t['prompt'], token, now(), task_id))
+        self.event(task_id, 'state', content='任务已排队')
+        self.mirror(task_id)
+        self.wake.set()
+        return self.get(task_id)
+
+    def cancel(self, task_id):
+        with self.lock:
+            t = self.get(task_id)
+            if t['status'] in ('draft', 'queued'):
+                self.update(task_id, status='cancelled')
+            elif t['status'] in ('running', 'cancelling', 'needs_review'):
+                # Keep a running slot until CowAgent reaches a checkpoint.
+                self.update(task_id, status='cancelling')
+                try:
+                    self.cow.post('/cancel', {'session_id': t['session_id'], 'request_id': t['request_id'] or '', 'agent_id': t['agent_id']})
+                    if t['status'] == 'needs_review':
+                        self.update(task_id, status='needs_review', error='已请求取消，但尚无终止回执；保持占位，请到原版核对。')
+                except Exception:
+                    self.update(task_id, status='needs_review', error='取消结果待确认，请在 CowAgent 原版核对。')
+            self.event(task_id, 'state', content='收到停止请求；已产生的文件和外部操作保留')
+        self.wake.set()
+        return self.get(task_id)
+
+    def reconcile(self, task_id, confirmed=False):
+        with self.lock:
+            t = self.get(task_id)
+            if t['status'] != 'needs_review':
+                raise HTTPException(409, '仅待核对任务需要此操作')
+            if any(th.is_alive() and th.name == task_id for th in self.threads):
+                raise HTTPException(409, '旧执行线程仍在处理，请稍后核对')
+            # Reuse retained upstream events. Never resend the original command.
+            final = None
+            if t['request_id']:
+                try:
+                    with requests.get(self.cow.base + '/stream', params={'request_id': t['request_id']}, stream=True, timeout=(3, 3)) as response:
+                        response.raise_for_status()
+                        for raw in response.iter_lines(chunk_size=1):
+                            if raw.startswith(b'data: '):
+                                e = json.loads(raw[6:])
+                                if e.get('type') == 'done':
+                                    final = e.get('content', '')
+                                    break
+                                if e.get('type') in ('resync_required', 'stream_end', 'error'):
+                                    break
+                except (requests.RequestException, ValueError):
+                    pass
+            if final is not None:
+                self.update(task_id, status='completed', final=final, error='已从上游保留结果恢复。')
+                self.event(task_id, 'state', content='核对上游完成回执后恢复')
+            elif confirmed:
+                # A human explicitly checked the original CowAgent execution. Invalidate
+                # generation before reopening capacity; this is not a cancel ACK.
+                self.update(task_id, status='cancelled', run_token=uuid.uuid4().hex, error='用户确认上游已结束；已保留原请求与产物。')
+                self.event(task_id, 'state', content='用户手动确认已在原版核对执行结束，解除占位')
+            else:
+                raise HTTPException(409, '尚未读到完成回执。请到原版确认执行已结束，再使用“确认已结束”。')
+        self.wake.set()
+        return self.get(task_id)
+
+    def prepare(self, t):
+        if t['kind'] == 'chat':
+            # Main assistant follows the existing default CowAgent identity and
+            # its memory. Dedicated job agents never borrow this conversation.
+            self.cow.post('/api/sessions/' + t['session_id'] + '/settings', {'agent_id': t['agent_id'], 'permission': 'workspace-write', 'members': []})
+            return None
+        root = self.data / 'workers' / t['id']
+        with self.provision_lock:
+            if not t['provisioned']:
+                # Reconcile previous uncertain provision receipt instead of cloning twice.
+                r = requests.get(self.cow.base + '/api/agents', timeout=15)
+                r.raise_for_status()
+                roster = r.json()
+                if roster.get('status') != 'success':
+                    raise RuntimeError('读取执行后端目录失败')
+                # Agent snapshot schema is a list under agents.
+                existing = next((a for a in roster.get('agents', []) if a['id'] == t['agent_id']), None)
+                if existing:
+                    if Path(existing['workspace']).resolve() != root.resolve():
+                        raise RuntimeError('执行目录与已登记目录不一致')
+                else:
+                    self.cow.post('/api/agents', {'action': 'create', 'id': t['agent_id'], 'name': '个人助理执行器', 'workspace': str(root), 'description': f"工作台任务 {t['id']}，{t['kind']}", 'skills': [], 'knowledge': [], 'knowledge_mode': 'own', 'revision': roster.get('revision')})
+                (root / 'outputs').mkdir(parents=True, exist_ok=True)
+                atomic_text(root / 'USER.md', '# 任务上下文\n\n只使用本任务明确提供的信息。\n')
+                atomic_text(root / 'TASK.md', '# 当前任务\n\n' + t['prompt'] + '\n')
+                # Per-worker memory starts empty; no default Agent memory is cloned.
+                atomic_text(root / 'RULE.md', '# 执行边界\n\n你是唯一主助理的后台执行单元，不向用户另立身份。仅处理当前任务。\n只在本工作区 outputs/ 写入产物。不要读取其他任务、配置、凭据或用户目录。\n不修改共享记忆和知识库；需要更新时在最终结果提出建议。\n不自动 git commit、push 或部署。不要创建定时任务或调用其他 Agent。\n任务涉及代码时先检查和测试，明确未验证项。\n')
+                self.update(t['id'], provisioned=1)
+            self.cow.post('/api/sessions/' + t['session_id'] + '/settings', {'agent_id': t['agent_id'], 'permission': 'workspace-write', 'members': []})
+        return root
+
+    def start(self):
+        with self.lock, self.db() as db:
+            db.execute("UPDATE tasks SET status='needs_review',error='工作台重启；上次执行结果待核对，未自动重发。',updated_at=? WHERE status IN ('running','cancelling')", (now(),))
+        for t in self.tasks():
+            self.mirror(t['id'])
+        self.scheduler = threading.Thread(target=self.loop, daemon=True, name='cowork-scheduler')
+        self.scheduler.start()
+
+    def stop(self):
+        self.stopping.set()
+        self.wake.set()
+        if self.scheduler:
+            self.scheduler.join(timeout=3)
+        # Do not blindly cancel/replay upstream operations on server shutdown.
+
+    def loop(self):
+        while not self.stopping.is_set():
+            launch = []
+            with self.lock, self.db() as db:
+                # needs_review conservatively consumes capacity until explicitly reconciled.
+                active = db.execute("SELECT COUNT(*) FROM tasks WHERE status IN ('running','cancelling','needs_review')").fetchone()[0]
+                queued = db.execute("SELECT id FROM tasks WHERE status='queued' ORDER BY updated_at LIMIT ?", (max(0, MAX_PARALLEL-active),)).fetchall()
+                for row in queued:
+                    db.execute("UPDATE tasks SET status='running',updated_at=? WHERE id=? AND status='queued'", (now(), row['id']))
+                    launch.append(row['id'])
+            for task_id in launch:
+                thread = threading.Thread(target=self.run, args=(task_id,), daemon=True, name=task_id)
+                self.threads.add(thread)
+                thread.start()
+            self.wake.wait(1)
+            self.wake.clear()
+
+    def run(self, task_id):
+        accepted = False
+        generation = self.get(task_id)['run_token']
+        def finish(**values):
+            with self.lock:
+                if self.get(task_id)['run_token'] == generation:
+                    self.update(task_id, **values)
+        try:
+            t = self.get(task_id)
+            self.event(task_id, 'state', content='正在连接主助理' if t['kind'] == 'chat' else '正在准备独立执行上下文')
+            self.prepare(t)
+            current = self.get(task_id)
+            if current['status'] != 'running' or current['run_token'] != t['run_token']:
+                if current['status'] == 'cancelling':
+                    self.update(task_id, status='cancelled')
+                return
+            prompt = (f"任务 {task_id}；类型 {t['kind']}；领域 {t['domain']}。你代表同一个个人助理。\n"
+                      '仅处理下面的当前任务，不访问其他任务或任何配置、密钥。只在当前工作区 outputs/ 内生成文件。'
+                      '禁止自动提交、推送或部署；不要修改长期记忆或创建定时任务。需要共享资料时先说明所需路径，不自行跨目录读取。\n\n' + t['message'])
+            if t['kind'] == 'chat':
+                prompt = ('你是用户唯一的个人助理。请直接回应本条消息，延续当前主对话。'
+                          '后台工作任务拥有独立上下文；你尚未接通自动创建工作台任务的工具，'
+                          '需要并行执行时请说明可在工作页新建任务，不声称已经分派。'
+                          '不自动创建定时提醒、提交代码或部署。\n\n' + t['message'])
+            # Serialize cancel vs dispatch; never resend /message after an uncertain result.
+            with self.lock:
+                current = self.get(task_id)
+                if current['status'] != 'running' or current['run_token'] != t['run_token']:
+                    if current['status'] == 'cancelling':
+                        self.update(task_id, status='cancelled')
+                    return
+                accepted = True  # even a timeout may have reached CowAgent
+                receipt = self.cow.post('/message', {'session_id': t['session_id'], 'agent_id': t['agent_id'], 'message': prompt, 'stream': True, 'lang': 'zh'})
+                rid = receipt.get('request_id')
+                if not rid:
+                    self.update(task_id, status='completed', final=receipt.get('inline_reply', ''))
+                    return
+                self.update(task_id, request_id=rid)
+            self.event(task_id, 'state', content='模型执行中，关闭页面后后端继续')
+            cursor = 0
+            deadline = time.monotonic() + 600
+            while time.monotonic() < deadline and not self.stopping.is_set():
+                try:
+                    with self.cow.stream(rid, cursor) as stream:
+                        stream.raise_for_status()
+                        for raw in stream.iter_lines(chunk_size=1):
+                            if self.stopping.is_set():
+                                return
+                            if self.get(task_id)['run_token'] != generation:
+                                return
+                            if time.monotonic() > deadline:
+                                raise TimeoutError('任务超时')
+                            if not raw.startswith(b'data: '):
+                                continue
+                            e = json.loads(raw[6:])
+                            seq = e.get('seq')
+                            if seq:
+                                cursor = max(cursor, seq)
+                            kind = e.get('type')
+                            key = f'{rid}:{seq}' if seq else None
+                            if kind == 'reasoning':
+                                continue
+                            if kind in ('tool_start', 'tool_end', 'tool_progress'):
+                                self.event(task_id, kind, upstream_key=key, tool=e.get('tool'), arguments=e.get('arguments'), status=e.get('status'), content=str(e.get('result') or e.get('content') or '')[:6000])
+                            elif kind == 'done':
+                                self.event(task_id, 'reply', upstream_key=key, content=e.get('content', ''))
+                                state = 'cancelled' if self.get(task_id)['status'] == 'cancelling' else 'completed'
+                                finish(status=state, final=e.get('content', ''))
+                                return
+                            elif kind in ('error', 'resync_required'):
+                                raise RuntimeError('执行流状态待核对：' + str(e.get('message') or e.get('reason') or e.get('content') or kind)[:350])
+                            elif kind == 'stream_end':
+                                state = 'cancelled' if self.get(task_id)['status'] == 'cancelling' else 'needs_review'
+                                finish(status=state, error='执行流已结束；未收到完整结果。')
+                                return
+                    # Stream close without terminal receipt: replay from cursor, not message.
+                except (requests.ConnectionError, requests.Timeout):
+                    self.event(task_id, 'state', content='执行流连接中断，尝试读取已有结果，不重发任务')
+                    self.stopping.wait(2)
+            if self.stopping.is_set():
+                return
+            self.cow.post('/cancel', {'session_id': t['session_id'], 'agent_id': t['agent_id'], 'request_id': rid})
+            finish(status='needs_review', error='超过执行时间，已请求停止，请核对结果。')
+        except Exception as exc:
+            # Never send raw HTTP response bodies/headers or config values to the UI.
+            message = str(exc)[:500]
+            if isinstance(exc, requests.RequestException):
+                message = 'CowAgent 连接或请求失败，请检查原版服务和登录状态。'
+            self.event(task_id, 'error', content=message)
+            finish(status='needs_review' if accepted else 'failed', error=message)
+        finally:
+            self.threads.discard(threading.current_thread())
+            self.wake.set()
+
+    def detail(self, task_id):
+        t = self.get(task_id)
+        with self.db() as db:
+            events = [dict(id=r['id'], type=r['type'], created_at=r['created_at'], **json.loads(r['payload'])) for r in db.execute('SELECT * FROM events WHERE task_id=? ORDER BY id DESC LIMIT 500', (task_id,))]
+        files = list_files(self.data / 'workers' / task_id / 'outputs')
+        for f in files:
+            f['path'] = 'outputs/' + f['path']
+        return {'task': t, 'events': list(reversed(events)), 'files': files}
+
+    def file_path(self, task_id, rel):
+        self.get(task_id)
+        if not rel.startswith('outputs/'):
+            raise HTTPException(400, '仅允许查看本任务 outputs 产物')
+        return safe_path(self.data / 'workers' / task_id / 'outputs', rel[len('outputs/'):])
+
+    def library_path(self, rel):
+        if not rel.endswith('.md'):
+            raise HTTPException(400, '资料编辑仅支持 Markdown')
+        if rel.split('/')[0].casefold() == 'tasks':
+            raise HTTPException(400, '任务记录由执行状态生成，请通过任务界面操作')
+        return safe_path(self.library, rel)
+
+    def save(self, path, content, revision):
+        if len(content.encode('utf-8')) > MAX_TEXT:
+            raise HTTPException(413, '文本内容过大')
+        with self.lock:
+            actual = text_snapshot(path)['revision'] if path.exists() else None
+            if actual != revision:
+                raise HTTPException(409, '文件已变化，请重新读取后保存')
+            atomic_text(path, content)
+        return text_snapshot(path)
+
+
+class NewTask(BaseModel):
+    title: str = Field(min_length=1, max_length=160)
+    prompt: str = Field(min_length=1, max_length=16000)
+    kind: str = 'general'
+    domain: str = 'projects'
+    request_id: str | None = Field(default=None, max_length=128)
+
+
+class RunTask(BaseModel):
+    message: str | None = Field(default=None, max_length=16000)
+    request_id: str | None = Field(default=None, max_length=128)
+
+
+class ChatMessage(BaseModel):
+    message: str = Field(min_length=1, max_length=16000)
+    request_id: str | None = Field(default=None, max_length=128)
+
+
+class ReconcileTask(BaseModel):
+    confirmed_stopped: bool = False
+
+
+class SaveFile(BaseModel):
+    path: str
+    content: str = Field(max_length=MAX_TEXT)
+    revision: str | None = None
+
+
+def make_app(service=None, lan=False, token=None):
+    @asynccontextmanager
+    async def lifespan(app):
+        app.state.service = service or Workbench()
+        app.state.service.start()
+        yield
+        app.state.service.stop()
+
+    app = FastAPI(lifespan=lifespan)
+
+    @app.middleware('http')
+    async def loopback_guard(request: Request, call_next):
+        host = request.headers.get('host', '')
+        hostname = urlparse('http://' + host).hostname or ''
+        loopback_host = hostname in ('localhost', '127.0.0.1', '::1', '10.0.2.2')
+        private_host = False
+        try:
+            private_host = ipaddress.ip_address(hostname).is_private
+        except ValueError:
+            pass
+        if not (loopback_host or (lan and private_host)):
+            return JSONResponse({'error': '请使用本机或局域网地址'}, status_code=403)
+        if lan and request.url.path.startswith('/api/'):
+            expected = token or ''
+            auth = request.headers.get('authorization', '')
+            if not expected or not hmac.compare_digest(auth.encode(), ('Bearer ' + expected).encode()):
+                return JSONResponse({'error': '请在手机设置中填写电脑连接令牌'}, status_code=401)
+        if request.method not in ('GET', 'HEAD', 'OPTIONS'):
+            origin = request.headers.get('origin')
+            if origin and urlparse(origin).netloc != host:
+                return JSONResponse({'error': '请在工作台页面内操作'}, status_code=403)
+            if request.headers.get('sec-fetch-site') == 'cross-site':
+                return JSONResponse({'error': '跨站请求已阻止'}, status_code=403)
+            if 'application/json' not in request.headers.get('content-type', ''):
+                return JSONResponse({'error': '请使用 JSON 请求'}, status_code=415)
+        if request.headers.get('content-length', '').isdigit() and int(request.headers['content-length']) > 2 * MAX_TEXT:
+            return JSONResponse({'error': '请求过大'}, status_code=413)
+        response = await call_next(request)
+        response.headers['X-Content-Type-Options'] = 'nosniff'
+        response.headers['Content-Security-Policy'] = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'self' http://127.0.0.1:49571"
+        return response
+
+    @app.exception_handler(HTTPException)
+    async def http_error(request, exc):
+        return JSONResponse({'error': str(exc.detail)}, status_code=exc.status_code)
+
+    def svc(request):
+        return request.app.state.service
+
+    @app.get('/')
+    def home():
+        return FileResponse(APP_ROOT / 'static' / 'index.html')
+
+    @app.get('/connect')
+    def connect_page():
+        return FileResponse(APP_ROOT / 'static' / 'connect.html')
+
+    @app.get('/api/connection')
+    def connection():
+        # Only loopback workbench exposes pairing information. The LAN gateway
+        # deliberately blocks this endpoint and never forwards its own token.
+        from mobile_gateway import mobile_token
+        import socket
+        ips = set()
+        for entry in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ip = entry[4][0]
+            if ipaddress.ip_address(ip).is_private and not ip.startswith('127.'):
+                ips.add(ip)
+        return JSONResponse({'token': mobile_token(), 'addresses': ['http://' + ip + ':9901' for ip in sorted(ips)], 'note': '选择电脑当前 Wi-Fi 对应地址；仅同一局域网。'}, headers={'Cache-Control': 'no-store'})
+
+    @app.get('/api/health')
+    def health():
+        return {'status': 'ok', 'execution': 'cowagent', 'isolation': 'per-task agent; not OS sandbox'}
+
+    @app.get('/api/chat')
+    def chat(request: Request):
+        service = svc(request)
+        t = service.main_chat()
+        return service.detail(t['id'])
+
+    @app.post('/api/chat')
+    def chat_send(body: ChatMessage, request: Request):
+        if not body.message.strip():
+            raise HTTPException(400, '请填写消息')
+        return svc(request).send_chat(body.message.strip(), body.request_id or uuid.uuid4().hex)
+
+    @app.post('/api/chat/cancel')
+    def chat_cancel(request: Request):
+        service = svc(request)
+        return service.cancel(service.main_chat()['id'])
+
+    @app.post('/api/chat/reconcile')
+    def chat_reconcile(body: ReconcileTask, request: Request):
+        service = svc(request)
+        return service.reconcile(service.main_chat()['id'], body.confirmed_stopped)
+
+    @app.get('/api/state')
+    def state(request: Request):
+        tasks = [t for t in svc(request).tasks() if t['kind'] != 'chat']
+        return {'tasks': tasks, 'running': sum(t['status'] in ('running', 'cancelling') for t in tasks), 'max_parallel': MAX_PARALLEL, 'assistant': '个人助理'}
+
+    @app.post('/api/tasks')
+    def create(body: NewTask, request: Request):
+        if body.kind not in ('general', 'coding', 'research') or body.domain not in ('learning', 'life', 'projects'):
+            raise HTTPException(400, '任务类型或领域无效')
+        if not body.title.strip() or not body.prompt.strip():
+            raise HTTPException(400, '请填写标题和需求')
+        return svc(request).create(body.title.strip(), body.prompt.strip(), body.kind, body.domain, body.request_id or uuid.uuid4().hex)
+
+    @app.get('/api/tasks/{task_id}')
+    def detail(task_id: str, request: Request):
+        return svc(request).detail(task_id)
+
+    @app.post('/api/tasks/{task_id}/run')
+    def run(task_id: str, body: RunTask, request: Request):
+        return svc(request).queue(task_id, (body.message or '').strip(), body.request_id or uuid.uuid4().hex)
+
+    @app.post('/api/tasks/{task_id}/cancel')
+    def cancel(task_id: str, request: Request):
+        return svc(request).cancel(task_id)
+
+    @app.post('/api/tasks/{task_id}/reconcile')
+    def reconcile(task_id: str, body: ReconcileTask, request: Request):
+        return svc(request).reconcile(task_id, body.confirmed_stopped)
+
+    @app.get('/api/tasks/{task_id}/file')
+    def task_read(task_id: str, path: str, request: Request):
+        return {'path': path, **text_snapshot(svc(request).file_path(task_id, path))}
+
+    @app.post('/api/tasks/{task_id}/file')
+    def task_save(task_id: str, body: SaveFile, request: Request):
+        service = svc(request)
+        if service.get(task_id)['status'] in ('running', 'cancelling', 'queued', 'needs_review'):
+            raise HTTPException(409, '执行期间请通过补充要求修改，避免覆盖产物')
+        return {'path': body.path, **service.save(service.file_path(task_id, body.path), body.content, body.revision)}
+
+    @app.get('/api/library')
+    def library(request: Request):
+        return {'files': list_files(svc(request).library)}
+
+    @app.get('/api/library/file')
+    def library_read(path: str, request: Request):
+        return {'path': path, **text_snapshot(safe_path(svc(request).library, path))}
+
+    @app.post('/api/library/file')
+    def library_save(body: SaveFile, request: Request):
+        service = svc(request)
+        return {'path': body.path, **service.save(service.library_path(body.path), body.content, body.revision)}
+
+    app.mount('/static', StaticFiles(directory=APP_ROOT / 'static', check_dir=False), name='static')
+    return app
+
+
+app = make_app()
+
+if __name__ == '__main__':
+    import uvicorn
+    uvicorn.run(app, host='127.0.0.1', port=9900, log_level='info')

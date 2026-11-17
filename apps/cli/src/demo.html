@@ -1,0 +1,720 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>PA · 个人智能体 Demo</title>
+<style>
+  :root {
+    --bg: #0d1117;
+    --panel: #161b22;
+    --panel-2: #1c2128;
+    --border: #30363d;
+    --text: #e6edf3;
+    --dim: #8b949e;
+    --accent: #58a6ff;
+    --green: #3fb950;
+    --orange: #d29922;
+    --red: #f85149;
+    --mono: ui-monospace, "SF Mono", "Cascadia Code", Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    background: var(--bg); color: var(--text);
+    font: 14px/1.6 -apple-system, "Segoe UI", "Noto Sans SC", sans-serif;
+    display: flex; flex-direction: column; overflow: hidden;
+  }
+
+  /* ── 顶栏 ── */
+  header {
+    display: flex; align-items: center; gap: 14px; flex-wrap: wrap;
+    padding: 10px 16px; background: var(--panel);
+    border-bottom: 1px solid var(--border); flex-shrink: 0;
+  }
+  .brand { font-weight: 600; letter-spacing: .3px; }
+  .brand span { color: var(--accent); }
+  .chip {
+    display: inline-flex; align-items: center; gap: 5px;
+    padding: 2px 9px; border-radius: 999px; font-size: 12px;
+    background: var(--panel-2); border: 1px solid var(--border); color: var(--dim);
+  }
+  .chip b { color: var(--text); font-weight: 500; }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--dim); flex-shrink: 0; }
+  .dot.ok { background: var(--green); box-shadow: 0 0 6px var(--green); }
+  .dot.busy { background: var(--orange); animation: pulse 1s infinite; }
+  .dot.bad { background: var(--red); }
+  @keyframes pulse { 50% { opacity: .35; } }
+  .spacer { flex: 1; }
+  button {
+    font: inherit; color: var(--text); background: var(--panel-2);
+    border: 1px solid var(--border); border-radius: 7px;
+    padding: 6px 13px; cursor: pointer; transition: .15s;
+  }
+  button:hover:not(:disabled) { background: #262c36; border-color: #484f58; }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  button.primary { background: #1f6feb; border-color: #1f6feb; }
+  button.primary:hover:not(:disabled) { background: #2b7ef0; }
+
+  /* ── 主体三栏 ── */
+  main { flex: 1; display: grid; grid-template-columns: 1fr 330px; min-height: 0; }
+  @media (max-width: 880px) {
+    main { grid-template-columns: 1fr; grid-template-rows: 1fr auto; }
+    aside { max-height: 42vh; }
+  }
+
+  /* ── 聊天区 ── */
+  .chat { display: flex; flex-direction: column; min-height: 0; min-width: 0; }
+  .log { flex: 1; overflow-y: auto; padding: 20px 20px 8px; display: flex; flex-direction: column; gap: 14px; }
+  .msg { display: flex; gap: 10px; max-width: 780px; }
+  .msg .who {
+    width: 26px; height: 26px; border-radius: 7px; flex-shrink: 0;
+    display: grid; place-items: center; font-size: 12px; font-weight: 600;
+    background: var(--panel-2); border: 1px solid var(--border); color: var(--dim);
+  }
+  .msg.user .who { background: #1f6feb22; border-color: #1f6feb55; color: var(--accent); }
+  .msg.agent .who { background: #3fb95022; border-color: #3fb95055; color: var(--green); }
+  .body { min-width: 0; flex: 1; }
+  .text { white-space: pre-wrap; word-break: break-word; }
+  .text.cursor::after {
+    content: '▍'; color: var(--accent); animation: pulse .8s infinite;
+  }
+
+  /* 任务时间线 */
+  .trace {
+    margin-top: 8px; display: flex; flex-wrap: wrap; gap: 5px;
+    font-family: var(--mono); font-size: 11px;
+  }
+  .trace i {
+    font-style: normal; padding: 1px 7px; border-radius: 5px;
+    background: var(--panel-2); border: 1px solid var(--border); color: var(--dim);
+  }
+  .trace i.on { color: var(--green); border-color: #3fb95066; background: #3fb95014; }
+  .trace i.err { color: var(--red); border-color: #f8514966; background: #f8514914; }
+
+  /* 工具卡 */
+  .tool {
+    margin-top: 8px; padding: 8px 11px; border-radius: 8px;
+    background: var(--panel); border: 1px solid var(--border);
+    font-family: var(--mono); font-size: 12px;
+  }
+  .tool .hdr { display: flex; align-items: center; gap: 7px; color: var(--accent); }
+  .tool .args { color: var(--dim); margin-top: 3px; word-break: break-all; }
+
+  /* 输入区 */
+  .composer { padding: 12px 20px 18px; border-top: 1px solid var(--border); background: var(--panel); }
+  .row { display: flex; gap: 9px; }
+  textarea {
+    flex: 1; resize: none; font: inherit; color: var(--text);
+    background: var(--panel-2); border: 1px solid var(--border);
+    border-radius: 9px; padding: 10px 13px; min-height: 46px; max-height: 150px;
+  }
+  textarea:focus { outline: none; border-color: #1f6feb; }
+  .hint { margin-top: 7px; font-size: 12px; color: var(--dim); display: flex; gap: 12px; flex-wrap: wrap; }
+
+  /* ── 侧栏 ── */
+  aside {
+    border-left: 1px solid var(--border); background: var(--panel);
+    display: flex; flex-direction: column; min-height: 0; overflow-y: auto;
+  }
+  .sec { border-bottom: 1px solid var(--border); padding: 13px 16px; }
+  .sec h3 {
+    margin: 0 0 9px; font-size: 11px; text-transform: uppercase;
+    letter-spacing: .8px; color: var(--dim); font-weight: 600;
+  }
+  .kv { display: flex; justify-content: space-between; gap: 10px; padding: 3px 0; font-size: 13px; }
+  .kv span:first-child { color: var(--dim); }
+  .kv span:last-child { font-family: var(--mono); font-size: 12px; text-align: right; word-break: break-all; }
+
+  .card {
+    padding: 9px 11px; border-radius: 8px; margin-bottom: 7px;
+    background: var(--panel-2); border: 1px solid var(--border);
+  }
+  .card .t { font-size: 13px; font-weight: 500; }
+  .card .m { font-size: 11px; color: var(--dim); font-family: var(--mono); margin-top: 2px; }
+  .card-body { margin-top: 7px; font-size: 12px; line-height: 1.55; }
+  .card-item {
+    display: flex; gap: 6px; padding: 3px 0;
+    color: #c9d1d9; align-items: baseline;
+  }
+  .card-item .who {
+    color: var(--accent); flex: none; font-size: 11px;
+    padding: 0 5px; border-radius: 4px; background: #1f2937;
+  }
+  .card-item .seq {
+    flex: none; width: 15px; height: 15px; border-radius: 50%;
+    background: #1f2937; color: var(--dim); font-size: 10px;
+    display: inline-flex; align-items: center; justify-content: center;
+  }
+  .card .more { font-size: 11px; color: var(--dim); margin-top: 4px; }
+
+  .mem-item {
+    padding: 7px 0; border-bottom: 1px solid #21262d; font-size: 12px;
+  }
+  .mem-item:last-child { border-bottom: none; }
+  .mem-item .p { color: var(--accent); font-family: var(--mono); }
+  .mem-item .rev { color: var(--dim); float: right; font-family: var(--mono); }
+
+  /* 配对遮罩 */
+  .gate {
+    position: fixed; inset: 0; background: #0d1117ee; backdrop-filter: blur(6px);
+    display: grid; place-items: center; z-index: 100; padding: 20px;
+  }
+  .gate.hidden { display: none; }
+  .gate .box {
+    width: min(440px, 100%); background: var(--panel); border: 1px solid var(--border);
+    border-radius: 14px; padding: 26px; text-align: center;
+  }
+  .gate h2 { margin: 0 0 6px; font-size: 19px; }
+  .gate p { color: var(--dim); font-size: 13px; margin: 0 0 18px; }
+  .gate input {
+    width: 100%; font: 22px/1 var(--mono); text-align: center; letter-spacing: 9px;
+    padding: 13px; background: var(--panel-2); color: var(--text);
+    border: 1px solid var(--border); border-radius: 9px; margin-bottom: 13px;
+  }
+  .gate input:focus { outline: none; border-color: #1f6feb; }
+  .gate .err { color: var(--red); font-size: 12px; min-height: 18px; margin-top: 9px; }
+  .gate .tip { font-size: 11px; color: var(--dim); margin-top: 14px; line-height: 1.7; }
+  code { font-family: var(--mono); background: var(--panel-2); padding: 1px 5px; border-radius: 4px; font-size: 12px; }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="brand">PA <span>·</span> 个人智能体</div>
+  <div class="chip"><i class="dot" id="d-conn"></i><b id="s-conn">未连接</b></div>
+  <div class="chip">模型 <b id="s-model">—</b></div>
+  <div class="chip">工具 <b id="s-tools">—</b></div>
+  <div class="spacer"></div>
+  <button id="btn-clear">清空对话</button>
+</header>
+
+<main>
+  <section class="chat">
+    <div class="log" id="log"></div>
+    <div class="composer">
+      <div class="row">
+        <textarea id="input" rows="1" placeholder="说点什么…（Enter 发送，Shift+Enter 换行）"></textarea>
+        <button class="primary" id="btn-send">发送</button>
+      </div>
+      <div class="hint">
+        <span>SSE 逐字流</span><span>·</span>
+        <span>任务状态机</span><span>·</span>
+        <span>工具调用可见</span><span>·</span>
+        <span id="s-mode">离线 mock</span>
+      </div>
+    </div>
+  </section>
+
+  <aside>
+    <div class="sec">
+      <h3>运行时</h3>
+      <div class="kv"><span>数据目录</span><span id="i-dir">—</span></div>
+      <div class="kv"><span>当前任务</span><span id="i-task">—</span></div>
+      <div class="kv"><span>会话</span><span id="i-conv">—</span></div>
+      <div class="kv"><span>事件计数</span><span id="i-events">0</span></div>
+    </div>
+
+    <div class="sec">
+      <h3>今日卡片流</h3>
+      <div id="p-cards"><div class="card"><div class="m">加载中…</div></div></div>
+    </div>
+
+    <div class="sec">
+      <h3>记忆中检索</h3>
+      <div class="row" style="gap:6px">
+        <input id="q" placeholder="关键词，如 咖啡" style="flex:1;font:inherit;padding:6px 9px;background:var(--panel-2);color:var(--text);border:1px solid var(--border);border-radius:7px;min-width:0" />
+        <button id="btn-search" style="padding:6px 10px">搜</button>
+      </div>
+      <div id="p-mem" style="margin-top:9px"></div>
+    </div>
+
+    <div class="sec" style="border-bottom:none">
+      <h3>记忆文件</h3>
+      <div id="p-targets"><div class="mem-item"><span class="rev">—</span></div></div>
+    </div>
+  </aside>
+</main>
+
+<!-- 配对闸门 -->
+<div class="gate" id="gate">
+  <div class="box">
+    <h2>配对这台后端</h2>
+    <p>输入 <code>pa serve</code> 启动时打印的 6 位配对码</p>
+    <input id="gate-code" maxlength="6" inputmode="numeric" placeholder="······" autocomplete="off" />
+    <button class="primary" id="btn-pair" style="width:100%">配对</button>
+    <div class="err" id="gate-err"></div>
+    <div class="tip">
+      配对码一次性、5 分钟有效。换到手机浏览器打开同一地址，用同一个码再配一次即可双端共享同一份后端。
+    </div>
+  </div>
+</div>
+
+<script type="module">
+// ════════════════════════════════════════════════════════════
+//  状态
+// ════════════════════════════════════════════════════════════
+const S = {
+  token: localStorage.getItem('pa.token') || '',
+  conversationId: undefined,
+  taskId: undefined,
+  busy: false,
+  eventCount: 0,
+  meta: {},
+};
+
+const $ = (id) => document.getElementById(id);
+const logEl = $('log');
+
+// ════════════════════════════════════════════════════════════
+//  HTTP 基础
+// ════════════════════════════════════════════════════════════
+async function api(path, options = {}) {
+  const headers = { ...(options.headers || {}) };
+  if (S.token) headers['authorization'] = `Bearer ${S.token}`;
+  if (options.body !== undefined) headers['content-type'] = 'application/json';
+  const res = await fetch(path, { ...options, headers });
+  const text = await res.text();
+  let json;
+  try { json = text ? JSON.parse(text) : null; } catch { json = null; }
+  if (!res.ok || (json && json.success === false)) {
+    const message = json?.message || `HTTP ${res.status}`;
+    const code = json?.code || 'http_error';
+    throw Object.assign(new Error(message), { code, status: res.status });
+  }
+  return json?.data;
+}
+
+// ════════════════════════════════════════════════════════════
+//  UI 小工具
+// ════════════════════════════════════════════════════════════
+function setConn(state, text) {
+  $('d-conn').className = `dot ${state}`;
+  $('s-conn').textContent = text;
+}
+
+function el(tag, cls, text) {
+  const node = document.createElement(tag);
+  if (cls) node.className = cls;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+function addMessage(role, text = '') {
+  const wrap = el('div', `msg ${role}`);
+  const who = el('div', 'who', role === 'user' ? '你' : 'PA');
+  const body = el('div', 'body');
+  const textEl = el('div', 'text');
+  textEl.textContent = text;
+  body.appendChild(textEl);
+  wrap.append(who, body);
+  logEl.appendChild(wrap);
+  logEl.scrollTop = logEl.scrollHeight;
+  return { wrap, body, textEl };
+}
+
+function addTrace(body) {
+  const trace = el('div', 'trace');
+  body.appendChild(trace);
+  return trace;
+}
+
+function addToolCard(body) {
+  const card = el('div', 'tool');
+  const hdr = el('div', 'hdr');
+  const args = el('div', 'args');
+  card.append(hdr, args);
+  body.appendChild(card);
+  logEl.scrollTop = logEl.scrollHeight;
+  return { card, hdr, args };
+}
+
+// ════════════════════════════════════════════════════════════
+//  配对
+// ════════════════════════════════════════════════════════════
+/**
+ * 拉运行时信息 + 校验 token 是否真的有效。
+ * 关键：/api/meta 故意不鉴权（配对前也要能读），所以它不能当作"已连上"的判据；
+ * 必须再打一个需要鉴权的端点，才能确认 token 有效。否则 gate 会被错误收起。
+ */
+async function tryLoadMeta() {
+  // 1) 元信息不鉴权，任何时候都能拿
+  try {
+    const info = await api('/api/meta');
+    S.meta = info || {};
+    $('s-model').textContent = info?.llm?.model || '—';
+    $('s-tools').textContent = String(info?.tools ?? '—');
+    $('i-dir').textContent = info?.dataDir || '—';
+    $('s-mode').textContent = info?.llm?.source === 'mock' ? '离线 mock 模型' : `在线模型 ${info?.llm?.model}`;
+  } catch {
+    // meta 拿不到不影响鉴权判断
+  }
+
+  // 2) 真正的鉴权校验：这个端点没有效 token 会 401
+  if (!S.token) return false;
+  try {
+    await api('/api/memory/targets');
+  } catch {
+    S.token = '';
+    localStorage.removeItem('pa.token');
+    return false;
+  }
+  return true;
+}
+
+/** 配对成功后的状态收尾：收起 gate、点亮连接指示、拉侧栏数据。 */
+async function enterApp() {
+  setConn('ok', '已连接');
+  $('gate').classList.add('hidden');
+  await Promise.all([loadCards(), loadTargets()]);
+}
+
+async function pair(code) {
+  $('gate-err').textContent = '';
+  $('btn-pair').disabled = true;
+  try {
+    const data = await api('/api/auth/verify', {
+      method: 'POST',
+      body: JSON.stringify({ code }),
+    });
+    S.token = data.token;
+    localStorage.setItem('pa.token', S.token);
+    const ok = await tryLoadMeta();
+    if (!ok) throw new Error('配对失败：这个码可能已用过或已过期，请用 pa serve 最新打印的码');
+    $('gate-code').value = '';
+    await enterApp();
+  } catch (error) {
+    $('gate-err').textContent = error.message || '配对失败';
+  } finally {
+    $('btn-pair').disabled = false;
+  }
+}
+
+$('btn-pair').addEventListener('click', () => {
+  const code = $('gate-code').value.trim();
+  if (code.length !== 6) { $('gate-err').textContent = '配对码是 6 位数字'; return; }
+  pair(code);
+});
+$('gate-code').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') $('btn-pair').click();
+});
+
+// ════════════════════════════════════════════════════════════
+//  发送 + SSE 流
+// ════════════════════════════════════════════════════════════
+async function send() {
+  const input = $('input');
+  const text = input.value.trim();
+  if (text === '' || S.busy) return;
+
+  // 未配对时先引导配对，别把注定 401 的请求打出去
+  if (!S.token) {
+    setConn('bad', '需要配对');
+    $('gate').classList.remove('hidden');
+    $('gate-code').focus();
+    $('gate-err').textContent = '先输入配对码，再用聊天框';
+    return;
+  }
+
+  input.value = '';
+  input.style.height = 'auto';
+  addMessage('user', text);
+
+  const agent = addMessage('agent');
+  const traceBar = addTrace(agent.body);
+  const steps = new Map();
+  const toolCards = new Map();
+  let started = false;
+
+  const markStep = (state) => {
+    if (!steps.has(state)) {
+      const chip = el('i', '', state);
+      steps.set(state, chip);
+      traceBar.appendChild(chip);
+    }
+    for (const [key, chip] of steps) {
+      chip.className = key === state ? (state === 'failed' ? 'err' : 'on') : '';
+    }
+  };
+
+  S.busy = true;
+  S.eventCount = 0;
+  agent.textEl.classList.add('cursor');
+  setConn('busy', '生成中');
+  $('btn-send').disabled = true;
+
+  try {
+    const res = await fetch('/api/chat/stream', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${S.token}`,
+      },
+      body: JSON.stringify({
+        text,
+        ...(S.conversationId ? { conversationId: S.conversationId } : {}),
+      }),
+    });
+
+    if (!res.ok) {
+      const raw = await res.text();
+      let msg = `HTTP ${res.status}`;
+      try { msg = JSON.parse(raw).message || msg; } catch {}
+      // token 失效/缺失：清掉并重新引导配对
+      if (res.status === 401) {
+        S.token = '';
+        localStorage.removeItem('pa.token');
+        setConn('bad', '需要配对');
+        $('gate').classList.remove('hidden');
+        $('gate-code').focus();
+      }
+      throw new Error(msg);
+    }
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+
+      // SSE 帧以空行分隔
+      const frames = buffer.split('\n\n');
+      buffer = frames.pop() ?? '';
+      for (const frame of frames) {
+        const dataLine = frame.split('\n').find((l) => l.startsWith('data: '));
+        if (!dataLine) continue;
+        let event;
+        try { event = JSON.parse(dataLine.slice(6)); } catch { continue; }
+        S.eventCount += 1;
+        $('i-events').textContent = String(S.eventCount);
+
+        if (event.type === 'textDelta') {
+          if (!started) { started = true; }
+          agent.textEl.textContent += event.delta;
+          logEl.scrollTop = logEl.scrollHeight;
+        } else if (event.type === 'taskState') {
+          S.taskId = event.taskId;
+          $('i-task').textContent = event.taskId;
+          markStep(event.state);
+        } else if (event.type === 'toolCall') {
+          const key = event.callId;
+          let card = toolCards.get(key);
+          if (!card) {
+            card = addToolCard(agent.body);
+            toolCards.set(key, card);
+          }
+          const icon = event.status === 'completed' ? '✓' : event.status === 'error' ? '✗' : '⋯';
+          card.hdr.textContent = `${icon} ${event.capabilityId}`;
+          if (event.args) card.args.textContent = JSON.stringify(event.args);
+          if (event.result !== undefined) {
+            card.args.textContent += `\n→ ${JSON.stringify(event.result).slice(0, 260)}`;
+          }
+          if (event.errorCode) card.args.textContent += `\n错误：${event.errorCode}`;
+        } else if (event.type === 'error') {
+          agent.textEl.textContent += `\n[错误 ${event.code}] ${event.message}`;
+          markStep('failed');
+        }
+      }
+    }
+
+    // 拿到 conversationId 需要一次非流式调用？不需要：这里从下次响应头拿不到，
+    // 改为发送成功后单独问一次 /api/chat/send 会重复；因此用 localStorage 记住会话。
+  } catch (error) {
+    agent.textEl.textContent += `\n[请求失败] ${error.message}`;
+    markStep('failed');
+  } finally {
+    agent.textEl.classList.remove('cursor');
+    S.busy = false;
+    $('btn-send').disabled = false;
+    setConn('ok', '已连接');
+    logEl.scrollTop = logEl.scrollHeight;
+    void refreshSidePanels();
+  }
+}
+
+$('btn-send').addEventListener('click', send);
+$('input').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); }
+});
+$('input').addEventListener('input', (e) => {
+  e.target.style.height = 'auto';
+  e.target.style.height = `${Math.min(e.target.scrollHeight, 150)}px`;
+});
+$('btn-clear').addEventListener('click', () => {
+  logEl.innerHTML = '';
+  S.conversationId = undefined;
+  S.eventCount = 0;
+  $('i-events').textContent = '0';
+});
+
+// ════════════════════════════════════════════════════════════
+//  侧栏数据
+// ════════════════════════════════════════════════════════════
+/**
+ * 按 widgetId 渲染卡片正文。
+ * 每种卡片 data 结构不同（由生成器定义），这里只读不猜：结构不符就退化显示。
+ */
+function renderCardBody(card) {
+  const wrap = el('div', 'card-body');
+  const data = card.data || {};
+
+  if (card.widgetId === 'memory.overview') {
+    if (data.caption) wrap.appendChild(el('div', '', String(data.caption)));
+    return wrap;
+  }
+
+  if (card.widgetId === 'memory.recall' || card.widgetId === 'chat.recent') {
+    const items = Array.isArray(data.items) ? data.items : [];
+    if (items.length === 0) { wrap.appendChild(el('div', '', '（空）')); return wrap; }
+    for (const item of items) {
+      const row = el('div', 'card-item');
+      if (typeof item === 'string') {
+        row.appendChild(el('span', '', item));
+      } else {
+        if (item.name) row.appendChild(el('span', 'who', String(item.name)));
+        row.appendChild(el('span', '', String(item.snippet ?? '')));
+      }
+      wrap.appendChild(row);
+    }
+    if (typeof data.count === 'number' && data.count > items.length) {
+      wrap.appendChild(el('div', 'more', `共 ${data.count} 条`));
+    }
+    return wrap;
+  }
+
+  if (card.widgetId === 'plan.steps') {
+    const steps = Array.isArray(data.steps) ? data.steps : [];
+    for (const step of steps) {
+      const row = el('div', 'card-item');
+      row.appendChild(el('span', 'seq', String((step.seq ?? 0) + 1)));
+      row.appendChild(el('span', '', String(step.title ?? '')));
+      wrap.appendChild(row);
+    }
+    return wrap;
+  }
+
+  // 未知卡片：把 data 的键值平铺出来，不假装懂它的语义
+  const keys = Object.keys(data);
+  if (keys.length === 0) { wrap.appendChild(el('div', '', '（无内容）')); return wrap; }
+  for (const key of keys) {
+    const value = data[key];
+    const shown = typeof value === 'string' ? value : JSON.stringify(value);
+    wrap.appendChild(el('div', 'card-item', `${key}: ${shown}`));
+  }
+  return wrap;
+}
+
+async function loadCards() {
+  const box = $('p-cards');
+  try {
+    const batches = await api('/api/today-pages/v2/batches');
+    box.innerHTML = '';
+    const batch = batches?.[0];
+    if (!batch) { box.appendChild(el('div', 'card', '暂无批次')); return; }
+    if (!batch.cards || batch.cards.length === 0) {
+      const c = el('div', 'card');
+      c.append(
+        el('div', 't', '今天还没有卡片'),
+        el('div', 'm', `聊一句或存条记忆，卡片会跟着出现 · ${batch.naturalDay}`),
+      );
+      box.appendChild(c);
+      return;
+    }
+    for (const card of batch.cards) {
+      const c = el('div', 'card');
+      c.append(
+        el('div', 't', card.title || card.kind),
+        el('div', 'm', `${card.widgetId || card.kind} · rev ${card.dataRevision}`),
+      );
+      c.appendChild(renderCardBody(card));
+      box.appendChild(c);
+    }
+  } catch (error) {
+    box.innerHTML = '';
+    box.appendChild(el('div', 'card', `加载失败：${error.message}`));
+  }
+}
+
+async function loadTargets() {
+  const box = $('p-targets');
+  try {
+    const targets = await api('/api/memory/targets');
+    box.innerHTML = '';
+    if (!targets || targets.length === 0) {
+      box.appendChild(el('div', 'mem-item', '还没有记忆文件'));
+      return;
+    }
+    // MemoryTarget 只有 { kind, path? }：aboutUser 无 path，memoryFile 才有
+    for (const target of targets) {
+      const row = el('div', 'mem-item');
+      const label = target.kind === 'aboutUser' ? '关于我' : (target.path || '(未命名)');
+      row.appendChild(el('span', 'p', label));
+      box.appendChild(row);
+    }
+  } catch (error) {
+    box.innerHTML = '';
+    box.appendChild(el('div', 'mem-item', `加载失败：${error.message}`));
+  }
+}
+
+async function searchMemory() {
+  const q = $('q').value.trim();
+  const box = $('p-mem');
+  if (q === '') { box.innerHTML = ''; return; }
+  box.innerHTML = '<div class="mem-item">检索中…</div>';
+  try {
+    const hits = await api(`/api/memory/search?q=${encodeURIComponent(q)}`);
+    box.innerHTML = '';
+    if (!hits || hits.length === 0) {
+      box.appendChild(el('div', 'mem-item', '没有命中'));
+      return;
+    }
+    // 命中形状：{ target: {kind,path?}, snippet, score, updatedAt }
+    for (const hit of hits) {
+      const row = el('div', 'mem-item');
+      const t = hit.target || {};
+      const name = t.kind === 'aboutUser' ? '关于我' : (t.path || '(未知)');
+      row.append(
+        el('span', 'p', name),
+        el('span', 'rev', typeof hit.score === 'number' ? hit.score.toFixed(2) : ''),
+      );
+      const snip = el('div', '', hit.snippet || '');
+      snip.style.color = 'var(--dim)';
+      snip.style.marginTop = '3px';
+      row.appendChild(snip);
+      box.appendChild(row);
+    }
+  } catch (error) {
+    box.innerHTML = '';
+    box.appendChild(el('div', 'mem-item', `检索失败：${error.message}`));
+  }
+}
+
+$('btn-search').addEventListener('click', searchMemory);
+$('q').addEventListener('keydown', (e) => { if (e.key === 'Enter') searchMemory(); });
+
+async function refreshSidePanels() {
+  await Promise.all([loadCards(), loadTargets()]);
+}
+
+// ════════════════════════════════════════════════════════════
+//  启动
+// ════════════════════════════════════════════════════════════
+(async () => {
+  setConn('', '连接中');
+  const authed = await tryLoadMeta();
+  if (authed) {
+    await enterApp();
+    return;
+  }
+  // 没配对（或 token 过期）：显式弹出配对闸门
+  setConn('bad', '需要配对');
+  $('gate').classList.remove('hidden');
+  $('gate-code').focus();
+})();
+</script>
+</body>
+</html>
