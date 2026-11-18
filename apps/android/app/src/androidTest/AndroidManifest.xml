@@ -1,3 +1,3 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-    <instrumentation android:name="ai.pa.android.local.R1TestRunner" android:targetPackage="ai.pa.android.cowork" android:label="Explicit R1 acceptance runner" />
+    <instrumentation android:name="ai.pa.android.local.R1TestRunner" android:targetPackage="${restoreTargetPackage}" android:label="Explicit R1 acceptance runner" />
 </manifest>

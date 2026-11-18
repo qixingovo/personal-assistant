@@ -1,28 +1,38 @@
 package ai.pa.android.local
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import java.net.URI
 
 /** A deliberately small, offline Markdown reader, not a CommonMark parser. */
@@ -213,7 +223,13 @@ private fun AnnotatedString.Builder.appendReadableInline(source: String, allowBo
             val runEnd = source.indexOfFirstFrom(index) { it != '`' }
             val close = exactDelimiterEnd(source, runEnd, '`', runEnd - index)
             if (close > runEnd) {
-                pushStyle(SpanStyle(fontFamily = FontFamily.Monospace))
+                pushStyle(
+                    SpanStyle(
+                        fontFamily = FontFamily.Monospace,
+                        background = TodayPalette.CodeInlineSurface,
+                        color = TodayPalette.Ink,
+                    ),
+                )
                 append(source.substring(runEnd, close))
                 pop()
                 index = close + runEnd - index
@@ -287,38 +303,100 @@ internal fun ReadableMarkdown(content: String, modifier: Modifier = Modifier) {
     val blocks = remember(content) { parseReadableMarkdown(content) }
     SelectionContainer(modifier = modifier) {
         // Deliberately no vertical scroll: the page's existing LazyColumn owns scrolling.
-        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
             blocks.forEach { block ->
                 when (block.kind) {
-                    ReadableMarkdownKind.Blank -> Spacer(Modifier.height(8.dp))
-                    ReadableMarkdownKind.Code -> Column(
-                        modifier = Modifier.fillMaxWidth()
-                            .background(MaterialTheme.colorScheme.surfaceVariant)
-                            .horizontalScroll(rememberScrollState())
-                            .padding(12.dp),
+                    ReadableMarkdownKind.Blank -> Spacer(Modifier.height(6.dp))
+                    ReadableMarkdownKind.Code -> Surface(
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
+                        color = TodayPalette.CodeSurface,
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, TodayPalette.BorderCode),
                     ) {
-                        block.text.split('\n').forEach { line ->
-                            Text(
-                                text = line,
-                                style = MaterialTheme.typography.bodyLarge.copy(fontFamily = FontFamily.Monospace),
-                                softWrap = false,
+                        Column(Modifier.fillMaxWidth()) {
+                            if (block.info.isNotBlank()) {
+                                Text(
+                                    text = block.info,
+                                    color = TodayPalette.Muted,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    modifier = Modifier.padding(start = 12.dp, end = 12.dp, top = 7.dp, bottom = 5.dp),
+                                )
+                                HorizontalDivider(color = TodayPalette.BorderCode)
+                            }
+                            Column(
+                                modifier = Modifier.fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState())
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                            ) {
+                                block.text.split('\n').forEach { line ->
+                                    Text(
+                                        text = line,
+                                        style = MaterialTheme.typography.bodyMedium.copy(
+                                            fontFamily = FontFamily.Monospace,
+                                            lineHeight = 20.sp,
+                                            color = TodayPalette.Ink,
+                                        ),
+                                        softWrap = false,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    ReadableMarkdownKind.Bullet -> Row(Modifier.fillMaxWidth()) {
+                        Text(
+                            text = "•",
+                            color = TodayPalette.Primary,
+                            fontWeight = FontWeight.Bold,
+                            style = MaterialTheme.typography.bodyLarge,
+                            modifier = Modifier.width(18.dp),
+                        )
+                        ReadableProse(block.text, Modifier.weight(1f))
+                    }
+                    ReadableMarkdownKind.Quote -> Surface(
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
+                        color = Color(0xFFF3F7FB),
+                        shape = RoundedCornerShape(8.dp),
+                    ) {
+                        Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min)) {
+                            Box(Modifier.width(3.dp).fillMaxHeight().background(TodayPalette.Primary))
+                            ReadableProse(
+                                source = block.text,
+                                modifier = Modifier.weight(1f).padding(horizontal = 12.dp, vertical = 8.dp),
+                                style = MaterialTheme.typography.bodyLarge.copy(color = TodayPalette.InkSecondary),
                             )
                         }
                     }
-                    ReadableMarkdownKind.Bullet -> Row {
-                        Text("•", style = MaterialTheme.typography.bodyLarge)
-                        Spacer(Modifier.width(8.dp))
-                        ReadableProse(block.text, Modifier.weight(1f))
+                    ReadableMarkdownKind.Heading -> {
+                        val headingStyle = when {
+                            block.level == 1 -> MaterialTheme.typography.bodyLarge.copy(
+                                fontSize = 20.sp,
+                                lineHeight = 28.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = TodayPalette.Ink,
+                            )
+                            block.level == 2 -> MaterialTheme.typography.bodyLarge.copy(
+                                fontSize = 17.sp,
+                                lineHeight = 25.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = TodayPalette.Ink,
+                            )
+                            else -> MaterialTheme.typography.bodyLarge.copy(
+                                fontSize = 16.sp,
+                                lineHeight = 24.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = TodayPalette.Primary,
+                            )
+                        }
+                        ReadableProse(
+                            source = block.text,
+                            modifier = Modifier.padding(
+                                top = if (block.level <= 2) 10.dp else 6.dp,
+                                bottom = if (block.level == 1) 4.dp else 2.dp,
+                            ),
+                            style = headingStyle,
+                        )
                     }
-                    ReadableMarkdownKind.Quote -> ReadableProse(
-                        block.text,
-                        Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceVariant).padding(12.dp),
-                    )
-                    ReadableMarkdownKind.Heading -> ReadableProse(
-                        block.text,
-                        Modifier.padding(top = if (block.level <= 2) 12.dp else 6.dp),
-                        bold = true,
-                    )
                     ReadableMarkdownKind.Literal -> ReadableProse(block.text, literal = true)
                     ReadableMarkdownKind.Paragraph -> ReadableProse(block.text)
                 }
@@ -331,9 +409,10 @@ internal fun ReadableMarkdown(content: String, modifier: Modifier = Modifier) {
 private fun ReadableProse(
     source: String,
     modifier: Modifier = Modifier,
-    bold: Boolean = false,
+    style: TextStyle? = null,
     literal: Boolean = false,
 ) {
+    val resolvedStyle = style ?: MaterialTheme.typography.bodyLarge.copy(color = TodayPalette.Ink)
     val chunks = remember(source, literal) {
         splitReadableText(if (literal) AnnotatedString(source) else parseReadableInline(source))
     }
@@ -341,8 +420,7 @@ private fun ReadableProse(
         chunks.forEach { chunk ->
             Text(
                 text = chunk,
-                style = if (bold) MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Bold)
-                    else MaterialTheme.typography.bodyLarge,
+                style = resolvedStyle,
             )
         }
     }

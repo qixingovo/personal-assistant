@@ -1,17 +1,23 @@
 package ai.pa.android.local
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import kotlinx.coroutines.CancellationException
@@ -129,55 +135,88 @@ fun DiaryPage(store: LocalStore, onError: (String) -> Unit) {
     }
 
     Column(Modifier.fillMaxSize()) {
-        Row(Modifier.fillMaxWidth().padding(20.dp), horizontalArrangement = Arrangement.SpaceBetween) {
-            Column(Modifier.weight(1f)) {
-                Text("日记", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.SemiBold)
-                Text("手写记录 · 保存在手机", style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.primary)
+        Row(
+            modifier = Modifier.fillMaxWidth().heightIn(min = 62.dp).padding(horizontal = 18.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text("日记", fontSize = 24.sp, lineHeight = 30.sp, fontWeight = FontWeight.SemiBold, color = TodayPalette.Ink)
+                Text("手写记录 · 保存在手机", style = MaterialTheme.typography.bodySmall, color = TodayPalette.Muted)
             }
-            Button(onClick = { selectedPath = null; draftId = UUID.randomUUID().toString() }) { Text("写日记") }
+            Button(
+                onClick = { selectedPath = null; draftId = UUID.randomUUID().toString() },
+                shape = RoundedCornerShape(100.dp),
+                contentPadding = PaddingValues(horizontal = 18.dp, vertical = 8.dp),
+            ) { Text("写日记") }
         }
-        LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(horizontal = 20.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)) {
             item {
-                Text("自动日记、定时生成和提醒尚未接入。这里仅保存你手动输入的内容，既不读取聊天，也不调用模型。",
-                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Surface(
+                    color = TodayPalette.CardSoft,
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.dp, TodayPalette.BorderSoft),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        "自动日记、定时生成和提醒尚未接入。这里仅保存你手动输入的内容，既不读取聊天，也不调用模型。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TodayPalette.InkSecondary,
+                        modifier = Modifier.padding(12.dp),
+                    )
+                }
             }
             item {
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                Row(
+                    Modifier.fillMaxWidth().padding(top = 4.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
                     Text(if (loaded) "所有日记 · ${entries.size} 篇" else "所有日记",
-                        style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(top = 12.dp))
+                        style = MaterialTheme.typography.titleMedium, color = TodayPalette.Ink)
                     TextButton(onClick = { refresh++ }, enabled = !loading) { Text("刷新") }
                 }
             }
             if (loading) item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
             listError?.let { message -> item {
-                Surface(color = MaterialTheme.colorScheme.errorContainer, shape = MaterialTheme.shapes.medium) {
-                    Column(Modifier.fillMaxWidth().padding(16.dp)) {
-                        Text(message, color = MaterialTheme.colorScheme.onErrorContainer)
-                        if (loaded) Text("列表仍显示上次读取的结果。", style = MaterialTheme.typography.bodySmall)
+                Surface(color = TodayPalette.Danger.container, shape = RoundedCornerShape(14.dp), border = BorderStroke(1.dp, TodayPalette.Danger.border)) {
+                    Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(message, color = TodayPalette.Danger.text)
+                        if (loaded) Text("列表仍显示上次读取的结果。", style = MaterialTheme.typography.bodySmall, color = TodayPalette.Danger.text)
                         TextButton(onClick = { refresh++ }, enabled = !loading) { Text("重新读取") }
                     }
                 }
             } }
             if (loaded && !loading && listError == null && entries.isEmpty()) item {
-                OutlinedCard(Modifier.fillMaxWidth()) {
-                    Column(Modifier.padding(24.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("还没有日记", style = MaterialTheme.typography.titleLarge)
-                        Text("从一个标题、一段文字开始。你可以选择记录日期，保存后再随时编辑。")
-                        TextButton(onClick = { draftId = UUID.randomUUID().toString() }) { Text("写第一篇日记") }
+                Surface(
+                    color = TodayPalette.CardPure,
+                    shape = RoundedCornerShape(18.dp),
+                    border = BorderStroke(1.dp, TodayPalette.BorderSubtle),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("还没有日记", style = MaterialTheme.typography.titleLarge, color = TodayPalette.Ink)
+                        Text("从一个标题、一段文字开始。你可以选择记录日期，保存后再随时编辑。", style = MaterialTheme.typography.bodyMedium, color = TodayPalette.InkSecondary)
+                        TextButton(onClick = { draftId = UUID.randomUUID().toString() }, contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp)) { Text("写第一篇日记") }
                     }
                 }
             }
             items(entries, key = { it.path }) { entry ->
-                OutlinedCard(onClick = { draftId = null; selectedPath = entry.path }, modifier = Modifier.fillMaxWidth()) {
-                    Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Surface(
+                    onClick = { draftId = null; selectedPath = entry.path },
+                    color = TodayPalette.CardPure,
+                    shape = RoundedCornerShape(16.dp),
+                    border = BorderStroke(1.dp, TodayPalette.BorderSubtle),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
                         Text(entry.date.toString(), style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.primary)
-                        Text(entry.title, style = MaterialTheme.typography.titleMedium,
+                            color = TodayPalette.Primary)
+                        Text(entry.title, style = MaterialTheme.typography.titleMedium, color = TodayPalette.Ink,
                             maxLines = 2, overflow = TextOverflow.Ellipsis)
                         Text(entry.summary.ifBlank { "这篇日记只有标题。" }, style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 3, overflow = TextOverflow.Ellipsis)
+                            color = TodayPalette.InkSecondary, maxLines = 3, overflow = TextOverflow.Ellipsis)
                     }
                 }
             }
@@ -259,10 +298,13 @@ private fun DiaryDocumentDialog(
         decorFitsSystemWindows = false
     )) {
         BackHandler { requestLeave("close") }
-        Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+        Surface(Modifier.fillMaxSize().background(TodayPalette.pageBrush), color = Color.Transparent) {
             Scaffold(modifier = Modifier.fillMaxSize().systemBarsPadding().imePadding(),
+                containerColor = Color.Transparent,
                 topBar = {
-                    TopAppBar(title = { Text(if (path == null) "新日记" else if (editing) "编辑日记" else "日记详情") },
+                    TopAppBar(
+                        colors = TopAppBarDefaults.topAppBarColors(containerColor = Color.Transparent),
+                        title = { Text(if (path == null) "新日记" else if (editing) "编辑日记" else "日记详情") },
                         navigationIcon = { TextButton(onClick = { requestLeave("close") }, enabled = !busy) { Text("返回") } },
                         actions = {
                             if (initialized && editing) TextButton(enabled = !busy && validTitle && parsedDate != null && (path == null || dirty),
@@ -342,9 +384,18 @@ private fun DiaryDocumentDialog(
                                 modifier = Modifier.padding(top = 10.dp)) }
                         }
                         item {
-                            Text("Markdown 原文", style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            SelectionContainer { Text(body.ifBlank { "（正文为空）" }, modifier = Modifier.padding(top = 8.dp)) }
+                            Surface(
+                                color = TodayPalette.CardPure,
+                                shape = RoundedCornerShape(16.dp),
+                                border = BorderStroke(1.dp, TodayPalette.BorderSubtle),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Text("Markdown 原文", style = MaterialTheme.typography.labelMedium,
+                                        color = TodayPalette.Muted)
+                                    SelectionContainer { Text(body.ifBlank { "（正文为空）" }, style = MaterialTheme.typography.bodyLarge, color = TodayPalette.Ink) }
+                                }
+                            }
                         }
                         item {
                             Text("本地来源：${path.orEmpty()}", style = MaterialTheme.typography.bodySmall,

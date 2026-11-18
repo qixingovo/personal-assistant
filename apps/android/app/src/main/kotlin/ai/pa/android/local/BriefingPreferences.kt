@@ -142,40 +142,41 @@ internal fun BriefingPreferencesSheet(onDismiss: () -> Unit, onSaved: () -> Unit
     ModalBottomSheet(
         onDismissRequest = requestDismiss,
         sheetState = sheetState,
-        shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+        containerColor = TodayPalette.CardPure,
+        shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
     ) {
         Column(
             modifier = Modifier.fillMaxWidth().imePadding().verticalScroll(rememberScrollState())
-                .padding(start = 22.dp, end = 22.dp, bottom = 28.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
+                .padding(start = 20.dp, end = 20.dp, bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Text(
                     "编辑早晚报", modifier = Modifier.weight(1f),
-                    style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold,
+                    style = MaterialTheme.typography.titleLarge, color = TodayPalette.Ink,
                 )
                 IconButton(onClick = requestDismiss) {
-                    Icon(Icons.Default.Close, contentDescription = "关闭早晚报偏好")
+                    Icon(Icons.Default.Close, contentDescription = "关闭早晚报偏好", tint = TodayPalette.Ink)
                 }
             }
             Row(
-                Modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp))
-                    .background(MaterialTheme.colorScheme.surfaceVariant).padding(4.dp).selectableGroup(),
+                Modifier.fillMaxWidth().clip(RoundedCornerShape(100.dp))
+                    .background(TodayPalette.SegmentTrack).padding(3.dp).selectableGroup(),
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 listOf("morning" to "早间", "evening" to "晚间").forEach { (key, label) ->
                     val selected = period == key
                     Text(
                         label,
-                        modifier = Modifier.weight(1f).clip(RoundedCornerShape(20.dp))
-                            .background(if (selected) MaterialTheme.colorScheme.surface else MaterialTheme.colorScheme.surfaceVariant)
+                        modifier = Modifier.weight(1f).clip(RoundedCornerShape(100.dp))
+                            .background(if (selected) TodayPalette.CardPure else TodayPalette.SegmentTrack)
                             .selectable(selected = selected, role = Role.Tab, onClick = {
                                 period = key
                                 error = null
                                 savedMessage = null
-                            }).padding(vertical = 12.dp),
+                            }).padding(vertical = 10.dp),
                         textAlign = androidx.compose.ui.text.style.TextAlign.Center,
-                        color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = if (selected) TodayPalette.Ink else TodayPalette.InkSecondary,
                         fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
                     )
                 }

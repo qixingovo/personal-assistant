@@ -1,0 +1,8 @@
+﻿
+ai.pa.android.local.TaskContinuationTest:......
+Test results for R1TestRunner=......
+Time: 33.997
+
+OK (6 tests)
+
+

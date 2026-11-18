@@ -4,6 +4,7 @@ import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.net.Uri
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -21,11 +22,11 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import kotlinx.serialization.json.JsonObject
 
 private const val todaySearchLimit = 500
 private val todaySearchTabs = listOf("消息", "文件", "链接", "图片")
-private val todaySearchBackground = Color(0xFFF2F3F5)
 // Plain HTTP(S) text only: neither Android intent URIs nor Markdown actions are interpreted.
 private val todaySearchUrlPattern = Regex("https?://[^\\s<>\"'`\\[\\]{}（）【】]+", RegexOption.IGNORE_CASE)
 
@@ -121,9 +122,9 @@ internal fun TodaySearchPage(
     LaunchedEffect(needle, category) { listState.scrollToItem(0) }
     BackHandler(onBack = onClose)
 
-    Column(Modifier.fillMaxSize().background(todaySearchBackground)) {
-        Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 16.dp)) {
-            Text("搜索", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold)
+    Column(Modifier.fillMaxSize().background(TodayPalette.pageBrush)) {
+        Column(Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 12.dp)) {
+            Text("搜索", fontSize = 24.sp, fontWeight = FontWeight.SemiBold, color = TodayPalette.Ink)
             Text(
                 when (category) {
                     0 -> "仅搜索本地对话中的用户消息和助理回复"
@@ -132,8 +133,8 @@ internal fun TodaySearchPage(
                     else -> "图片导入与理解尚未接入"
                 },
                 style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(top = 6.dp)
+                color = TodayPalette.InkSecondary,
+                modifier = Modifier.padding(top = 4.dp)
             )
         }
         LazyColumn(
@@ -199,16 +200,29 @@ internal fun TodaySearchPage(
                 }
             }
         }
-        Surface(color = Color.White, shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp)) {
-            Column(Modifier.fillMaxWidth().padding(bottom = 12.dp)) {
-                Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Surface(color = TodayPalette.CardPure, shape = RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp), shadowElevation = 3.dp) {
+            Column(Modifier.fillMaxWidth().padding(top = 6.dp, bottom = 10.dp)) {
+                Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     todaySearchTabs.forEachIndexed { index, label ->
-                        FilterChip(selected = category == index, onClick = { category = index }, label = { Text(label) }, shape = RoundedCornerShape(24.dp), modifier = Modifier.weight(1f))
+                        FilterChip(
+                            selected = category == index,
+                            onClick = { category = index },
+                            label = { Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) { Text(label, maxLines = 1) } },
+                            shape = RoundedCornerShape(100.dp),
+                            border = BorderStroke(1.dp, if (category == index) TodayPalette.PrimaryContainer else TodayPalette.BorderSoft),
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = TodayPalette.PrimaryContainer,
+                                selectedLabelColor = TodayPalette.Primary,
+                                containerColor = TodayPalette.CardSoft,
+                                labelColor = TodayPalette.InkSecondary,
+                            ),
+                            modifier = Modifier.weight(1f),
+                        )
                     }
                 }
                 Row(
-                    Modifier.fillMaxWidth().padding(start = 16.dp, end = 12.dp, top = 12.dp),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    Modifier.fillMaxWidth().padding(start = 14.dp, end = 12.dp, top = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     OutlinedTextField(
@@ -217,9 +231,9 @@ internal fun TodaySearchPage(
                         modifier = Modifier.weight(1f),
                         singleLine = true,
                         placeholder = { Text("输入关键词搜索…") },
-                        shape = RoundedCornerShape(28.dp)
+                        shape = RoundedCornerShape(24.dp)
                     )
-                    Button(onClick = onClose) { Text("关闭") }
+                    Button(onClick = onClose, shape = RoundedCornerShape(100.dp)) { Text("关闭") }
                 }
             }
         }
@@ -268,14 +282,29 @@ internal fun TodaySearchPage(
 
 @Composable
 private fun TodaySearchNotice(text: String) {
-    Text(text, modifier = Modifier.fillMaxWidth().padding(vertical = 24.dp, horizontal = 4.dp),
-        style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    Surface(
+        color = TodayPalette.CardPure.copy(alpha = 0.88f),
+        shape = RoundedCornerShape(14.dp),
+        border = BorderStroke(1.dp, TodayPalette.BorderSoft),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Text(
+            text,
+            modifier = Modifier.fillMaxWidth().padding(16.dp),
+            style = MaterialTheme.typography.bodyMedium,
+            color = TodayPalette.InkSecondary,
+        )
+    }
 }
 
 @Composable
 private fun TodaySearchCard(onClick: () -> Unit, content: @Composable ColumnScope.() -> Unit) {
-    Surface(shape = RoundedCornerShape(16.dp), color = Color.White,
-        modifier = Modifier.fillMaxWidth().clickable(onClick = onClick)) {
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = TodayPalette.CardPure,
+        border = BorderStroke(1.dp, TodayPalette.BorderSubtle),
+        modifier = Modifier.fillMaxWidth().clickable(onClick = onClick),
+    ) {
         Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp), content = content)
     }
 }

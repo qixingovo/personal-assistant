@@ -21,8 +21,9 @@ import java.util.concurrent.ConcurrentHashMap
  * A process-wide lock covers all instances for the same filesDir. Scheduling (including
  * the two-worker limit) belongs to the runtime, not to this persistence layer.
  */
-class LocalStore private constructor(private val root: File) {
-    constructor(context: Context) : this(context.filesDir.canonicalFile)
+class LocalStore private constructor(private val root: File, private val isolatedRestore: Boolean = false,
+    observeRestoreRecovery: (BlankRestoreTransaction.RecoveryPoint) -> Unit = {}) {
+    constructor(context: Context) : this(context.filesDir.canonicalFile, restoreAcceptanceEnabled(context))
 
     private val lock = locks.getOrPut(root.canonicalPath) { Any() }
     private val personal = File(root, "personal")
@@ -31,9 +32,13 @@ class LocalStore private constructor(private val root: File) {
     private val stateFile = File(stateDir, "state.json")
     private val recoveryFile = File(stateDir, "state.recovery.json")
 
+    internal var startupRestoreOutcome = BlankRestoreTransaction.Outcome.NONE
+        private set
+
     init {
         synchronized(lock) {
             ensureDirectory(root)
+            if(isolatedRestore) startupRestoreOutcome = BlankRestoreTransaction(root).recover(observeRestoreRecovery)
             ensureDirectory(personal)
             ensureDirectory(stateDir)
             ensureDirectory(archive)
@@ -42,7 +47,7 @@ class LocalStore private constructor(private val root: File) {
                 ensureDirectory(File(personal, domain))
                 val index = "$domain/index.md"
                 if (domain != "todo" && !committedExists(resolvePath(index))) {
-                    writeMarkdown(index, "# $domain\n\nThis directory stores your own Markdown documents.\n", null)
+                    writeMarkdown(index, starterIndex(domain), null)
                 }
             }
             ensureDirectory(File(personal, "todo/active"))
@@ -467,6 +472,103 @@ class LocalStore private constructor(private val root: File) {
             listOf("assistant-state/state.json" to state.toString().toByteArray(Charsets.UTF_8))
     }
 
+    /** Read-only comparison snapshot: no transaction recovery, index regeneration or writes. */
+    internal fun backupFingerprints(): Map<String, String> = backupTargetSnapshot().fingerprints
+
+    private fun starterIndex(domain: String) = "# $domain\n\nThis directory stores your own Markdown documents.\n"
+
+    internal fun backupTargetSnapshot(): BackupTargetSnapshot = synchronized(lock) {
+        val exactState = backupPeek(stateFile, MAX_STATE_BYTES)
+        val original = Json.parseToJsonElement(decodeUtf8(exactState)).jsonObject
+        val state = if(original["chatPlans"] == null) original.with("chatPlans", JsonArray(emptyList())) else original
+        validateState(state)
+        if(state["fileTransaction"] != null) throw StoreException("PREVIEW_BUSY", "Pending transaction; refresh before comparing")
+        val fingerprints = markdownPaths().associate { "personal/$it" to hash(backupPeek(resolvePath(it), MAX_DOCUMENT_BYTES)).removePrefix("sha256-") } +
+            (BackupArchive.STATE to hash(state.toString().toByteArray(Charsets.UTF_8)).removePrefix("sha256-"))
+        val starterDocuments = personalDomains.associate { domain -> "personal/$domain/index.md" to
+            hash((if(domain == "todo") "${todoIndexBlock(emptyList())}\n" else starterIndex(domain)).toByteArray(Charsets.UTF_8)).removePrefix("sha256-") }
+        // Exact allowlist: archives, recovery sidecars and unrecognized entries block admission.
+        // Ignore no files in these three managed trees merely because export omits them.
+        val directories = personalDomains.map { "personal/$it" }.toSet() + "personal/todo/active"
+        fun onlyLayout(directory: File, allowedDirs: Set<String>, allowedFiles: Set<String>): Boolean {
+            checkNoLinks(directory)
+            return directory.listFiles()?.all { entry ->
+                checkNoLinks(entry)
+                val path = entry.relativeTo(root).invariantSeparatorsPath
+                if(entry.isDirectory) path in allowedDirs && onlyLayout(entry, allowedDirs, allowedFiles)
+                else entry.isFile && path in allowedFiles
+            } == true
+        }
+        val blank = state == emptyState() &&
+            fingerprints.filterKeys { it != BackupArchive.STATE } == starterDocuments &&
+            File(personal, "todo/active").isDirectory && onlyLayout(personal, directories, starterDocuments.keys) &&
+            onlyLayout(stateDir, emptySet(), setOf(BackupArchive.STATE)) &&
+            onlyLayout(archive, emptySet(), emptySet())
+        BackupTargetSnapshot(fingerprints, hash(exactState), blank, root.canonicalPath)
+    }
+
+    /** Enabled only for rehearsal roots or the separate restore acceptance package. */
+    internal fun restoreAcceptedBackup(input: java.io.InputStream, expected: BlankRestorePreflight.Bound) =
+        rehearseBlankRestore(input, expected)
+
+    internal fun rehearseBlankRestore(input: java.io.InputStream, expected: BlankRestorePreflight.Bound,
+        checkpoint: () -> Unit = {}, fault: (BlankRestoreTransaction.Point) -> Unit = {}) {
+        check(isolatedRestore) { "Restore write is not enabled" }
+        val checked = BackupArchive.checkedForRestore(input, checkpoint)
+        if((checked.preview.planInspection?.blockedPending ?: 0) > 0) throw StoreException("RESTORE_PENDING_PLAN", "Pending plan requires review")
+        synchronized(lock) {
+            fun recheck() {
+                val target = backupTargetSnapshot()
+                val fresh = if(target.blank) BlankRestorePreflight.Bound(checked.archiveSha256, target) else BlankRestorePreflight.ExistingData
+                val result = expected.recheck(fresh)
+                if(result != BlankRestorePreflight.Recheck.MATCH) throw StoreException("RESTORE_$result", "Restore preflight changed")
+            }
+            recheck()
+            BlankRestoreTransaction(root).execute(prepare = { incoming ->
+                val entries = checked.copyEntries()
+                val staged = LocalStore(incoming)
+                for((path, bytes) in entries) {
+                    checkpoint()
+                    if(path == BackupArchive.STATE) continue
+                    val dest = staged.resolvePath(path.removePrefix("personal/"))
+                    staged.atomicWrite(dest, bytes)
+                    check(staged.backupPeek(dest, MAX_DOCUMENT_BYTES).contentEquals(bytes)) { "Staged document verification failed" }
+                }
+                val original = Json.parseToJsonElement(decodeUtf8(entries.getValue(BackupArchive.STATE))).jsonObject
+                var state = if(original["chatPlans"] == null) original.with("chatPlans", JsonArray(emptyList())) else original
+                state = state.with("tasks", JsonArray(state.array("tasks").map { item ->
+                    val task = item.jsonObject
+                    if(task.text("status") in setOf("queued", "running", "waiting_computer")) task.with("status", JsonPrimitive("interrupted")) else task
+                }))
+                if(state.text("chatStatus") in setOf("running", "queued")) state = state.with("chatStatus", JsonPrimitive("interrupted"))
+                staged.validateState(state)
+                val stateBytes = state.toString().toByteArray(Charsets.UTF_8)
+                staged.atomicWrite(staged.stateFile, stateBytes)
+                check(staged.backupPeek(staged.stateFile, MAX_STATE_BYTES).contentEquals(stateBytes)) { "Staged state verification failed" }
+                // Dry-run the actual store rules, including generated todo index markers.
+                staged.snapshot()
+                // The staging path is temporary; do not publish its empty archive directory.
+                Files.delete(staged.archive.toPath())
+            }, recheck = { checkpoint(); recheck() }, fault = fault)
+        }
+    }
+
+    /** AtomicFile.openRead may restore .bak; preview instead peeks at the committed image. */
+    private fun backupPeek(file: File, limit: Int): ByteArray {
+        val backup = File(file.path + ".bak")
+        checkNoLinks(file); checkNoLinks(backup)
+        val committed = if(backup.isFile) backup else file
+        return committed.inputStream().use { input ->
+            val out = ByteArrayOutputStream(); val buffer = ByteArray(8192)
+            while(true) {
+                val count = input.read(buffer); if(count < 0) break
+                if(out.size().toLong() + count > limit) throw StoreException("SIZE_LIMIT", "Preview input exceeds limit")
+                out.write(buffer, 0, count)
+            }
+            out.toByteArray()
+        }
+    }
+
     private fun readDocument(path: String): JsonObject {
         val bytes = readMarkdownBytes(path)
         return buildJsonObject { put("path", path); put("content", decodeUtf8(bytes)); put("revision", hash(bytes)) }
@@ -562,47 +664,9 @@ class LocalStore private constructor(private val root: File) {
         return paths.toList()
     }
 
-    private fun readTodos(): List<JsonObject> {
-        val ids = mutableSetOf<String>()
-        return markdownPaths().filter { it.startsWith("todo/active/") }.mapNotNull { path ->
-            val content = readDocument(path).text("content").replace("\r\n", "\n")
-            val lines = content.split('\n')
-            if (lines.firstOrNull() != "---") return@mapNotNull null
-            val end = lines.drop(1).indexOf("---") + 1
-            if (end == 0) throw StoreException("TODO_INVALID", "Unclosed todo front matter: $path")
-            val fields = mutableMapOf<String, String>()
-            for (line in lines.subList(1, end)) {
-                if (!line.contains(':')) continue
-                val key = line.substringBefore(':').trim()
-                if (key !in setOf("id", "title", "status", "due", "source", "operation_id", "reminder_status", "reminder_text",
-                        "input_title", "input_due", "input_reminder_status", "input_reminder_text")) continue
-                if (fields.containsKey(key)) throw StoreException("TODO_INVALID", "Duplicate todo field: $path")
-                val raw = line.substringAfter(':').trim()
-                fields[key] = when {
-                    raw.startsWith('"') -> try {
-                        val value = Json.parseToJsonElement(raw)
-                        require(value is JsonPrimitive && value.isString)
-                        value.content
-                    } catch (e: Exception) { throw StoreException("TODO_INVALID", "Invalid quoted todo field: $path", e) }
-                    raw.startsWith("'") && raw.endsWith("'") && raw.length >= 2 -> raw.substring(1, raw.length - 1).replace("''", "'")
-                    else -> raw
-                }
-            }
-            val id = fields["id"] ?: return@mapNotNull null
-            if (id.isBlank() || fields["title"].isNullOrBlank() || fields["status"] !in setOf("pending", "done") || !ids.add(id)) {
-                throw StoreException("TODO_INVALID", "Invalid or duplicate todo: $path")
-            }
-            buildJsonObject {
-                put("id", id); put("title", fields.getValue("title")); put("status", fields.getValue("status"))
-                put("due", fields["due"].orEmpty()); put("path", path)
-                put("source", fields["source"] ?: "user"); put("operation_id", fields["operation_id"].orEmpty())
-                put("reminder_status", fields["reminder_status"].orEmpty()); put("reminder_text", fields["reminder_text"].orEmpty())
-                for (key in listOf("input_title", "input_due", "input_reminder_status", "input_reminder_text")) {
-                    fields[key]?.let { put(key, it) }
-                }
-            }
-        }
-    }
+    private fun readTodos(): List<JsonObject> = TodoDocumentParser.parse(
+        markdownPaths().filter { it.startsWith("todo/active/") }.map { it to readDocument(it).text("content") }
+    )
 
     /** Call only while holding the same-root lock; never enter a public read surface here. */
     private fun rebuildTodoIndexLocked(): JsonObject {
@@ -712,91 +776,7 @@ class LocalStore private constructor(private val root: File) {
     }
 
     private fun validateState(state: JsonObject) {
-        require(state["schemaVersion"] == JsonPrimitive(1)) { "Unsupported state schema" }
-        require(state.text("chatStatus") in chatStatuses)
-        requireString(state, "error")
-        fun events(value: JsonArray) {
-            val ids = mutableSetOf<String>()
-            val operations = mutableSetOf<String>()
-            value.forEach { item ->
-                val event = item.jsonObject
-                requireString(event, "id"); require(ids.add(event.text("id")))
-                require(event.text("type") in eventTypes)
-                requireString(event, "content"); requireString(event, "created_at")
-                if (event["operation_id"] != null) requireString(event, "operation_id")
-                if (event.text("operation_id").isNotEmpty()) require(operations.add(event.text("operation_id"))) { "Duplicate event operation" }
-            }
-        }
-        events(state.array("events"))
-        val planOperations = mutableSetOf<String>()
-        state.array("chatPlans").forEach { item ->
-            val plan = item.jsonObject
-            for (key in listOf("operation_id", "status", "created_at")) requireString(plan, key)
-            require(plan.text("operation_id").isNotEmpty() && planOperations.add(plan.text("operation_id"))) { "Duplicate or empty chat plan operation" }
-            require(plan["payload"] is JsonObject && plan.text("status") in setOf("pending", "completed"))
-        }
-        val taskIds = mutableSetOf<String>()
-        val taskOperations = mutableSetOf<Pair<String, String>>()
-        state.array("tasks").forEach { item ->
-            val task = item.jsonObject
-            for (key in listOf("id", "title", "prompt", "result", "error", "created_at")) requireString(task, key)
-            require(taskIds.add(task.text("id")) && task.text("id").isNotBlank())
-            require(task.text("kind") in taskKinds && task.text("domain") in contextDomains && task.text("status") in taskStatuses)
-            for (key in listOf("source", "operation_id", "input_title", "input_prompt", "input_kind", "input_domain")) {
-                if (task[key] != null) requireString(task, key)
-            }
-            if (task.text("source").isNotEmpty() && task.text("operation_id").isNotEmpty()) {
-                require(taskOperations.add(task.text("source") to task.text("operation_id"))) { "Duplicate task operation" }
-            }
-            events(task.array("events"))
-        }
-        val proposalIds = mutableSetOf<String>()
-        state.array("proposals").forEach { item ->
-            val proposal = item.jsonObject
-            for (key in listOf("id", "path", "content", "source", "status")) requireString(proposal, key)
-            require(proposalIds.add(proposal.text("id")) && proposal.text("id").isNotBlank())
-            requireProposalPath(proposal.text("path")); requireContentSize(proposal.text("content"))
-            require(proposal["revision"] == JsonNull || (proposal["revision"] is JsonPrimitive && proposal["revision"]!!.jsonPrimitive.isString))
-            require(proposal.text("status") in setOf("pending", "applied", "rejected", "undone"))
-            for (key in listOf("operation_id", "input_content", "memory_mode", "created_at", "applied_at", "undone_at", "applied_revision")) {
-                if (proposal[key] != null) requireString(proposal, key)
-            }
-            if (proposal["input_revision"] != null) {
-                require(proposal["input_revision"] == JsonNull || (proposal["input_revision"] as? JsonPrimitive)?.isString == true)
-            }
-            if (proposal["memory_mode"] != null) require(proposal.text("memory_mode") in setOf("append", "proposal"))
-            if (proposal["before_exists"] != null) {
-                val existed = proposal.getValue("before_exists").jsonPrimitive.boolean
-                requireString(proposal, "before_content")
-                val before = proposal.text("before_content")
-                requireContentSize(before)
-                require(if (existed) hash(before.toByteArray(Charsets.UTF_8)) == proposal.optionalText("revision") else before.isEmpty() && proposal["revision"] == JsonNull)
-            }
-            if (proposal.text("status") == "undone") require(proposal["before_exists"] != null)
-        }
-        val memoryOperations = mutableSetOf<Pair<String, String>>()
-        state.array("proposals").forEach { item ->
-            val proposal = item.jsonObject
-            if (proposal.text("operation_id").isNotEmpty()) {
-                require(memoryOperations.add(proposal.text("source") to proposal.text("operation_id"))) { "Duplicate memory operation" }
-            }
-        }
-        state["fileTransaction"]?.let { value ->
-            val intent = value.jsonObject
-            requireProposalPath(intent.text("path")); requireContentSize(intent.text("content"))
-            val proposal = findEntry(state, "proposals", intent.text("proposalId"))
-            require(proposal["path"] == intent["path"])
-            if (intent.text("action") == "undo") {
-                require(proposal.text("status") == "applied" && proposal["applied_revision"] == intent["revision"])
-                require(proposal["before_content"] == intent["content"] && proposal["before_exists"] == intent["target_exists"])
-                if (!intent.getValue("target_exists").jsonPrimitive.boolean) {
-                    require(intent.text("archive_path") == undoArchivePath(proposal.text("id"), proposal.text("path")))
-                }
-            } else {
-                require(intent.text("action").isEmpty() || intent.text("action") == "apply")
-                require(proposal.text("status") == "pending" && proposal["content"] == intent["content"] && proposal["revision"] == intent["revision"])
-            }
-        }
+        StateValidator.validate(state, ::requireProposalPath) { requireContentSize(it); Unit }
     }
 
     private fun requireString(value: JsonObject, key: String) {
@@ -966,6 +946,14 @@ class LocalStore private constructor(private val root: File) {
         private val chatStatuses = setOf("idle", "running", "queued", "failed", "interrupted")
         private val eventTypes = setOf("user", "reply", "state", "tool_start", "tool_end", "error")
         private val reservedSegments = setOf("assistant-state", "assistant-archive", "credentials", "credential", "secrets", "secret", "tokens", "token", "tasks", "state.json", "con", "prn", "aux", "nul")
+
+        internal fun openRestoreRehearsal(context: Context, root: File,
+            observe: (BlankRestoreTransaction.RecoveryPoint) -> Unit = {}): LocalStore {
+            val canonical = root.canonicalFile
+            require(canonical == root.absoluteFile && canonical.parentFile == context.cacheDir.canonicalFile &&
+                canonical.name.matches(Regex("restore-rehearsal-[a-zA-Z0-9-]+"))) { "Restore rehearsals require a dedicated cache child" }
+            return LocalStore(canonical, isolatedRestore = true, observeRestoreRecovery = observe)
+        }
 
         /** Runs in a unique cache directory, never in the production filesDir. No Gradle required. */
         fun selfTest(context: Context): JsonObject {

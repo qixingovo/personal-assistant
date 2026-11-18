@@ -2,8 +2,10 @@ package ai.pa.android.local
 
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -18,11 +20,11 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
@@ -34,13 +36,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
-import java.util.zip.ZipEntry
-import java.util.zip.ZipOutputStream
 
-private val olive = Color(0xFF4F6E87)
-private val paper = Color(0xFFF5F8FC)
-private val soft = Color(0xFFF0F5FB)
-private val ink = Color(0xFF293340)
 private val active = setOf("running", "queued")
 private fun label(status: String) = when(status) {
     "running" -> "执行中"; "queued" -> "排队中"; "idle" -> "就绪"; "draft" -> "草稿"; "completed" -> "完成"; "failed" -> "待重试"
@@ -68,11 +64,25 @@ internal fun LocalApp(m: LocalViewModel = viewModel()) {
     var chatPositioned by remember { mutableStateOf(false) }
     val chatTail = chatEvents.lastOrNull()?.str("id")
     LaunchedEffect(chatEvents.size, chatTail, jumpMessage) {
-        val target = chatViewport.target(chatEvents.size, chatTail, jumpMessage)
-        if(target != null) chatList.requestScrollToItem(target)
+        val jump = jumpMessage
+        val target = chatViewport.target(chatEvents.size, chatTail, jump)
+        if(target != null) {
+            if(jump != null) {
+                chatList.scrollToItem(target)
+            } else {
+                chatList.scrollToItem(target)
+                val remaining = chatList.layoutInfo.let { info ->
+                    val last = info.visibleItemsInfo.lastOrNull()
+                    if(last != null && last.index == target) {
+                        (last.offset + last.size + info.afterContentPadding - info.viewportEndOffset).coerceAtLeast(0)
+                    } else 100_000
+                }
+                if(remaining > 0) chatList.scrollBy(remaining.toFloat())
+            }
+        }
         // Complete positioning before exposing a newly loaded history.
         if(chatEvents.isNotEmpty()) chatPositioned = true
-        if(jumpMessage != null && chatEvents.isNotEmpty()) jumpMessage = null
+        if(jump != null && chatEvents.isNotEmpty()) jumpMessage = null
     }
     LaunchedEffect(chatList) {
         var wasScrolling = false
@@ -91,18 +101,48 @@ internal fun LocalApp(m: LocalViewModel = viewModel()) {
         lifecycle.addObserver(observer); if(lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) start()
         onDispose { lifecycle.removeObserver(observer); job?.cancel() }
     }
+    val restoreEnabled = restoreAcceptanceEnabled(context)
+    var backupSelection by remember { mutableStateOf<Pair<android.net.Uri, BackupPreview>?>(null) }
+    var confirmRestore by remember { mutableStateOf(false) }
+    var backupMessage by remember { mutableStateOf<String?>(null) }
+    var backupBusy by remember { mutableStateOf(false) }
+    var previewJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+    val previewInput = remember { java.util.concurrent.atomic.AtomicReference<java.io.InputStream?>(null) }
     val export = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri ->
         if(uri != null) scope.launch {
-            try { withContext(Dispatchers.IO) { context.contentResolver.openOutputStream(uri)?.use { out -> ZipOutputStream(out).use { zip ->
-                m.store.exportFiles().forEach { (name, bytes) -> zip.putNextEntry(ZipEntry(name)); zip.write(bytes); zip.closeEntry() }
-            } } ?: error("打开导出文件失败") } }
-            catch(e: Exception) { m.error = e.message }
+            backupBusy = true
+            try {
+                withContext(Dispatchers.IO) {
+                    val version = context.packageManager.getPackageInfo(context.packageName, 0).versionName.orEmpty()
+                    val files = m.store.exportFiles()
+                    context.contentResolver.openOutputStream(uri, "wt")?.use { out -> BackupArchive.write(out, files, version) }
+                        ?: error("output")
+                }
+                backupMessage = "备份已导出，包含版本清单与校验值；不含凭据和归档原文。请保留在应用之外的位置。"
+            } catch(e: kotlinx.coroutines.CancellationException) { throw e }
+            catch(e: Exception) { backupMessage = "备份导出未完成。目标位置可能留下不完整文件，请勿作为备份使用；手机原资料保持不变。" }
+            finally { backupBusy = false }
         }
     }
-    MaterialTheme(typography = readingTypography, colorScheme = lightColorScheme(primary = olive, onPrimary = Color.White, primaryContainer = Color(0xFFDCEBFA),
-        onPrimaryContainer = ink, secondaryContainer = Color(0xFFDCEBFA), onSecondaryContainer = ink,
-        background = paper, surface = paper, surfaceVariant = soft, onSurface = ink, onSurfaceVariant = Color(0xFF696F61))) {
-        Box(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(Color(0xFFB8D9EF), Color(0xFFE5EDF5), Color(0xFFFFDFC1))))) {
+    val inspectBackup = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if(uri != null) previewJob = scope.launch {
+            backupBusy = true
+            try {
+                backupSelection = uri to withContext(Dispatchers.IO) {
+                    val job = kotlin.coroutines.coroutineContext[kotlinx.coroutines.Job]!!
+                    context.contentResolver.openInputStream(uri)?.use { input ->
+                        previewInput.set(input)
+                        try { BackupArchive.previewForBlankRestore(input, m.store.backupTargetSnapshot()) { if(!job.isActive) throw kotlinx.coroutines.CancellationException() } }
+                        finally { previewInput.compareAndSet(input, null) }
+                    } ?: error("input")
+                }
+            } catch(e: kotlinx.coroutines.CancellationException) { throw e }
+            catch(e: Exception) { backupMessage = backupErrorMessage(e) }
+            finally { backupBusy = false }
+        }
+    }
+    MaterialTheme(typography = readingTypography, colorScheme = todayColorScheme) {
+        Box(Modifier.fillMaxSize().background(TodayPalette.pageBrush)) {
         Scaffold(modifier = Modifier.fillMaxSize().imePadding(), containerColor = Color.Transparent,
             topBar = { Box(Modifier.statusBarsPadding()) {
                 when {
@@ -128,10 +168,23 @@ internal fun LocalApp(m: LocalViewModel = viewModel()) {
                 sendEnabled = !m.busy && !m.diagnosing && m.input.isNotBlank() && m.data.str("chatStatus", "idle") !in active,
                 showComposer = !settingsHome && m.tab == 0,
             ) }) { inset -> Column(Modifier.fillMaxSize().padding(inset)) {
-                m.error?.let { error -> Surface(color = MaterialTheme.colorScheme.errorContainer) { Row(Modifier.fillMaxWidth().padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text(error, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall); TextButton(onClick = { m.error = null }) { Text("收起") }
-                } } }
-                if(settingsHome) SettingsHome(m, { settingsHome = false }, { settings = true }, { export.launch("personal-assistant-backup.zip") }) else when(m.tab) {
+                m.error?.let { error ->
+                    Surface(
+                        color = TodayPalette.Danger.container,
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, TodayPalette.Danger.border),
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+                    ) {
+                        Row(
+                            Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(error, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, color = TodayPalette.Danger.text)
+                            TextButton(onClick = { m.error = null }) { Text("收起") }
+                        }
+                    }
+                }
+                if(settingsHome) SettingsHome(m, { settingsHome = false }, { settings = true }, { if(!backupBusy) export.launch("personal-assistant-backup.zip") }, { if(!backupBusy) inspectBackup.launch(arrayOf("application/zip", "application/octet-stream")) }) else when(m.tab) {
                     4 -> DiaryPage(m.store) { m.error = it }
                     0 -> Chat(m, { settings = true }, chatList, chatPositioned || chatEvents.isEmpty())
                     1 -> Today(m, { newItem = "todo" }, { briefingEditor = true }, briefingVersion)
@@ -144,7 +197,7 @@ internal fun LocalApp(m: LocalViewModel = viewModel()) {
             onDismissRequest = { searching = false },
             properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
         ) {
-            Box(Modifier.fillMaxSize().background(Color(0xFFF1F2F7)).systemBarsPadding().imePadding()) {
+            Box(Modifier.fillMaxSize().background(TodayPalette.pageBrush).systemBarsPadding().imePadding()) {
                 TodaySearchPage(m, { searching = false }, onFile = { name ->
                     val move = { searching = false; settingsHome = false; m.tab = 3; m.openFile(name) }
                     if(m.dirty) { searching = false; discard = move } else move()
@@ -156,6 +209,44 @@ internal fun LocalApp(m: LocalViewModel = viewModel()) {
         }
         if(briefingEditor) BriefingPreferencesSheet(onDismiss = { briefingEditor = false }, onSaved = { briefingVersion++ })
         if(scheduledInfo) AlertDialog(onDismissRequest = { scheduledInfo = false }, title = { Text("新建定时任务") }, text = { Text("菜单入口已就位。自动定时执行与重启恢复将在 R4 接通，当前尚未创建计划。普通任务可离线保存为草稿；待办提醒要求仍在今日页管理。") }, confirmButton = { TextButton(onClick = { scheduledInfo = false }) { Text("知道了") } })
+        if(backupBusy) AlertDialog(onDismissRequest = {}, title = { Text("正在处理备份") }, text = { LinearProgressIndicator(Modifier.fillMaxWidth()) }, confirmButton = {
+            if(previewJob?.isActive == true) TextButton(onClick = {
+                previewJob?.cancel()
+                scope.launch(Dispatchers.IO) { runCatching { previewInput.getAndSet(null)?.close() } }
+            }) { Text("取消预览") }
+        })
+        backupSelection?.let { (uri, preview) ->
+            val bound = preview.blankRestore as? BlankRestorePreflight.Bound
+            val eligible = restoreEnabled && bound != null && (preview.planInspection?.blockedPending ?: 0) == 0
+            if(confirmRestore && eligible) AlertDialog(
+                onDismissRequest = { confirmRestore = false }, title = { Text("确认恢复到空白应用") },
+                text = { Text("将恢复这份备份中的资料、待办和助理记录。已有个人数据时会停止；凭据、偏好及归档不导入，任务不会自动执行。") },
+                dismissButton = { TextButton(onClick = { confirmRestore = false }) { Text("取消恢复") } },
+                confirmButton = { TextButton(onClick = {
+                    if(!backupBusy) {
+                        backupBusy = true
+                        confirmRestore = false
+                        backupSelection = null
+                        scope.launch {
+                            try {
+                                withContext(Dispatchers.IO) {
+                                    context.contentResolver.openInputStream(uri)?.use { m.store.restoreAcceptedBackup(it, bound) }
+                                        ?: error("input")
+                                }
+                                m.refresh()
+                                backupMessage = "恢复完成。资料和助理记录已导入，任务不会自动执行。"
+                            } catch(e: kotlinx.coroutines.CancellationException) { throw e }
+                            catch(e: Exception) { backupMessage = restoreFailureMessage(e) }
+                            finally { backupBusy = false }
+                        }
+                    }
+                }) { Text("确认恢复") } }
+            ) else BackupPreviewDialog(preview, onPrepareRestore = if(eligible) ({ confirmRestore = true }) else null) {
+                confirmRestore = false
+                backupSelection = null
+            }
+        }
+        backupMessage?.let { message -> AlertDialog(onDismissRequest = { backupMessage = null }, title = { Text("备份") }, text = { Text(message) }, confirmButton = { TextButton(onClick = { backupMessage = null }) { Text("知道了") } }) }
         if(settings) Settings(m) { settings = false }
         if(newItem.isNotBlank()) NewItem(m, newItem) { newItem = "" }
         discard?.let { action -> AlertDialog(onDismissRequest = { discard = null }, title = { Text("保留当前编辑？") },
@@ -166,30 +257,119 @@ internal fun LocalApp(m: LocalViewModel = viewModel()) {
 }
 
 @Composable
-private fun Heading(title: String, subtitle: String, action: (@Composable () -> Unit)? = null) {
-    Row(Modifier.fillMaxWidth().padding(20.dp), verticalAlignment = Alignment.CenterVertically) {
-        Column(Modifier.weight(1f)) { Text(title, fontSize = 25.sp, fontWeight = FontWeight.SemiBold); Text(subtitle, style = MaterialTheme.typography.bodySmall, color = olive) }
-        action?.invoke()
-    }
-}
-@Composable
 private fun Bubble(e: JsonObject) {
     TodayMessage(e.str("type"), e.str("content"))
 }
+
 @Composable
 private fun Chat(m: LocalViewModel, settings: () -> Unit, list: androidx.compose.foundation.lazy.LazyListState, positioned: Boolean) {
     val events = m.data.rows("events"); val status = m.data.str("chatStatus", "idle")
     Column(Modifier.fillMaxSize()) {
-        if(!m.configured) Surface(color = soft, modifier = Modifier.padding(horizontal = 16.dp)) { Column(Modifier.padding(12.dp)) {
-            Text("可以先离线记录资料和待办。联网对话需配置你自己的模型服务。", style = MaterialTheme.typography.bodySmall)
-            TextButton(onClick = settings) { Text("配置模型，不需要电脑服务器") }
-        } }
-        if(events.isEmpty()) Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(28.dp), verticalArrangement = Arrangement.Center) { Text("今天，从什么开始？", fontSize = 24.sp); Text("你的资料和待办保存在手机。明确要求记住的事实会保存并可撤销，推测先确认；复杂工作可分派独立任务。", Modifier.padding(top = 12.dp), color = olive) }
-        else LazyColumn(Modifier.weight(1f).then(if(positioned) Modifier else Modifier.graphicsLayer { alpha = 0f }), state = list, contentPadding = PaddingValues(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) { items(events, key = { it.str("id") }) { e -> TodayMessage(e.str("type"), e.str("content"), chatNotice(e.str("content"), m.data.rows("tasks")), { id -> m.selectedTask = id; m.tab = 2 }) } }
-        if(m.data.str("error").isNotBlank()) Text(m.data.str("error"), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(horizontal = 20.dp))
-        if(status in active || status in setOf("failed", "interrupted")) Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
-            if(status in active) TextButton(onClick = m::cancelChat) { Text("停止") }
-            if(status in setOf("failed", "interrupted")) TextButton(onClick = m::retry) { Text("确认重试上条消息") }
+        if(!m.configured) {
+            Surface(
+                color = TodayPalette.CardPure.copy(alpha = 0.94f),
+                shape = RoundedCornerShape(14.dp),
+                border = BorderStroke(1.dp, TodayPalette.BorderSubtle),
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+            ) {
+                Column(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 9.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    Text(
+                        "可以先离线记录资料和待办。联网对话需配置你自己的模型服务。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TodayPalette.InkSecondary,
+                    )
+                    TextButton(
+                        onClick = settings,
+                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp),
+                        modifier = Modifier.align(Alignment.End).defaultMinSize(minHeight = 36.dp),
+                    ) {
+                        Text("配置模型，不需要电脑服务器")
+                    }
+                }
+            }
+        }
+        if(events.isEmpty()) {
+            Column(
+                modifier = Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()).padding(24.dp),
+                verticalArrangement = Arrangement.Center,
+            ) {
+                Surface(
+                    color = TodayPalette.CardPure.copy(alpha = 0.9f),
+                    shape = RoundedCornerShape(20.dp),
+                    border = BorderStroke(1.dp, TodayPalette.BorderSubtle),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(Modifier.padding(22.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text("今天，从什么开始？", style = MaterialTheme.typography.headlineSmall, color = TodayPalette.Ink)
+                        Text(
+                            "你的资料和待办保存在手机。明确要求记住的事实会保存并可撤销，推测先确认；复杂工作可分派独立任务。",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = TodayPalette.InkSecondary,
+                        )
+                    }
+                }
+            }
+        } else {
+            LazyColumn(
+                modifier = Modifier.weight(1f).then(if(positioned) Modifier else Modifier.graphicsLayer { alpha = 0f }),
+                state = list,
+                contentPadding = PaddingValues(top = 6.dp, bottom = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                items(events, key = { it.str("id") }) { e ->
+                    TodayMessage(
+                        type = e.str("type"),
+                        content = e.str("content"),
+                        notice = chatNotice(e.str("content"), m.data.rows("tasks")),
+                        onOpenTask = { id -> m.selectedTask = id; m.tab = 2 },
+                    )
+                }
+            }
+        }
+        if(m.data.str("error").isNotBlank()) {
+            Surface(
+                color = TodayPalette.Danger.container,
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(1.dp, TodayPalette.Danger.border),
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+            ) {
+                Text(
+                    m.data.str("error"),
+                    color = TodayPalette.Danger.text,
+                    style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                )
+            }
+        }
+        if(status in active || status in setOf("failed", "interrupted")) {
+            val isActive = status in active
+            val barTone = if(isActive) TodayPalette.Running else TodayPalette.Warning
+            Surface(
+                color = barTone.container,
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(1.dp, barTone.border),
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = if(isActive) "主助理正在处理…" else "上条请求未完成",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = barTone.text,
+                        modifier = Modifier.weight(1f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if(isActive) TextButton(onClick = m::cancelChat) { Text("停止") }
+                    if(status in setOf("failed", "interrupted")) TextButton(onClick = m::retry) { Text("确认重试上条消息") }
+                }
+            }
         }
     }
 }
@@ -200,47 +380,124 @@ private fun Today(m: LocalViewModel, add: () -> Unit, editBriefing: () -> Unit, 
     val applied = m.data.rows("proposals").filter { it.str("status") == "applied" }.takeLast(20).reversed()
     var reminderId by remember { mutableStateOf<String?>(null) }
     var reminderText by remember { mutableStateOf("") }
-    if(reminderId != null) AlertDialog(onDismissRequest = { reminderId = null }, title = { Text("记录提醒要求") }, text = { Column {
-        Text("请写明提前多久或具体提醒时间。这里只保存要求，系统通知尚未接通。")
-        OutlinedTextField(reminderText, { reminderText = it }, label = { Text("例如：提前30分钟") })
+    if(reminderId != null) AlertDialog(onDismissRequest = { reminderId = null }, title = { Text("记录提醒要求") }, text = { Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text("请写明提前多久或具体提醒时间。这里只保存要求，系统通知尚未接通。", style = MaterialTheme.typography.bodyMedium)
+        OutlinedTextField(reminderText, { reminderText = it }, label = { Text("例如：提前30分钟") }, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp))
     } }, confirmButton = { TextButton(onClick = { m.setReminder(reminderId!!, reminderText); reminderId = null }, enabled = reminderText.isNotBlank() && !m.busy) { Text("保存要求") } }, dismissButton = { TextButton(onClick = { reminderId = null }) { Text("返回") } })
     Column(Modifier.fillMaxSize()) {
-        LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             item { BriefingPreferenceSummary(briefingVersion, editBriefing) }
-            item { Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) { Text("今日待办", style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f)); TextButton(onClick = add) { Text("＋待办") } } }
-            if(todos.isEmpty()) item { Text("还没有待办，点击“＋待办”记录一件事。", color = olive) }
-            items(todos) { todo -> Surface(color = soft, shape = RoundedCornerShape(16.dp)) { Row(Modifier.fillMaxWidth().padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                Checkbox(todo.str("status") == "done", { m.todoDone(todo.str("id"), it) }); Column { Text(todo.str("title")); if(todo.str("due").isNotBlank()) Text(todo.str("due"), color = olive)
-                    if(todo.str("reminder_status").isNotBlank()) {
-                        Text(if(todo.str("reminder_status") == "pending_time") "提醒时间待补充 · 通知未生效" else "提醒要求：${todo.str("reminder_text")} · 通知未生效", style = MaterialTheme.typography.labelSmall)
-                        TextButton(onClick = { reminderId = todo.str("id"); reminderText = todo.str("reminder_text") }) { Text("填写/修改提醒要求") }
+            item {
+                Row(Modifier.fillMaxWidth().padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text("今日待办", style = MaterialTheme.typography.titleLarge, color = TodayPalette.Ink, modifier = Modifier.weight(1f))
+                    TextButton(onClick = add) { Text("＋待办", fontWeight = FontWeight.Medium) }
+                }
+            }
+            if(todos.isEmpty()) item {
+                Surface(color = TodayPalette.CardSoft, shape = RoundedCornerShape(16.dp), border = BorderStroke(1.dp, TodayPalette.BorderSoft), modifier = Modifier.fillMaxWidth()) {
+                    Text("还没有待办，点击“＋待办”记录一件事。", color = TodayPalette.Muted, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(16.dp))
+                }
+            }
+            items(todos) { todo ->
+                Surface(
+                    color = TodayPalette.CardPure,
+                    shape = RoundedCornerShape(16.dp),
+                    border = BorderStroke(1.dp, TodayPalette.BorderSubtle),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Checkbox(todo.str("status") == "done", { m.todoDone(todo.str("id"), it) })
+                        Column(Modifier.weight(1f).padding(end = 6.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                            Text(todo.str("title"), style = MaterialTheme.typography.titleMedium, color = TodayPalette.Ink)
+                            if(todo.str("due").isNotBlank()) Text(todo.str("due"), style = MaterialTheme.typography.bodySmall, color = TodayPalette.Primary)
+                            if(todo.str("reminder_status").isNotBlank()) {
+                                Text(
+                                    if(todo.str("reminder_status") == "pending_time") "提醒时间待补充 · 通知未生效"
+                                    else "提醒要求：${todo.str("reminder_text")} · 通知未生效",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = TodayPalette.Muted,
+                                )
+                                TextButton(
+                                    onClick = { reminderId = todo.str("id"); reminderText = todo.str("reminder_text") },
+                                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp),
+                                    modifier = Modifier.defaultMinSize(minHeight = 36.dp),
+                                ) { Text("填写/修改提醒要求") }
+                            }
+                        }
                     }
                 }
-            } } }
-            item { Text("待确认的记忆整理", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(top = 15.dp)) }
-            if(proposals.isEmpty()) item { Text("助理整理的长期记忆建议会出现在这里，不直接覆盖原文。", color = olive) }
-            items(proposals) { p -> Surface(color = soft, shape = RoundedCornerShape(16.dp)) { Column(Modifier.fillMaxWidth().padding(14.dp)) {
-                Text(p.str("path"), fontWeight = FontWeight.Bold); Text(p.str("content"), maxLines = 12); Text("来源：${p.str("source")}", style = MaterialTheme.typography.labelSmall)
-                if(p.str("proposal_conflict") == "true") Text("原文已更新或归档，这份旧建议暂存为历史。请先查看当前原文，避免覆盖新修改。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
-                Row {
-                    TextButton(onClick = { m.proposal(p.str("id"), true) }, enabled = !m.busy && p.str("can_apply") == "true") { Text("确认保存") }
-                    if(p.str("document_status") != "absent") TextButton(onClick = { m.openFile(p.str("path")); m.tab = 3 }, enabled = !m.busy) { Text("查看原文") }
-                    TextButton(onClick = { m.proposal(p.str("id"), false) }, enabled = !m.busy) { Text("忽略") }
+            }
+            item { Text("待确认的记忆整理", style = MaterialTheme.typography.titleMedium, color = TodayPalette.Ink, modifier = Modifier.padding(top = 10.dp)) }
+            if(proposals.isEmpty()) item {
+                Surface(color = TodayPalette.CardSoft, shape = RoundedCornerShape(16.dp), border = BorderStroke(1.dp, TodayPalette.BorderSoft), modifier = Modifier.fillMaxWidth()) {
+                    Text("助理整理的长期记忆建议会出现在这里，不直接覆盖原文。", color = TodayPalette.Muted, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(16.dp))
                 }
-            } } }
-            item { Text("记忆保存记录（最近20项）", style = MaterialTheme.typography.titleMedium); Text("以下是历史保存快照，当前事实以资料中的原文为准。", style = MaterialTheme.typography.bodySmall, color = olive) }
-            items(applied) { p -> Surface(color = soft, shape = RoundedCornerShape(16.dp)) { Column(Modifier.fillMaxWidth().padding(14.dp)) {
-                Text(p.str("path"), fontWeight = FontWeight.Bold)
-                Text(when(p.str("document_status")) { "absent" -> "原文已归档或移出 · 以下仅为历史快照"; "changed" -> "原文已有更新 · 以下不是当前版本"; else -> "保存时快照" }, style = MaterialTheme.typography.labelSmall, color = olive)
-                Text(p.str("content"), maxLines = 8)
-                Text("来源：${p.str("source")}", style = MaterialTheme.typography.labelSmall)
-                Row {
-                    TextButton(onClick = { m.openFile(p.str("path")); m.tab = 3 }, enabled = !m.busy && p.str("document_status") != "absent") { Text("查看/编辑当前原文") }
-                    TextButton(onClick = { m.undoMemory(p.str("id")) }, enabled = !m.busy && p.str("can_undo") == "true") { Text("撤销本次保存") }
+            }
+            items(proposals) { p ->
+                Surface(
+                    color = TodayPalette.CardPure,
+                    shape = RoundedCornerShape(16.dp),
+                    border = BorderStroke(1.dp, TodayPalette.BorderSubtle),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(p.str("path"), style = MaterialTheme.typography.labelLarge, color = TodayPalette.Primary, fontWeight = FontWeight.SemiBold)
+                        Text(p.str("content"), style = MaterialTheme.typography.bodyMedium, color = TodayPalette.Ink, maxLines = 12)
+                        Text("来源：${p.str("source")}", style = MaterialTheme.typography.labelSmall, color = TodayPalette.Muted)
+                        if(p.str("proposal_conflict") == "true") {
+                            Surface(color = TodayPalette.Danger.container, shape = RoundedCornerShape(10.dp), border = BorderStroke(1.dp, TodayPalette.Danger.border)) {
+                                Text("原文已更新或归档，这份旧建议暂存为历史。请先查看当前原文，避免覆盖新修改。", style = MaterialTheme.typography.bodySmall, color = TodayPalette.Danger.text, modifier = Modifier.padding(10.dp))
+                            }
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            TextButton(onClick = { m.proposal(p.str("id"), true) }, enabled = !m.busy && p.str("can_apply") == "true") { Text("确认保存") }
+                            if(p.str("document_status") != "absent") TextButton(onClick = { m.openFile(p.str("path")); m.tab = 3 }, enabled = !m.busy) { Text("查看原文") }
+                            TextButton(onClick = { m.proposal(p.str("id"), false) }, enabled = !m.busy) { Text("忽略") }
+                        }
+                    }
                 }
-                if(p.str("can_undo") != "true") Text("原文后续有变更，请在资料中编辑；撤销保留版本检查。", style = MaterialTheme.typography.labelSmall)
-            } } }
-            item { Text("日历、系统通知提醒、微信和应用使用统计尚未接入。", color = olive, style = MaterialTheme.typography.bodySmall) }
+            }
+            item {
+                Column(Modifier.padding(top = 10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text("记忆保存记录（最近20项）", style = MaterialTheme.typography.titleMedium, color = TodayPalette.Ink)
+                    Text("以下是历史保存快照，当前事实以资料中的原文为准。", style = MaterialTheme.typography.bodySmall, color = TodayPalette.Muted)
+                }
+            }
+            items(applied) { p ->
+                Surface(
+                    color = TodayPalette.CardPure,
+                    shape = RoundedCornerShape(16.dp),
+                    border = BorderStroke(1.dp, TodayPalette.BorderSubtle),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text(p.str("path"), style = MaterialTheme.typography.labelLarge, color = TodayPalette.Primary, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                            val snapTone = when(p.str("document_status")) {
+                                "absent" -> TodayPalette.Warning
+                                "changed" -> TodayPalette.Running
+                                else -> TodayPalette.Success
+                            }
+                            StatusBadge(
+                                when(p.str("document_status")) {
+                                    "absent" -> "已归档"
+                                    "changed" -> "原文已更新"
+                                    else -> "保存时快照"
+                                },
+                                snapTone,
+                            )
+                        }
+                        Text(p.str("content"), style = MaterialTheme.typography.bodyMedium, color = TodayPalette.Ink, maxLines = 8)
+                        Text("来源：${p.str("source")}", style = MaterialTheme.typography.labelSmall, color = TodayPalette.Muted)
+                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            TextButton(onClick = { m.openFile(p.str("path")); m.tab = 3 }, enabled = !m.busy && p.str("document_status") != "absent") { Text("查看/编辑当前原文") }
+                            TextButton(onClick = { m.undoMemory(p.str("id")) }, enabled = !m.busy && p.str("can_undo") == "true") { Text("撤销本次保存") }
+                        }
+                        if(p.str("can_undo") != "true") Text("原文后续有变更，请在资料中编辑；撤销保留版本检查。", style = MaterialTheme.typography.labelSmall, color = TodayPalette.Muted)
+                    }
+                }
+            }
+            item { Text("日历、系统通知提醒、微信和应用使用统计尚未接入。", color = TodayPalette.Muted, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = 4.dp, bottom = 8.dp)) }
         }
     }
 }
@@ -255,62 +512,244 @@ internal fun Work(m: LocalViewModel, workTab: Int, onWorkTab: (Int) -> Unit) {
     Column(Modifier.fillMaxSize()) {
         if(task == null) {
             TaskModeSelector(workTab, onWorkTab)
-            if(workTab == 1) Column(Modifier.fillMaxWidth().padding(24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text("定时任务尚未启用", style = MaterialTheme.typography.titleLarge)
-                Text("定时任务用于在指定时间执行一次，或按周期自动执行。此能力将在 R4 接入。", color = olive)
-                Text("当前页面不会创建或执行计划。带截止时间的待办仍在「今日」和「资料 → 待办」中管理，不属于自动执行任务。", style = MaterialTheme.typography.bodyMedium)
-            } else LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                if(tasks.isEmpty()) item { Text("在主对话里说出需求，助理可自动分工。也可离线创建任务草稿。", color = olive) }
-                items(tasks) { t -> Surface(color = soft, shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth().clickable { m.selectedTask = t.str("id") }) {
-                    Column(Modifier.padding(18.dp)) { Text(t.str("title"), fontWeight = FontWeight.Bold); Text("${t.str("domain")} · ${label(t.str("status"))}", color = olive) }
-                } }
+            if(workTab == 1) Column(Modifier.fillMaxWidth().padding(16.dp)) {
+                Surface(
+                    color = TodayPalette.CardPure,
+                    shape = RoundedCornerShape(18.dp),
+                    border = BorderStroke(1.dp, TodayPalette.BorderSubtle),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("定时任务尚未启用", style = MaterialTheme.typography.titleLarge, color = TodayPalette.Ink)
+                        Text("定时任务用于在指定时间执行一次，或按周期自动执行。此能力将在 R4 接入。", style = MaterialTheme.typography.bodyMedium, color = TodayPalette.InkSecondary)
+                        Text("当前页面不会创建或执行计划。带截止时间的待办仍在「今日」和「资料 → 待办」中管理，不属于自动执行任务。", style = MaterialTheme.typography.bodySmall, color = TodayPalette.Muted)
+                    }
+                }
+            } else LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                if(tasks.isEmpty()) item {
+                    Surface(
+                        color = TodayPalette.CardPure.copy(alpha = 0.9f),
+                        shape = RoundedCornerShape(16.dp),
+                        border = BorderStroke(1.dp, TodayPalette.BorderSubtle),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            "在主对话里说出需求，助理可自动分工。也可离线创建任务草稿。",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = TodayPalette.InkSecondary,
+                            modifier = Modifier.padding(16.dp),
+                        )
+                    }
+                }
+                items(tasks, key = { it.str("id") }) { t ->
+                    val status = t.str("status")
+                    val domainLabel = when(t.str("domain")) { "life" -> "生活"; "learning" -> "学习"; "projects" -> "项目"; else -> t.str("domain") }
+                    val preview = (if(t.str("kind") in setOf("general", "research")) taskContinuationResult(t) else t.str("result"))
+                        .lineSequence().map { it.trim().trimStart('#', '>', '-', '*', ' ') }.firstOrNull { it.isNotBlank() }
+                        ?: t.str("prompt").lineSequence().firstOrNull { it.isNotBlank() }.orEmpty()
+                    Surface(
+                        color = TodayPalette.CardPure,
+                        shape = RoundedCornerShape(16.dp),
+                        border = BorderStroke(1.dp, TodayPalette.BorderSubtle),
+                        modifier = Modifier.fillMaxWidth().clickable { m.selectedTask = t.str("id") },
+                    ) {
+                        Column(Modifier.padding(horizontal = 16.dp, vertical = 14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Text(
+                                    t.str("title"),
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = TodayPalette.Ink,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                StatusBadge(label(status), TodayPalette.statusTone(status))
+                            }
+                            if(preview.isNotBlank()) {
+                                Text(preview, style = MaterialTheme.typography.bodySmall, color = TodayPalette.InkSecondary, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            }
+                            Text("$domainLabel · ${t.str("domain")} · ${t.str("kind")}", style = MaterialTheme.typography.labelSmall, color = TodayPalette.Muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                }
             }
         } else {
-            LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                item { Text(label(task.str("status")), style = MaterialTheme.typography.labelLarge, color = olive) }
-                item { Text(task.str("title"), style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold) }
-                val answer = if(task.str("kind") in setOf("general", "research")) taskContinuationResult(task) else task.str("result")
-                if(answer.isNotBlank()) item {
-                    Surface(color = Color.White, shape = RoundedCornerShape(20.dp)) { Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Text(if(task.str("status") == "completed") "完整结果" else "上次成功结果 · 本轮${label(task.str("status"))}", fontWeight = FontWeight.SemiBold, color = olive)
-                        ReadableMarkdown(answer)
-                        Text("— 结果结束 —", style = MaterialTheme.typography.labelMedium, color = olive, modifier = Modifier.align(Alignment.CenterHorizontally))
-                    } }
-                } else item { Text(if(task.str("status") in active) "任务正在处理，完成后在这里显示结果。" else "尚无成功结果，可在下方开始或重试。", color = olive) }
-                if(task.str("error").isNotBlank()) item { Text(task.str("error"), color = MaterialTheme.colorScheme.error) }
+            val taskStatus = task.str("status")
+            val tone = TodayPalette.statusTone(taskStatus)
+            val answer = if(task.str("kind") in setOf("general", "research")) taskContinuationResult(task) else task.str("result")
+            LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 item {
-                    TextButton(onClick = { showTaskPrompt = !showTaskPrompt }) { Text(if(showTaskPrompt) "收起原始需求" else "查看原始需求") }
-                    if(showTaskPrompt) SelectionContainer { Text(task.str("prompt")) }
-                }
-                item { TextButton(onClick = { showTaskHistory = !showTaskHistory }) { Text(if(showTaskHistory) "收起执行记录" else "查看执行记录（${task.rows("events").size}条）") } }
-                if(showTaskHistory) items(taskDisplayEvents(task)) { Bubble(it) }
-                if(task.str("kind") == "coding") item { Column {
-                    Text("此任务默认留在手机等待。可选连接电脑后，由你确认发送；日常对话不依赖此连接。", color = olive)
-                    if(m.computerAddress.isBlank()) Text("需要时在模型设置底部填写可选电脑连接。", style = MaterialTheme.typography.bodySmall)
-                    else {
-                        TextButton(onClick = { m.dispatchComputer(task.str("id")) }, enabled = !m.busy) { Text("确认发送到电脑执行") }
-                        if(m.computer.mapped(task.str("id"))) Row { TextButton(onClick = { m.fetchComputer(task.str("id")) }, enabled = !m.busy) { Text("读取电脑结果") }; TextButton(onClick = { m.cancelComputer(task.str("id")) }, enabled = !m.busy) { Text("请求电脑停止") } }
+                    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            StatusBadge(label(taskStatus), tone)
+                            Text(
+                                "${task.str("domain")} · ${task.str("kind")}",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = TodayPalette.Muted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Text(task.str("title"), style = MaterialTheme.typography.titleLarge, color = TodayPalette.Ink)
                     }
-                } }
+                }
+                if(task.str("error").isNotBlank()) item {
+                    Surface(
+                        color = TodayPalette.Danger.container,
+                        shape = RoundedCornerShape(14.dp),
+                        border = BorderStroke(1.dp, TodayPalette.Danger.border),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(Modifier.padding(horizontal = 14.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text("执行提示", style = MaterialTheme.typography.labelLarge, color = TodayPalette.Danger.text, fontWeight = FontWeight.SemiBold)
+                            SelectionContainer {
+                                Text(task.str("error"), style = MaterialTheme.typography.bodyMedium, color = TodayPalette.Danger.text)
+                            }
+                        }
+                    }
+                }
+                if(answer.isNotBlank()) item {
+                    Surface(
+                        color = TodayPalette.CardPure,
+                        shape = RoundedCornerShape(18.dp),
+                        border = BorderStroke(1.dp, TodayPalette.BorderSubtle),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Text(
+                                text = if(taskStatus == "completed") "完整结果" else "上次成功结果 · 本轮${label(taskStatus)}",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if(taskStatus == "completed") TodayPalette.Primary else tone.text,
+                            )
+                            HorizontalDivider(color = TodayPalette.BorderSoft)
+                            ReadableMarkdown(answer)
+                            HorizontalDivider(color = TodayPalette.BorderSoft)
+                            Text("— 结果结束 —", style = MaterialTheme.typography.labelMedium, color = TodayPalette.Muted, modifier = Modifier.align(Alignment.CenterHorizontally))
+                        }
+                    }
+                } else item {
+                    Surface(
+                        color = TodayPalette.CardSoft,
+                        shape = RoundedCornerShape(14.dp),
+                        border = BorderStroke(1.dp, TodayPalette.BorderSoft),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = if(taskStatus in active) "任务正在处理，完成后在这里显示结果。" else "尚无成功结果，可在下方开始或重试。",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = TodayPalette.InkSecondary,
+                            modifier = Modifier.padding(14.dp),
+                        )
+                    }
+                }
+                item {
+                    Surface(
+                        color = TodayPalette.CardSoft,
+                        shape = RoundedCornerShape(14.dp),
+                        border = BorderStroke(1.dp, TodayPalette.BorderSoft),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(Modifier.padding(horizontal = 12.dp, vertical = 4.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text("原始需求", style = MaterialTheme.typography.labelLarge, color = TodayPalette.InkSecondary)
+                                TextButton(onClick = { showTaskPrompt = !showTaskPrompt }) { Text(if(showTaskPrompt) "收起原始需求" else "查看原始需求") }
+                            }
+                            if(showTaskPrompt) {
+                                HorizontalDivider(color = TodayPalette.BorderSoft)
+                                SelectionContainer {
+                                    Text(task.str("prompt"), style = MaterialTheme.typography.bodyMedium, color = TodayPalette.Ink, modifier = Modifier.padding(vertical = 10.dp))
+                                }
+                            }
+                            HorizontalDivider(color = TodayPalette.BorderSoft)
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text("执行过程", style = MaterialTheme.typography.labelLarge, color = TodayPalette.InkSecondary)
+                                TextButton(onClick = { showTaskHistory = !showTaskHistory }) { Text(if(showTaskHistory) "收起执行记录" else "查看执行记录（${task.rows("events").size}条）") }
+                            }
+                        }
+                    }
+                }
+                if(showTaskHistory) items(taskDisplayEvents(task)) { Bubble(it) }
+                if(task.str("kind") == "coding") item {
+                    Surface(
+                        color = TodayPalette.Warning.container,
+                        shape = RoundedCornerShape(14.dp),
+                        border = BorderStroke(1.dp, TodayPalette.Warning.border),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text("此任务默认留在手机等待。可选连接电脑后，由你确认发送；日常对话不依赖此连接。", style = MaterialTheme.typography.bodySmall, color = TodayPalette.Warning.text)
+                            if(m.computerAddress.isBlank()) {
+                                Text("需要时在模型设置底部填写可选电脑连接。", style = MaterialTheme.typography.bodySmall, color = TodayPalette.InkSecondary)
+                            } else {
+                                TextButton(onClick = { m.dispatchComputer(task.str("id")) }, enabled = !m.busy) { Text("确认发送到电脑执行") }
+                                if(m.computer.mapped(task.str("id"))) Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    TextButton(onClick = { m.fetchComputer(task.str("id")) }, enabled = !m.busy) { Text("读取电脑结果") }
+                                    TextButton(onClick = { m.cancelComputer(task.str("id")) }, enabled = !m.busy) { Text("请求电脑停止") }
+                                }
+                            }
+                        }
+                    }
+                }
             }
-            if(task.str("status") in active) TextButton(onClick = { m.cancelTask(task.str("id")) }) { Text("停止任务") }
-            else Surface(color = paper, tonalElevation = 1.dp) {
-                Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text("阅读结果", style = MaterialTheme.typography.labelMedium, color = olive, modifier = Modifier.weight(1f))
-                    TextButton(onClick = { showFollow = true }) { Text(when(task.str("status")) { "draft" -> "开始执行"; "failed", "interrupted", "cancelled" -> "补充 / 重试"; else -> "补充要求" }) }
+            if(taskStatus in active) {
+                Surface(color = TodayPalette.CardPure, border = BorderStroke(1.dp, TodayPalette.BorderSoft)) {
+                    Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text("任务执行中…", style = MaterialTheme.typography.labelMedium, color = TodayPalette.Running.text, modifier = Modifier.weight(1f))
+                        OutlinedButton(onClick = { m.cancelTask(task.str("id")) }, shape = RoundedCornerShape(100.dp)) { Text("停止任务") }
+                    }
+                }
+            } else {
+                Surface(color = TodayPalette.CardPure, border = BorderStroke(1.dp, TodayPalette.BorderSoft)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Text(
+                            text = if(taskStatus in setOf("failed", "interrupted")) "阅读结果 · 可重试" else "阅读结果",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = TodayPalette.Muted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Button(
+                            onClick = { showFollow = true },
+                            shape = RoundedCornerShape(100.dp),
+                            contentPadding = PaddingValues(horizontal = 18.dp, vertical = 8.dp),
+                        ) {
+                            Text(when(taskStatus) { "draft" -> "开始执行"; "failed", "interrupted", "cancelled" -> "补充 / 重试"; else -> "补充要求" })
+                        }
+                    }
                 }
             }
             if(showFollow) androidx.compose.ui.window.Dialog(onDismissRequest = { showFollow = false }) {
-                Surface(shape = RoundedCornerShape(20.dp), color = paper) {
-                    Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                        Text("补充任务要求", style = MaterialTheme.typography.titleMedium)
-                        OutlinedTextField(follow, { follow = it }, label = { Text("补充要求（可留空）") }, modifier = Modifier.fillMaxWidth(), maxLines = 5)
+                Surface(shape = RoundedCornerShape(22.dp), color = TodayPalette.CardPure, border = BorderStroke(1.dp, TodayPalette.BorderSubtle)) {
+                    Column(Modifier.fillMaxWidth().imePadding().verticalScroll(rememberScrollState()).padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Text("补充任务要求", style = MaterialTheme.typography.titleMedium, color = TodayPalette.Ink)
+                        OutlinedTextField(follow, { follow = it }, label = { Text("补充要求（可留空）") }, modifier = Modifier.fillMaxWidth(), maxLines = 5, shape = RoundedCornerShape(14.dp))
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                             TextButton(onClick = { showFollow = false }) { Text("继续阅读") }
+                            Spacer(Modifier.width(6.dp))
                             Button(onClick = {
                                 val submitted = follow
                                 m.runTask(task.str("id"), submitted) { if(follow == submitted) follow = ""; showFollow = false }
-                            }, enabled = !m.busy && !m.diagnosing) { Text(when(task.str("status")) { "draft" -> "开始执行"; "failed", "interrupted", "cancelled" -> "确认重试"; else -> "确认继续" }) }
+                            }, enabled = !m.busy && !m.diagnosing, shape = RoundedCornerShape(100.dp)) {
+                                Text(when(taskStatus) { "draft" -> "开始执行"; "failed", "interrupted", "cancelled" -> "确认重试"; else -> "确认继续" })
+                            }
                         }
                     }
                 }
@@ -339,99 +778,132 @@ internal fun Library(m: LocalViewModel, add: () -> Unit, export: () -> Unit, bac
         val document = libraryDocument(LibrarySource(m.path.orEmpty(), 0, m.content,
             m.data.rows("todos").firstOrNull { it.str("path") == m.path }?.str("title").orEmpty()))
         val index = m.path == "todo/index.md"
-        Row(verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             TextButton(onClick = back) { Text("‹ 资料") }; Spacer(Modifier.weight(1f))
             TextButton(onClick = { deleting = true }, enabled = !m.busy && m.revision != null) { Text("归档") }
             if(m.editingFile || index) TextButton(onClick = m::saveFile, enabled = !m.busy && (m.dirty || m.revision == null)) { Text("保存") }
             else TextButton(onClick = { m.editingFile = true }, enabled = !m.busy) { Text("编辑") }
         }
-        Text(document.title, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
-        Text(m.path.orEmpty(), style = MaterialTheme.typography.labelSmall, color = olive)
-        Text(if(m.dirty) "未保存 · 本地版本冲突会保留输入" else m.lastSaved.ifBlank { "手机本地 Markdown · 原文阅读" }, style = MaterialTheme.typography.labelSmall, color = olive)
+        Column(Modifier.padding(bottom = 8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(document.title, style = MaterialTheme.typography.titleLarge, color = TodayPalette.Ink)
+            Text(m.path.orEmpty(), style = MaterialTheme.typography.labelSmall, color = TodayPalette.Primary)
+            Text(if(m.dirty) "未保存 · 本地版本冲突会保留输入" else m.lastSaved.ifBlank { "手机本地 Markdown · 原文阅读" }, style = MaterialTheme.typography.labelSmall, color = TodayPalette.Muted)
+        }
         if(!m.editingFile && !m.dirty && m.revision != null && (m.path == "profile.md" || m.path?.matches(Regex("(?:life|learning|projects)/.+\\.md")) == true) && m.path?.startsWith("life/diary/") != true) {
             val candidate = remember(m.content) { deduplicateMemoryPreview(m.content) }
             if(candidate != null) TextButton(onClick = { duplicatePreview = Triple(m.path!!, m.revision!!, candidate) }, enabled = !m.busy) { Text("发现重复短句 · 预览整理") }
         }
         if(m.path == "todo/index.md") {
             val todos = m.data.rows("todos")
-            Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(vertical = 8.dp)) {
-                Text("待办目录", style = MaterialTheme.typography.titleLarge)
-                Text("active/ 保存当前管理的事项原文，包括未完成与已完成。完成只改变状态；归档后移出此目录。", color = olive, modifier = Modifier.padding(vertical = 8.dp))
-                Row {
+            Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("待办目录", style = MaterialTheme.typography.titleLarge, color = TodayPalette.Ink)
+                Text("active/ 保存当前管理的事项原文，包括未完成与已完成。完成只改变状态；归档后移出此目录。", color = TodayPalette.InkSecondary, style = MaterialTheme.typography.bodySmall)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     TextButton(onClick = m::rebuildTodoIndex, enabled = !m.busy && !m.dirty) { Text("重建索引") }
                     TextButton(onClick = { navigate { m.closeFile(); m.tab = 1 } }) { Text("今日待办") }
                 }
-                Text("点事项标题打开原文。列表自动刷新；修改手写区后请先保存。", style = MaterialTheme.typography.labelSmall)
+                Text("点事项标题打开原文。列表自动刷新；修改手写区后请先保存。", style = MaterialTheme.typography.labelSmall, color = TodayPalette.Muted)
                 listOf("pending" to "未完成", "done" to "已完成").forEach { (status, title) ->
                     val rows = todos.filter { it.str("status") == status }
-                    Text("$title（${rows.size}）", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(top = 12.dp))
-                    if(rows.isEmpty()) Text("暂无事项", color = olive)
+                    Text("$title（${rows.size}）", style = MaterialTheme.typography.titleMedium, color = TodayPalette.Ink, modifier = Modifier.padding(top = 6.dp))
+                    if(rows.isEmpty()) Text("暂无事项", color = TodayPalette.Muted, style = MaterialTheme.typography.bodySmall)
                     rows.forEach { todo ->
-                        TextButton(onClick = { navigate { m.openFile(todo.str("path")) } }, enabled = !m.busy, modifier = Modifier.fillMaxWidth()) {
-                            Column(Modifier.fillMaxWidth()) {
-                                Text(todo.str("title"), fontWeight = FontWeight.SemiBold)
-                                Text(todo.str("due").ifBlank { "事项时间未填写" } + " · " + if(todo.str("reminder_status") == "pending_time") "提醒时间待补充" else "系统通知未生效", style = MaterialTheme.typography.labelSmall)
+                        Surface(
+                            color = TodayPalette.CardPure,
+                            shape = RoundedCornerShape(14.dp),
+                            border = BorderStroke(1.dp, TodayPalette.BorderSubtle),
+                            modifier = Modifier.fillMaxWidth().clickable(enabled = !m.busy) { navigate { m.openFile(todo.str("path")) } },
+                        ) {
+                            Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                Text(todo.str("title"), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, color = TodayPalette.Ink)
+                                Text(todo.str("due").ifBlank { "事项时间未填写" } + " · " + if(todo.str("reminder_status") == "pending_time") "提醒时间待补充" else "系统通知未生效", style = MaterialTheme.typography.labelSmall, color = TodayPalette.Muted)
                             }
                         }
                     }
                 }
-                Text("索引 Markdown 与手写区", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(top = 12.dp))
-                Text("标记之间的说明与链接由应用维护；个人笔记写在标记外。", style = MaterialTheme.typography.labelSmall)
-                OutlinedTextField(m.content, { m.content = it }, modifier = Modifier.fillMaxWidth().heightIn(min = 220.dp).padding(vertical = 12.dp), label = { Text("Markdown 内容") })
+                Text("索引 Markdown 与手写区", style = MaterialTheme.typography.titleMedium, color = TodayPalette.Ink, modifier = Modifier.padding(top = 6.dp))
+                Text("标记之间的说明与链接由应用维护；个人笔记写在标记外。", style = MaterialTheme.typography.labelSmall, color = TodayPalette.Muted)
+                OutlinedTextField(m.content, { m.content = it }, modifier = Modifier.fillMaxWidth().heightIn(min = 220.dp).padding(vertical = 4.dp), label = { Text("Markdown 内容") }, shape = RoundedCornerShape(14.dp))
             }
-        } else if(m.editingFile) OutlinedTextField(m.content, { m.content = it }, modifier = Modifier.weight(1f).fillMaxWidth().padding(vertical = 12.dp), label = { Text("Markdown 内容") })
-        else SelectionContainer(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()).padding(vertical = 16.dp)) {
-            Text(m.content.ifBlank { "这篇文档还是空的，点击「编辑」补充内容。" }, style = MaterialTheme.typography.bodyLarge)
+        } else if(m.editingFile) {
+            OutlinedTextField(m.content, { m.content = it }, modifier = Modifier.weight(1f).fillMaxWidth().padding(vertical = 8.dp), label = { Text("Markdown 内容") }, shape = RoundedCornerShape(14.dp))
+        } else {
+            Surface(
+                color = TodayPalette.CardPure,
+                shape = RoundedCornerShape(16.dp),
+                border = BorderStroke(1.dp, TodayPalette.BorderSubtle),
+                modifier = Modifier.weight(1f).fillMaxWidth().padding(bottom = 12.dp),
+            ) {
+                SelectionContainer(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp)) {
+                    Text(m.content.ifBlank { "这篇文档还是空的，点击「编辑」补充内容。" }, style = MaterialTheme.typography.bodyLarge, color = TodayPalette.Ink)
+                }
+            }
         }
         if(deleting) AlertDialog(onDismissRequest = { deleting = false }, title = { Text("归档文档？") }, text = { Text("原文会移动到手机归档区。当前导出仅含活动资料和状态，归档原文另留在手机应用存储中。") }, confirmButton = { TextButton(onClick = { m.deleteFile(); deleting = false }) { Text("归档") } }, dismissButton = { TextButton(onClick = { deleting = false }) { Text("返回") } })
     } else Column(Modifier.fillMaxSize()) {
         val category = libraryCategories.firstOrNull { it.id == folder?.substringBefore('/') }
         val heading = when { allFiles -> "全部文件"; folder != null -> if(folder == category?.id) category?.title.orEmpty() else folder.orEmpty().substringAfterLast('/'); else -> "资料" }
         LibraryHeader(heading, add, search, { navigate(chat) }, export)
-        Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp), verticalAlignment = Alignment.CenterVertically) {
             if(allFiles || folder != null) TextButton(onClick = {
                 if(allFiles) allFiles = false
                 else folder = folder?.substringBeforeLast('/', "")?.ifBlank { null }
             }) { Text(if(allFiles || folder == category?.id) "‹ 资料分类" else "‹ 上一级") }
             else TextButton(onClick = { allFiles = true }) { Text("全部文件（${m.libraryDocuments.size}）") }
         }
-        if(folder != null && !allFiles) Text(folder.orEmpty(), Modifier.padding(horizontal = 20.dp), style = MaterialTheme.typography.labelSmall, color = olive)
-        LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        if(folder != null && !allFiles) Text(folder.orEmpty(), Modifier.padding(horizontal = 20.dp, vertical = 2.dp), style = MaterialTheme.typography.labelSmall, color = TodayPalette.Muted)
+        LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             if(allFiles) {
                 items(m.libraryDocuments, key = { it.path }) { document -> LibraryDocumentCard(document, m.busy) { m.openFile(document.path) } }
-                if(m.libraryDocuments.isEmpty()) item { Text("还没有文档，可以先记录一篇。", color = olive) }
+                if(m.libraryDocuments.isEmpty()) item { Text("还没有文档，可以先记录一篇。", color = TodayPalette.Muted) }
             } else if(folder == null) {
                 items(libraryCategoryCards(m.libraryDocuments), key = { it.category.id }) { card ->
-                    Surface(color = soft, shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth().clickable { folder = card.category.id }) {
-                        Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Text(card.category.title, fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.titleMedium)
-                            Text(card.category.description, color = olive, style = MaterialTheme.typography.bodySmall)
-                            Text("${card.count} 篇内容", style = MaterialTheme.typography.labelMedium)
+                    Surface(
+                        color = TodayPalette.CardPure,
+                        shape = RoundedCornerShape(16.dp),
+                        border = BorderStroke(1.dp, TodayPalette.BorderSubtle),
+                        modifier = Modifier.fillMaxWidth().clickable { folder = card.category.id },
+                    ) {
+                        Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text(card.category.title, style = MaterialTheme.typography.titleMedium, color = TodayPalette.Ink)
+                                Text(card.category.description, color = TodayPalette.InkSecondary, style = MaterialTheme.typography.bodySmall)
+                            }
+                            StatusBadge("${card.count} 篇内容", TodayPalette.Neutral)
                         }
                     }
                 }
-                item { Text("数量仅统计内容文档，目录说明与索引单独展示。其他路径可从「全部文件」查看。", color = olive, style = MaterialTheme.typography.bodySmall) }
+                item { Text("数量仅统计内容文档，目录说明与索引单独展示。其他路径可从「全部文件」查看。", color = TodayPalette.Muted, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = 2.dp)) }
             } else {
                 val children = libraryFolderContents(m.libraryDocuments, folder.orEmpty())
                 if(children.descriptions.isNotEmpty()) item {
-                    Text("目录说明", style = MaterialTheme.typography.titleSmall)
-                    children.descriptions.forEach { document ->
-                        TextButton(onClick = { m.openFile(document.path) }, enabled = !m.busy) {
-                            Text(if(document.path == "todo/index.md") "待办目录与事项导航" else "查看目录说明：${document.title}")
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text("目录说明", style = MaterialTheme.typography.titleSmall, color = TodayPalette.InkSecondary)
+                        children.descriptions.forEach { document ->
+                            TextButton(onClick = { m.openFile(document.path) }, enabled = !m.busy) {
+                                Text(if(document.path == "todo/index.md") "待办目录与事项导航" else "查看目录说明：${document.title}")
+                            }
                         }
                     }
                 }
                 items(children.folders, key = { it.path }) { child ->
-                    Surface(color = soft, shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth().clickable { folder = child.path }) {
-                        Column(Modifier.padding(16.dp)) {
-                            Text("▧ ${child.title}", fontWeight = FontWeight.SemiBold)
-                            Text("${child.count} 篇内容 · 文件夹", color = olive, style = MaterialTheme.typography.bodySmall)
-                            Text(child.path, color = olive, style = MaterialTheme.typography.labelSmall)
+                    Surface(
+                        color = TodayPalette.CardPure,
+                        shape = RoundedCornerShape(16.dp),
+                        border = BorderStroke(1.dp, TodayPalette.BorderSubtle),
+                        modifier = Modifier.fillMaxWidth().clickable { folder = child.path },
+                    ) {
+                        Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                Text(child.title, style = MaterialTheme.typography.titleMedium, color = TodayPalette.Ink)
+                                Text(child.path, color = TodayPalette.Muted, style = MaterialTheme.typography.labelSmall)
+                            }
+                            StatusBadge("${child.count} 篇内容", TodayPalette.Running)
                         }
                     }
                 }
                 items(children.documents, key = { it.path }) { document -> LibraryDocumentCard(document, m.busy) { m.openFile(document.path) } }
-                if(children.folders.isEmpty() && children.documents.isEmpty()) item { Text("这里还没有内容文档。可以新建文档，或查看目录说明。", color = olive) }
+                if(children.folders.isEmpty() && children.documents.isEmpty()) item { Text("这里还没有内容文档。可以新建文档，或查看目录说明。", color = TodayPalette.Muted) }
             }
         }
     }
@@ -439,11 +911,16 @@ internal fun Library(m: LocalViewModel, add: () -> Unit, export: () -> Unit, bac
 
 @Composable
 private fun LibraryDocumentCard(document: LibraryDocument, busy: Boolean, open: () -> Unit) {
-    Surface(color = soft, shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth().clickable(enabled = !busy, onClick = open)) {
-        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Text(document.title, fontWeight = FontWeight.SemiBold)
-            if(document.summary.isNotBlank()) Text(document.summary, maxLines = 3, style = MaterialTheme.typography.bodySmall)
-            Text(document.path + " · ${document.size} B" + if(document.isIndex) " · 目录说明" else "", color = olive, style = MaterialTheme.typography.labelSmall)
+    Surface(
+        color = TodayPalette.CardPure,
+        shape = RoundedCornerShape(16.dp),
+        border = BorderStroke(1.dp, TodayPalette.BorderSubtle),
+        modifier = Modifier.fillMaxWidth().clickable(enabled = !busy, onClick = open),
+    ) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+            Text(document.title, style = MaterialTheme.typography.titleMedium, color = TodayPalette.Ink, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            if(document.summary.isNotBlank()) Text(document.summary, maxLines = 3, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall, color = TodayPalette.InkSecondary)
+            Text(document.path + " · ${document.size} B" + if(document.isIndex) " · 目录说明" else "", color = TodayPalette.Muted, style = MaterialTheme.typography.labelSmall)
         }
     }
 }
@@ -492,7 +969,7 @@ private fun Settings(m: LocalViewModel, dismiss: () -> Unit) {
                 Text("正在测试，请等待；关闭窗口不会再次发送请求。", style = MaterialTheme.typography.bodySmall)
             }
             if(m.modelDiagnostic.isNotBlank()) SelectionContainer { Text(m.modelDiagnostic, style = MaterialTheme.typography.bodySmall) }
-            Text("诊断结果仅保留在本次应用内存中，不写入聊天、任务或日志。", style = MaterialTheme.typography.labelSmall, color = olive)
+            Text("诊断结果仅保留在本次应用内存中，不写入聊天、任务或日志。", style = MaterialTheme.typography.labelSmall, color = TodayPalette.Muted)
             HorizontalDivider()
             Text("可选：电脑执行端", fontWeight = FontWeight.SemiBold)
             Text("只用于编程和电脑文件任务。留空不影响本地资料、待办、对话及云端分工。", style = MaterialTheme.typography.bodySmall)

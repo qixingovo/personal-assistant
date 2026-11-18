@@ -38,7 +38,8 @@ class MainActivity : ComponentActivity() {
         )
         window.isNavigationBarContrastEnforced = false
         setContent {
-            ai.pa.android.local.LocalApp()
+            if(ai.pa.android.local.restoreAcceptanceEnabled(this)) ai.pa.android.local.RestoreStartup()
+            else ai.pa.android.local.LocalApp()
         }
     }
 }

@@ -21,8 +21,11 @@ import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
+private fun cloudOutputBudget(jsonObject: Boolean, taskOutput: Boolean): Int =
+    if(taskOutput && !jsonObject) 8192 else 4096
+
 /** Pure request policy; vendor parameters stay limited to the verified official origin and models. */
-internal fun cloudRequestPayload(config: ModelConfig, messages: List<CloudModel.Message>, jsonObject: Boolean): JsonObject {
+internal fun cloudRequestPayload(config: ModelConfig, messages: List<CloudModel.Message>, jsonObject: Boolean, taskOutput: Boolean = false): JsonObject {
     val url = config.endpoint.toHttpUrlOrNull()
     val disableThinking = url?.scheme == "https" && url.host == "api.deepseek.com" && url.port == 443 &&
         config.model in setOf("deepseek-flash", "deepseek-v4-pro")
@@ -32,7 +35,7 @@ internal fun cloudRequestPayload(config: ModelConfig, messages: List<CloudModel.
             buildJsonObject { put("role", message.role); put("content", message.content) }
         }))
         put("temperature", 0.3)
-        put("max_tokens", 4096)
+        put("max_tokens", cloudOutputBudget(jsonObject, taskOutput))
         if (disableThinking) put("thinking", buildJsonObject { put("type", "disabled") })
         if (jsonObject) put("response_format", buildJsonObject { put("type", "json_object") })
     }
@@ -59,7 +62,8 @@ internal fun cloudDiagnosticSummary(root: JsonObject, jsonObject: Boolean, elaps
 }
 
 /** OpenAI-compatible non-streaming transport; one explicit action produces one POST. */
-class CloudModel(private val settings: ModelSettings) {
+class CloudModel internal constructor(private val settings: ModelSettings, private val readTimeoutMillis: Long) {
+    constructor(settings: ModelSettings) : this(settings, 100_000)
     data class Message(val role: String, val content: String)
     class CloudException(message: String) : IOException(message)
 
@@ -78,7 +82,7 @@ class CloudModel(private val settings: ModelSettings) {
             response
         }
         .connectTimeout(20, TimeUnit.SECONDS)
-        .readTimeout(100, TimeUnit.SECONDS)
+        .readTimeout(readTimeoutMillis, TimeUnit.MILLISECONDS)
         .writeTimeout(30, TimeUnit.SECONDS)
         .callTimeout(120, TimeUnit.SECONDS)
         .build()
@@ -88,11 +92,14 @@ class CloudModel(private val settings: ModelSettings) {
         config: ModelConfig,
         messages: List<Message>,
         jsonObject: Boolean = false,
+        taskOutput: Boolean = false,
     ): String {
-        val root = exchange(config, messages, jsonObject)
+        val root = exchange(config, messages, jsonObject, taskOutput)
         val first = (root["choices"] as? JsonArray)?.firstOrNull() as? JsonObject
         val finish = (first?.get("finish_reason") as? JsonPrimitive)?.contentOrNull
-        if (finish == "length") throw CloudException("模型输出被长度上限截断，本轮操作未执行；请缩短要求后显式重试")
+        if (finish == "length") throw CloudException(if(taskOutput && !jsonObject) {
+            "模型输出被长度上限截断（本次请求上限 ${cloudOutputBudget(jsonObject, taskOutput)} tokens，服务商实际限制可能更低）。本次正文未保存为结果；可在原任务里指定先写哪一部分，再手动重试。"
+        } else "模型输出被长度上限截断，本轮操作未执行；请缩短要求后显式重试")
         if (finish == "content_filter") throw CloudException("模型服务中止了输出（content_filter），本轮操作未执行；请检查服务端状态")
         if (finish in setOf("aborted", "insufficient_system_resource", "tool_calls"))
             throw CloudException("模型服务未完成最终输出（$finish），本轮操作未执行；请显式重试")
@@ -120,17 +127,22 @@ class CloudModel(private val settings: ModelSettings) {
             val root = exchange(config, messages, jsonObject)
             cloudDiagnosticSummary(root, jsonObject, (System.nanoTime() - start) / 1_000_000)
         } catch (e: CloudException) {
-            "诊断未成功：${e.message}\n本次只发送固定测试问题，无聊天或资料；未自动重发。"
+            "诊断未成功：${e.message}\n耗时 ${(System.nanoTime() - start) / 1_000_000} ms；费用以服务商账单为准。\n本次只发送固定测试问题，无聊天或资料；未自动重发。"
         }
     }
 
-    private suspend fun exchange(config: ModelConfig, messages: List<Message>, jsonObject: Boolean): JsonObject {
+    private fun transportFailure(error: IOException) = CloudException(
+        if (error is java.io.InterruptedIOException) "模型请求超时；本次未自动重发，可检查网络后显式重试"
+        else "模型网络请求失败；请检查网络与服务配置后显式重试"
+    )
+
+    private suspend fun exchange(config: ModelConfig, messages: List<Message>, jsonObject: Boolean, taskOutput: Boolean = false): JsonObject {
         require(config.configured) { "请先配置模型服务与 API Key，再显式重试" }
         val base = settings.validate(config)
         val url = base.newBuilder().addPathSegments("chat/completions").build()
         // addPathSegments appends to the configured /v1 base, never resolve an untrusted model URL.
         check(url.host == base.host && url.scheme == base.scheme && url.port == base.port)
-        val payload = cloudRequestPayload(config, messages, jsonObject)
+        val payload = cloudRequestPayload(config, messages, jsonObject, taskOutput)
         val request = Request.Builder().url(url)
             .header("Authorization", "Bearer ${config.apiKey}")
             .header("Accept", "application/json")
@@ -143,11 +155,7 @@ class CloudModel(private val settings: ModelSettings) {
                 override fun onFailure(call: Call, e: IOException) {
                     if (!continuation.isActive) return
                     // Never forward provider bodies, URLs, headers, or transport exception strings.
-                    continuation.resumeWithException(CloudException(
-                        if (e is java.net.SocketTimeoutException || e is java.io.InterruptedIOException)
-                            "模型请求超时；请显式重试，本次请求未自动重发"
-                        else "模型网络请求失败；请检查网络与服务配置后显式重试"
-                    ))
+                    continuation.resumeWithException(if(e is CloudException) e else transportFailure(e))
                 }
 
                 override fun onResponse(call: Call, response: Response) {
@@ -158,7 +166,8 @@ class CloudModel(private val settings: ModelSettings) {
                                 val message = when (result.code) {
                                     in 300..399 -> "模型服务返回重定向，已终止以保护密钥；请填写最终 API 基础地址"
                                     401, 403 -> "模型服务鉴权失败，请检查 API Key 与模型权限"
-                                    429 -> "模型服务限流或额度不足，请稍后显式重试"
+                                    402 -> "模型服务要求付费（HTTP 402）；请先检查余额、额度和计费配置"
+                                    429 -> "模型服务返回请求限制（HTTP 429）；请检查频率限制和剩余额度，再决定是否重试"
                                     400, 422 -> if (jsonObject) "模型服务未接受 JSON 格式请求（HTTP ${result.code}）；请核对所选模型与接口的 JSON 模式支持，未自动降级或重发" else "模型服务未接受请求（HTTP ${result.code}），请检查模型与接口兼容性"
                                     else -> "模型服务请求失败（HTTP ${result.code}），请显式重试"
                                 }
@@ -175,7 +184,11 @@ class CloudModel(private val settings: ModelSettings) {
                             if (continuation.isActive) continuation.resume(root)
                         } catch (e: Exception) {
                             if (continuation.isActive) continuation.resumeWithException(
-                                if (e is CloudException) e else CloudException("模型响应解析失败，请检查服务兼容性")
+                                when(e) {
+                                    is CloudException -> e
+                                    is IOException -> transportFailure(e)
+                                    else -> CloudException("模型响应解析失败，请检查服务兼容性")
+                                }
                             )
                         }
                     }

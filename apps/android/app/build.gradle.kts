@@ -5,6 +5,8 @@ plugins {
     id("org.jetbrains.kotlin.plugin.serialization")
 }
 
+val restoreAcceptance = providers.gradleProperty("restoreAcceptance").map { it == "true" }.orElse(false)
+
 android {
     namespace = "ai.pa.android"
     compileSdk = 36
@@ -13,11 +15,14 @@ android {
     useLibrary("android.test.mock")
 
     defaultConfig {
-        applicationId = "ai.pa.android.cowork"
+        applicationId = if (restoreAcceptance.get()) "ai.pa.android.cowork.restoretest" else "ai.pa.android.cowork"
+        buildConfigField("boolean", "RESTORE_ACCEPTANCE", restoreAcceptance.get().toString())
+        manifestPlaceholders["restoreTargetPackage"] = applicationId!!
+        manifestPlaceholders["appLabel"] = if (restoreAcceptance.get()) "个人助理 · 恢复验收" else "@string/app_name"
         minSdk = 26
         targetSdk = 36
-        versionCode = 20
-        versionName = "0.5.14"
+        versionCode = 27
+        versionName = "0.5.21"
         testInstrumentationRunner = providers.gradleProperty("r1Runner").orNull ?: "android.test.InstrumentationTestRunner"
     }
 
@@ -43,6 +48,7 @@ android {
 
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 
     packaging {

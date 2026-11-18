@@ -1,0 +1,50 @@
+package ai.pa.android.local
+
+import kotlinx.serialization.json.*
+
+/** Same decoder used for model replies, explicit retry and read-only backup inspection. */
+internal object ChatPlanCodec {
+    data class TaskSpec(val title: String, val prompt: String, val kind: String, val domain: String)
+    data class MemorySpec(val path: String, val content: String)
+    data class TodoSpec(val title: String, val due: String)
+    data class Plan(val reply: String, val tasks: List<TaskSpec> = emptyList(), val memories: List<MemorySpec> = emptyList(), val todos: List<TodoSpec> = emptyList(), val issues: List<String> = emptyList())
+
+    fun decode(raw: String): Plan {
+        val trimmed = raw.trim()
+        // Only the complete response, or one complete fenced JSON block. No substring/brace hunting.
+        val wholeFence = Regex("\\A```(?:json)?[ \\t]*\\r?\\n([\\s\\S]*?)\\r?\\n```\\z", RegexOption.IGNORE_CASE).matchEntire(trimmed)
+        val candidate = wholeFence?.groupValues?.get(1) ?: trimmed
+        val root = runCatching { Json.parseToJsonElement(candidate) as? JsonObject }.getOrNull() ?: throw IllegalArgumentException("MODEL_FORMAT")
+        val reply = root.textOrNull("reply") ?: throw IllegalArgumentException("MODEL_FORMAT")
+        if (root["tasks"] !is JsonArray || root["memory"] !is JsonArray || root["todos"] !is JsonArray) throw IllegalArgumentException("MODEL_FORMAT")
+        if (listOf("tasks", "memory", "todos").any { key -> (root[key] as JsonArray).any { it !is JsonObject } }) throw IllegalArgumentException("MODEL_FORMAT")
+        val issues = mutableListOf<String>()
+        if(root.objects("tasks").size > 3 || root.objects("memory").size > 3 || root.objects("todos").size > 5) issues += "超出本轮数量上限的操作未执行。"
+        val tasks = root.objects("tasks").take(3).mapNotNull { task ->
+            val kind = task.text("kind")
+            val domain = task.text("domain")
+            val title = task.text("title").trim().take(200)
+            val prompt = task.text("prompt").trim().take(16000)
+            if (kind !in setOf("general", "research", "coding") || domain !in DOMAINS || title.isEmpty() || prompt.isEmpty()) { issues += "任务未创建：字段或领域不合法。"; null }
+            else TaskSpec(title, prompt, kind, domain)
+        }
+        val memories = root.objects("memory").take(3).mapNotNull { memory ->
+            val path = ExecutionPolicy.normalizePath(memory.text("path"))
+            val content = memory.textOrNull("content")
+            if (!validMemoryPath(path) || content.isNullOrBlank() || content.length > 24000) { issues += "记忆未保存：路径或内容不合法（${path.take(120)}）。"; null } else MemorySpec(path, content)
+        }
+        val todos = root.objects("todos").take(5).mapNotNull { todo ->
+            val title = todo.text("title").trim().take(300)
+            if (title.isEmpty()) { issues += "待办未保存：标题为空。"; null } else TodoSpec(title, todo.text("due").take(100))
+        }
+        return Plan(reply, tasks, memories, todos, issues)
+    }
+
+    fun validMemoryPath(path: String): Boolean = path == "profile.md" ||
+        (!path.startsWith("life/diary/") && path.matches(Regex("(?:learning|life|projects)/(?:[\\p{L}\\p{N}_-]+/)*[\\p{L}\\p{N}_-]+\\.md")) && path.length <= 200)
+
+    private val DOMAINS = setOf("learning", "life", "projects")
+    private fun JsonObject.textOrNull(key: String): String? = (this[key] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
+    private fun JsonObject.text(key: String): String = textOrNull(key) ?: ""
+    private fun JsonObject.objects(key: String): List<JsonObject> = (this[key] as? JsonArray)?.mapNotNull { it as? JsonObject } ?: emptyList()
+}
