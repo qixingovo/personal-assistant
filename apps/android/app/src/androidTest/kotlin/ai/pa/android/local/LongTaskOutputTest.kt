@@ -47,7 +47,7 @@ class LongTaskOutputTest : InstrumentationTestCase() {
                             while(line().isNotEmpty()) { /* finish headers */ }
                             val bytes = ByteArray(length) { input.read().also { check(it >= 0) }.toByte() }
                             val payload = Json.parseToJsonElement(bytes.decodeToString()).jsonObject
-                            check(payload["max_tokens"]?.jsonPrimitive?.int == 8192)
+                            check(payload["max_tokens"]?.jsonPrimitive?.int == 16384)
                             check(!payload.containsKey("response_format"))
                             check(payload["messages"]!!.jsonArray.last().jsonObject.str("content").contains(seed))
                             val body = buildJsonObject {
@@ -76,7 +76,7 @@ class LongTaskOutputTest : InstrumentationTestCase() {
                 }
                 runtime.runTask(id)
                 val failed = await("failed")
-                assertTrue(failed.str("error").contains("8192"))
+                assertTrue(failed.str("error").contains("16384"))
                 assertTrue(failed.str("result").isBlank())
                 assertFalse(store.snapshot().toString().contains("INCOMPLETE_PART"))
                 assertEquals(1, requests.get())
@@ -101,5 +101,18 @@ class LongTaskOutputTest : InstrumentationTestCase() {
             val payload = cloudRequestPayload(config, emptyList(), json, task)
             assertEquals(if(task && !json) 8192 else 4096, payload["max_tokens"]!!.jsonPrimitive.int)
         }
+    }
+
+    fun testExtendedWorkTaskBudgetAndDeepSeekChatCeilingClamp() {
+        val generic = ModelConfig(endpoint = "https://gateway.example.test/v1", model = "custom-long-model")
+        val deepSeekChat = ModelConfig(endpoint = "https://api.deepseek.com/v1", model = "deepseek-chat")
+        val deepSeekReasoner = ModelConfig(endpoint = "https://api.deepseek.com/v1", model = "deepseek-reasoner")
+
+        assertEquals(4096, cloudRequestPayload(generic, emptyList(), jsonObject = true, taskOutput = true, extendedTaskBudget = true)["max_tokens"]!!.jsonPrimitive.int)
+        assertEquals(16384, cloudRequestPayload(generic, emptyList(), jsonObject = false, taskOutput = true, extendedTaskBudget = true)["max_tokens"]!!.jsonPrimitive.int)
+        assertEquals(8192, cloudRequestPayload(deepSeekChat, emptyList(), jsonObject = false, taskOutput = true, extendedTaskBudget = true)["max_tokens"]!!.jsonPrimitive.int)
+        assertEquals(16384, cloudRequestPayload(deepSeekReasoner, emptyList(), jsonObject = false, taskOutput = true, extendedTaskBudget = true)["max_tokens"]!!.jsonPrimitive.int)
+        assertTrue(TaskRouting.needsExtendedBudget("零基础 Python 四周学习计划", "请给出每周练习与自查清单"))
+        assertFalse(TaskRouting.needsExtendedBudget("晚饭想法", "给三个快手菜名"))
     }
 }

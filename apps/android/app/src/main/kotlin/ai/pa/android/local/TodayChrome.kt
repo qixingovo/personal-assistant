@@ -1,8 +1,16 @@
 package ai.pa.android.local
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -10,11 +18,13 @@ import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -39,9 +49,8 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.setValue
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -52,12 +61,15 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlin.math.cos
@@ -192,13 +204,15 @@ internal fun TodayDock(
     sendEnabled: Boolean,
     showComposer: Boolean,
 ) {
+    val imeOpen = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+    val compactTabs = imeOpen && showComposer
     Surface(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
+        shape = RoundedCornerShape(topStart = if (compactTabs) 18.dp else 24.dp, topEnd = if (compactTabs) 18.dp else 24.dp),
         color = TodayPalette.CardPure,
         shadowElevation = 3.dp,
     ) {
-        Column(Modifier.navigationBarsPadding().padding(top = if (showComposer) 8.dp else 4.dp, bottom = 2.dp)) {
+        Column(Modifier.navigationBarsPadding().padding(top = if (showComposer) 6.dp else 4.dp, bottom = 2.dp)) {
             if (showComposer) {
                 Surface(
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp),
@@ -247,7 +261,7 @@ internal fun TodayDock(
                         }
                     }
                 }
-                Spacer(Modifier.height(6.dp))
+                Spacer(Modifier.height(if (compactTabs) 3.dp else 6.dp))
             }
             Row(
                 modifier = Modifier.fillMaxWidth().selectableGroup().padding(horizontal = 8.dp),
@@ -256,28 +270,56 @@ internal fun TodayDock(
                 listOf("对话", "今日", "工作", "资料", "日记").forEachIndexed { index, title ->
                     val selected = tab == index
                     val tint = if (selected) TodayPalette.Primary else TodayPalette.Muted
-                    Column(
-                        modifier = Modifier.weight(1f).clip(RoundedCornerShape(14.dp))
-                            .selectable(selected = selected, role = Role.Tab, onClick = { onTab(index) })
-                            .padding(vertical = 4.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(2.dp),
-                    ) {
+                    if (compactTabs) {
                         Box(
-                            modifier = Modifier.size(width = 44.dp, height = 26.dp)
-                                .background(if (selected) TodayPalette.PrimaryContainer else Color.Transparent, RoundedCornerShape(13.dp)),
+                            modifier = Modifier.weight(1f).heightIn(min = 32.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(if (selected) TodayPalette.PrimaryContainer else Color.Transparent)
+                                .selectable(selected = selected, role = Role.Tab, onClick = { onTab(index) })
+                                .padding(horizontal = 2.dp, vertical = 4.dp),
                             contentAlignment = Alignment.Center,
                         ) {
-                            TodayNavIcon(index, tint)
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(3.dp),
+                            ) {
+                                TodayNavIcon(index, tint, 15.dp)
+                                Text(
+                                    title,
+                                    color = tint,
+                                    fontSize = 11.sp,
+                                    lineHeight = 14.sp,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                )
+                            }
                         }
-                        Text(
-                            title,
-                            color = tint,
-                            fontSize = 11.sp,
-                            lineHeight = 14.sp,
-                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                            maxLines = 1,
-                        )
+                    } else {
+                        Column(
+                            modifier = Modifier.weight(1f).clip(RoundedCornerShape(14.dp))
+                                .selectable(selected = selected, role = Role.Tab, onClick = { onTab(index) })
+                                .padding(vertical = 4.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Box(
+                                modifier = Modifier.size(width = 44.dp, height = 26.dp)
+                                    .background(if (selected) TodayPalette.PrimaryContainer else Color.Transparent, RoundedCornerShape(13.dp)),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                TodayNavIcon(index, tint)
+                            }
+                            Text(
+                                title,
+                                color = tint,
+                                fontSize = 11.sp,
+                                lineHeight = 14.sp,
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        }
                     }
                 }
             }
@@ -286,8 +328,8 @@ internal fun TodayDock(
 }
 
 @Composable
-private fun TodayNavIcon(index: Int, tint: Color) {
-    Canvas(Modifier.size(20.dp)) {
+private fun TodayNavIcon(index: Int, tint: Color, iconSize: Dp = 20.dp) {
+    Canvas(Modifier.size(iconSize)) {
         val u = size.minDimension / 24f
         val stroke = Stroke(width = 1.75f * u, cap = StrokeCap.Round)
         fun line(x1: Float, y1: Float, x2: Float, y2: Float) {
@@ -343,155 +385,74 @@ private fun TodayNavIcon(index: Int, tint: Color) {
     }
 }
 
+internal val ScheduleTone = StatusTone(
+    text = Color(0xFF3A4D85),
+    container = Color(0xFFEEF2FA),
+    border = Color(0xFFCBD5EC),
+    dot = Color(0xFF4F64A6),
+)
+
+private fun groupTone(group: AttachedOperationGroup): StatusTone {
+    val latestResult = group.operations.lastOrNull { it.notice.kind == ChatNoticeKind.RESULT }?.notice
+    return when (group.category) {
+        ChatBadgeCategory.MEMORY -> TodayPalette.Running
+        ChatBadgeCategory.TODO -> TodayPalette.Success
+        ChatBadgeCategory.TASK -> if (latestResult != null) TodayPalette.noticeTone(latestResult.statusBadge ?: latestResult.title) else TodayPalette.Running
+        ChatBadgeCategory.SCHEDULE -> ScheduleTone
+        ChatBadgeCategory.RESULT -> if (latestResult != null) TodayPalette.noticeTone(latestResult.statusBadge ?: latestResult.title) else TodayPalette.Running
+        ChatBadgeCategory.OTHER -> TodayPalette.Neutral
+    }
+}
+
+private fun badgeAccessibilityLabel(category: ChatBadgeCategory, expanded: Boolean): String {
+    val action = if (expanded) "收起" else "展开"
+    val subject = when (category) {
+        ChatBadgeCategory.MEMORY -> "资料记录"
+        ChatBadgeCategory.TODO -> "待办记录"
+        ChatBadgeCategory.TASK -> "任务记录"
+        ChatBadgeCategory.SCHEDULE -> "定时任务记录"
+        ChatBadgeCategory.RESULT -> "任务状态记录"
+        ChatBadgeCategory.OTHER -> "处理记录"
+    }
+    return "$action$subject"
+}
+
 @Composable
-internal fun TodayMessage(type: String, content: String, notice: ChatNotice? = null, onOpenTask: ((String) -> Unit)? = null) {
+internal fun TodayMessage(
+    type: String,
+    content: String,
+    notice: ChatNotice? = null,
+    onOpenTask: ((String) -> Unit)? = null,
+    onOpenSchedules: (() -> Unit)? = null,
+    attachedGroups: List<AttachedOperationGroup> = emptyList(),
+    isGroupExpanded: ((String) -> Boolean)? = null,
+    onToggleGroup: ((String, Boolean) -> Unit)? = null,
+) {
     val isUser = type == "user"
     val isProgress = type == "state" || type == "tool_start" || type == "tool_end"
     Row(
         modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = if (isProgress) 4.dp else 6.dp),
         horizontalArrangement = when {
-            isProgress -> Arrangement.Center
             isUser -> Arrangement.End
             else -> Arrangement.Start
         },
     ) {
         if (isProgress) {
-            var expanded by rememberSaveable(content) { mutableStateOf(false) }
             val info = notice ?: chatNotice(content, emptyList())
-            val isTaskStatus = info.taskId != null ||
-                info.title.startsWith("任务完成") ||
-                info.title == "任务已创建" ||
-                info.title.startsWith("任务「")
-            if (isTaskStatus) {
-                val tone = TodayPalette.noticeTone(info.title)
-                Surface(
-                    modifier = Modifier.widthIn(max = 600.dp).fillMaxWidth(),
-                    color = TodayPalette.CardPure,
-                    shape = RoundedCornerShape(14.dp),
-                    border = BorderStroke(1.dp, tone.border),
-                ) {
-                    Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min)) {
-                        Box(Modifier.width(4.dp).fillMaxHeight().background(tone.dot))
-                        Column(
-                            modifier = Modifier.weight(1f).padding(horizontal = 12.dp, vertical = 8.dp),
-                            verticalArrangement = Arrangement.spacedBy(2.dp),
-                        ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                Box(Modifier.size(7.dp).background(tone.dot, CircleShape))
-                                Text(
-                                    info.title,
-                                    style = MaterialTheme.typography.labelLarge,
-                                    color = TodayPalette.Ink,
-                                    fontWeight = FontWeight.SemiBold,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.weight(1f),
-                                )
-                            }
-                            if (info.taskId != null && onOpenTask != null) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                ) {
-                                    Text(
-                                        info.detail,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = TodayPalette.Muted,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.weight(1f),
-                                    )
-                                    TextButton(
-                                        onClick = { onOpenTask(info.taskId) },
-                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                                        modifier = Modifier.defaultMinSize(minHeight = 36.dp),
-                                    ) {
-                                        Text("查看完整结果", fontWeight = FontWeight.SemiBold)
-                                    }
-                                }
-                            } else {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                ) {
-                                    Text(
-                                        if (!expanded) info.detail.lineSequence().firstOrNull().orEmpty() else "状态说明",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = TodayPalette.Muted,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.weight(1f),
-                                    )
-                                    TextButton(
-                                        onClick = { expanded = !expanded },
-                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                                        modifier = Modifier.defaultMinSize(minHeight = 36.dp),
-                                    ) {
-                                        Text(if (expanded) "收起记录" else "查看记录")
-                                    }
-                                }
-                                if (expanded) {
-                                    HorizontalDivider(color = TodayPalette.BorderSoft)
-                                    ReadableMarkdown(if (info.detail.isNotBlank()) info.detail else content)
-                                }
-                            }
-                        }
-                    }
-                }
-            } else {
-                Surface(
-                    modifier = Modifier.widthIn(max = 600.dp).fillMaxWidth(),
-                    color = TodayPalette.NoticeSurface,
-                    shape = RoundedCornerShape(12.dp),
-                    border = BorderStroke(1.dp, TodayPalette.BorderSoft),
-                ) {
-                    Column(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Box(Modifier.size(6.dp).background(TodayPalette.Muted, CircleShape))
-                            Text(
-                                info.title,
-                                style = MaterialTheme.typography.labelMedium,
-                                color = TodayPalette.InkSecondary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f),
-                            )
-                            TextButton(
-                                onClick = { expanded = !expanded },
-                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                                modifier = Modifier.defaultMinSize(minHeight = 36.dp),
-                            ) {
-                                Text(if (expanded) "收起记录" else "查看记录", style = MaterialTheme.typography.labelMedium)
-                            }
-                        }
-                        if (expanded) {
-                            HorizontalDivider(color = TodayPalette.BorderSoft)
-                            ReadableMarkdown(if (info.detail.isNotBlank()) info.detail else content)
-                        }
-                    }
-                }
+            Box(Modifier.fillMaxWidth(0.94f).widthIn(max = 560.dp)) {
+                AttachedOperationCard(notice = info, rawContent = content, onOpenTask = onOpenTask, onOpenSchedules = onOpenSchedules)
             }
         } else {
             val isError = type == "error"
-            Box(
-                modifier = Modifier.fillMaxWidth(if (isUser) 0.85f else 0.94f),
-                contentAlignment = if (isUser) Alignment.CenterEnd else Alignment.CenterStart,
+            val localExpanded = remember { mutableStateMapOf<String, Boolean>() }
+            val hasAttachments = !isUser && !isError && attachedGroups.isNotEmpty()
+            Column(
+                modifier = Modifier.fillMaxWidth(if (isUser) 0.85f else 0.94f).widthIn(max = 560.dp),
+                horizontalAlignment = if (isUser) Alignment.End else Alignment.Start,
+                verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Surface(
-                    modifier = Modifier.widthIn(max = 560.dp),
+                    modifier = if (hasAttachments) Modifier.fillMaxWidth() else Modifier,
                     shape = if (isUser) {
                         RoundedCornerShape(topStart = 18.dp, topEnd = 6.dp, bottomStart = 18.dp, bottomEnd = 18.dp)
                     } else {
@@ -513,10 +474,12 @@ internal fun TodayMessage(type: String, content: String, notice: ChatNotice? = n
                 ) {
                     Column(
                         modifier = Modifier.padding(
-                            horizontal = if (isUser) 14.dp else 15.dp,
-                            vertical = if (isUser) 10.dp else 12.dp,
+                            start = if (isUser) 14.dp else 15.dp,
+                            end = if (hasAttachments) 10.dp else if (isUser) 14.dp else 15.dp,
+                            top = if (isUser) 10.dp else 12.dp,
+                            bottom = if (hasAttachments) 4.dp else if (isUser) 10.dp else 12.dp,
                         ),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(if (hasAttachments) 0.dp else 6.dp),
                     ) {
                         if (isError) {
                             Text(
@@ -533,7 +496,354 @@ internal fun TodayMessage(type: String, content: String, notice: ChatNotice? = n
                         } else {
                             ReadableMarkdown(content)
                         }
+                        if (hasAttachments) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.End),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                attachedGroups.forEach { group ->
+                                    val expanded = isGroupExpanded?.invoke(group.id) ?: (localExpanded[group.id] == true)
+                                    AttachedCategoryBadge(
+                                        group = group,
+                                        expanded = expanded,
+                                        onToggle = {
+                                            val next = !expanded
+                                            if (onToggleGroup != null) onToggleGroup(group.id, next) else localExpanded[group.id] = next
+                                        },
+                                    )
+                                }
+                            }
+                        }
                     }
+                }
+                if (hasAttachments) {
+                    attachedGroups.forEach { group ->
+                        val expanded = isGroupExpanded?.invoke(group.id) ?: (localExpanded[group.id] == true)
+                        AnimatedVisibility(
+                            visible = expanded,
+                            enter = expandVertically(expandFrom = Alignment.Top) + fadeIn(),
+                            exit = shrinkVertically(shrinkTowards = Alignment.Top) + fadeOut(),
+                        ) {
+                            Column(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                group.operations.forEach { op ->
+                                    AttachedOperationCard(
+                                        notice = op.notice,
+                                        rawContent = op.rawContent,
+                                        onOpenTask = onOpenTask,
+                                        onOpenSchedules = onOpenSchedules,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AttachedCategoryBadge(
+    group: AttachedOperationGroup,
+    expanded: Boolean,
+    onToggle: () -> Unit,
+) {
+    val tone = groupTone(group)
+    val bg by animateColorAsState(if (expanded) tone.container else Color.Transparent, label = "badgeBg")
+    val borderColor by animateColorAsState(if (expanded) tone.border else Color.Transparent, label = "badgeBorder")
+    val label = badgeAccessibilityLabel(group.category, expanded)
+    Box(
+        modifier = Modifier
+            .defaultMinSize(minWidth = 34.dp, minHeight = 30.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .clickable(role = Role.Button, onClick = onToggle)
+            .semantics { contentDescription = label },
+        contentAlignment = Alignment.Center,
+    ) {
+        Box(
+            modifier = Modifier
+                .size(width = 26.dp, height = 24.dp)
+                .clip(RoundedCornerShape(7.dp))
+                .background(bg)
+                .border(1.dp, borderColor, RoundedCornerShape(7.dp)),
+            contentAlignment = Alignment.Center,
+        ) {
+            OperationVectorIcon(category = group.category, tint = tone.dot, iconSize = 17.dp)
+        }
+    }
+}
+
+@Composable
+private fun OperationVectorIcon(category: ChatBadgeCategory, tint: Color, iconSize: Dp = 17.dp) {
+    Canvas(Modifier.size(iconSize)) {
+        val u = size.minDimension / 24f
+        val stroke = Stroke(width = 1.85f * u, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        fun line(x1: Float, y1: Float, x2: Float, y2: Float) {
+            drawLine(tint, Offset(x1 * u, y1 * u), Offset(x2 * u, y2 * u), strokeWidth = stroke.width, cap = StrokeCap.Round)
+        }
+        when (category) {
+            ChatBadgeCategory.MEMORY -> {
+                drawRoundRect(tint, Offset(4f * u, 3f * u), Size(16f * u, 18f * u), CornerRadius(3f * u), style = stroke)
+                line(8f, 8.5f, 16f, 8.5f)
+                line(8f, 12.5f, 16f, 12.5f)
+                line(8f, 16.5f, 13.5f, 16.5f)
+            }
+            ChatBadgeCategory.TODO -> {
+                drawRoundRect(tint, Offset(3.5f * u, 3.5f * u), Size(17f * u, 17f * u), CornerRadius(4.5f * u), style = stroke)
+                val check = Path().apply {
+                    moveTo(7.5f * u, 12.2f * u)
+                    lineTo(10.8f * u, 15.5f * u)
+                    lineTo(16.6f * u, 8.8f * u)
+                }
+                drawPath(check, tint, style = stroke)
+            }
+            ChatBadgeCategory.TASK -> {
+                drawRoundRect(tint, Offset(3.5f * u, 3.5f * u), Size(17f * u, 17f * u), CornerRadius(3.5f * u), style = stroke)
+                drawRoundRect(tint, Offset(8.5f * u, 8.5f * u), Size(7f * u, 7f * u), CornerRadius(1.4f * u))
+            }
+            ChatBadgeCategory.SCHEDULE -> {
+                drawCircle(tint, radius = 8.5f * u, center = center, style = stroke)
+                line(12f, 7.2f, 12f, 12f)
+                line(12f, 12f, 15.6f, 13.8f)
+            }
+            ChatBadgeCategory.RESULT -> {
+                val diamond = Path().apply {
+                    moveTo(12f * u, 3.5f * u)
+                    lineTo(20.5f * u, 12f * u)
+                    lineTo(12f * u, 20.5f * u)
+                    lineTo(3.5f * u, 12f * u)
+                    close()
+                }
+                drawPath(diamond, tint, style = stroke)
+                drawCircle(tint, radius = 2.5f * u, center = center)
+            }
+            ChatBadgeCategory.OTHER -> {
+                drawCircle(tint, radius = 8.5f * u, center = center, style = stroke)
+                drawCircle(tint, radius = 2.4f * u, center = center)
+            }
+        }
+    }
+}
+
+@Composable
+private fun AttachedOperationCard(
+    notice: ChatNotice,
+    rawContent: String,
+    onOpenTask: ((String) -> Unit)?,
+    onOpenSchedules: (() -> Unit)? = null,
+) {
+    when (notice.kind) {
+        ChatNoticeKind.RESULT -> {
+            val tone = TodayPalette.noticeTone(notice.statusBadge ?: notice.title)
+            val isCompleted = notice.statusBadge == "已完成" || "完成" in notice.title
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                color = TodayPalette.CardPure,
+                shape = RoundedCornerShape(14.dp),
+                border = BorderStroke(1.dp, tone.border),
+            ) {
+                Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min)) {
+                    Box(Modifier.width(3.5.dp).fillMaxHeight().background(tone.dot))
+                    Column(
+                        modifier = Modifier.weight(1f).padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Box(Modifier.size(7.dp).background(tone.dot, CircleShape))
+                            Text(
+                                text = notice.displayTitle ?: notice.title,
+                                style = MaterialTheme.typography.titleSmall,
+                                color = TodayPalette.Ink,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            notice.statusBadge?.let { StatusBadge(it, tone) }
+                        }
+                        if (notice.taskId != null && onOpenTask != null) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text(
+                                    text = notice.detail,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = TodayPalette.InkSecondary,
+                                    maxLines = 3,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                TextButton(
+                                    onClick = { onOpenTask(notice.taskId) },
+                                    contentPadding = PaddingValues(start = 10.dp, end = 2.dp, top = 4.dp, bottom = 4.dp),
+                                    modifier = Modifier.defaultMinSize(minHeight = 36.dp),
+                                ) {
+                                    Text(
+                                        text = if (isCompleted) "查看完整结果" else "查看任务",
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                    )
+                                }
+                            }
+                        } else if (notice.detail.isNotBlank()) {
+                            Text(
+                                text = notice.detail,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = TodayPalette.InkSecondary,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        ChatNoticeKind.TASK -> {
+            val tone = TodayPalette.Running
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                color = TodayPalette.CardPure,
+                shape = RoundedCornerShape(14.dp),
+                border = BorderStroke(1.dp, tone.border),
+            ) {
+                Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min)) {
+                    Box(Modifier.width(3.5.dp).fillMaxHeight().background(tone.dot))
+                    Column(
+                        modifier = Modifier.weight(1f).padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Box(Modifier.size(7.dp).background(tone.dot, CircleShape))
+                            Text(
+                                text = "任务已创建",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = TodayPalette.Ink,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                        Text(
+                            text = notice.detail.ifBlank { rawContent },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TodayPalette.InkSecondary,
+                        )
+                    }
+                }
+            }
+        }
+        ChatNoticeKind.SCHEDULE -> {
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                color = TodayPalette.CardPure,
+                shape = RoundedCornerShape(14.dp),
+                border = BorderStroke(1.dp, ScheduleTone.border),
+            ) {
+                Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min)) {
+                    Box(Modifier.width(3.5.dp).fillMaxHeight().background(ScheduleTone.dot))
+                    Column(
+                        modifier = Modifier.weight(1f).padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            OperationVectorIcon(ChatBadgeCategory.SCHEDULE, ScheduleTone.dot, 14.dp)
+                            Text(
+                                text = notice.displayTitle ?: "定时任务",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = TodayPalette.Ink,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            StatusBadge(notice.statusBadge ?: "草稿 · 待接通", ScheduleTone)
+                        }
+                        if (onOpenSchedules != null) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text(
+                                    text = notice.detail.ifBlank { rawContent },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = TodayPalette.InkSecondary,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                TextButton(
+                                    onClick = onOpenSchedules,
+                                    contentPadding = PaddingValues(start = 10.dp, end = 2.dp, top = 4.dp, bottom = 4.dp),
+                                    modifier = Modifier.defaultMinSize(minHeight = 36.dp),
+                                ) {
+                                    Text(
+                                        text = "查看定时",
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                    )
+                                }
+                            }
+                        } else {
+                            Text(
+                                text = notice.detail.ifBlank { rawContent },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = TodayPalette.InkSecondary,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        ChatNoticeKind.MEMORY, ChatNoticeKind.TODO, ChatNoticeKind.OTHER -> {
+            val dotColor = when (notice.kind) {
+                ChatNoticeKind.TODO -> TodayPalette.Success.dot
+                ChatNoticeKind.MEMORY -> TodayPalette.Primary
+                else -> TodayPalette.Muted
+            }
+            val headerTitle = when (notice.kind) {
+                ChatNoticeKind.MEMORY -> "处理记录 · 资料"
+                ChatNoticeKind.TODO -> "处理记录 · 待办"
+                else -> "处理记录"
+            }
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                color = TodayPalette.NoticeSurface,
+                shape = RoundedCornerShape(14.dp),
+                border = BorderStroke(1.dp, TodayPalette.BorderSoft),
+            ) {
+                Column(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 13.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Box(Modifier.size(7.dp).background(dotColor, CircleShape))
+                        Text(
+                            text = headerTitle,
+                            style = MaterialTheme.typography.labelLarge,
+                            color = TodayPalette.InkSecondary,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                    HorizontalDivider(color = TodayPalette.BorderSoft)
+                    ReadableMarkdown(notice.detail.ifBlank { rawContent })
                 }
             }
         }

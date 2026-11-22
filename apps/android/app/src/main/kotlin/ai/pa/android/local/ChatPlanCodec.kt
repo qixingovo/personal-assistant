@@ -7,7 +7,15 @@ internal object ChatPlanCodec {
     data class TaskSpec(val title: String, val prompt: String, val kind: String, val domain: String)
     data class MemorySpec(val path: String, val content: String)
     data class TodoSpec(val title: String, val due: String)
-    data class Plan(val reply: String, val tasks: List<TaskSpec> = emptyList(), val memories: List<MemorySpec> = emptyList(), val todos: List<TodoSpec> = emptyList(), val issues: List<String> = emptyList())
+    data class ScheduleSpec(val title: String, val schedule: String, val prompt: String, val domain: String)
+    data class Plan(
+        val reply: String,
+        val tasks: List<TaskSpec> = emptyList(),
+        val memories: List<MemorySpec> = emptyList(),
+        val todos: List<TodoSpec> = emptyList(),
+        val issues: List<String> = emptyList(),
+        val schedules: List<ScheduleSpec> = emptyList(),
+    )
 
     fun decode(raw: String): Plan {
         val trimmed = raw.trim()
@@ -18,8 +26,12 @@ internal object ChatPlanCodec {
         val reply = root.textOrNull("reply") ?: throw IllegalArgumentException("MODEL_FORMAT")
         if (root["tasks"] !is JsonArray || root["memory"] !is JsonArray || root["todos"] !is JsonArray) throw IllegalArgumentException("MODEL_FORMAT")
         if (listOf("tasks", "memory", "todos").any { key -> (root[key] as JsonArray).any { it !is JsonObject } }) throw IllegalArgumentException("MODEL_FORMAT")
+        val rawSchedules = root["schedules"]
+        if (rawSchedules != null && (rawSchedules !is JsonArray || rawSchedules.any { it !is JsonObject })) throw IllegalArgumentException("MODEL_FORMAT")
         val issues = mutableListOf<String>()
-        if(root.objects("tasks").size > 3 || root.objects("memory").size > 3 || root.objects("todos").size > 5) issues += "超出本轮数量上限的操作未执行。"
+        if(root.objects("tasks").size > 3 || root.objects("memory").size > 3 || root.objects("todos").size > 5 || root.objects("schedules").size > 3) {
+            issues += "超出本轮数量上限的操作未执行。"
+        }
         val tasks = root.objects("tasks").take(3).mapNotNull { task ->
             val kind = task.text("kind")
             val domain = task.text("domain")
@@ -37,7 +49,15 @@ internal object ChatPlanCodec {
             val title = todo.text("title").trim().take(300)
             if (title.isEmpty()) { issues += "待办未保存：标题为空。"; null } else TodoSpec(title, todo.text("due").take(100))
         }
-        return Plan(reply, tasks, memories, todos, issues)
+        val schedules = root.objects("schedules").take(3).mapNotNull { item ->
+            val title = item.text("title").trim().replace('\n', ' ').replace('\r', ' ').take(200)
+            val schedule = item.text("schedule").trim().replace('\n', ' ').replace('\r', ' ').take(160)
+            val prompt = item.text("prompt").trim().ifEmpty { title }.take(8000)
+            val domain = item.text("domain").trim().ifEmpty { "life" }
+            if (title.isEmpty() || schedule.isEmpty() || domain !in DOMAINS) { issues += "定时任务未创建：字段或领域不合法。"; null }
+            else ScheduleSpec(title, schedule, prompt, domain)
+        }
+        return Plan(reply, tasks, memories, todos, issues, schedules)
     }
 
     fun validMemoryPath(path: String): Boolean = path == "profile.md" ||

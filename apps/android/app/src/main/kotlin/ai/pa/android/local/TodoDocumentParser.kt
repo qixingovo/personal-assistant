@@ -16,8 +16,8 @@ internal object TodoDocumentParser {
             for (line in lines.subList(1, end)) {
                 if (!line.contains(':')) continue
                 val key = line.substringBefore(':').trim()
-                if (key !in setOf("id", "title", "status", "due", "source", "operation_id", "reminder_status", "reminder_text",
-                        "input_title", "input_due", "input_reminder_status", "input_reminder_text")) continue
+                if (key !in setOf("id", "title", "status", "due", "due_at", "source", "operation_id", "reminder_status", "reminder_text",
+                        "input_title", "input_due", "input_reminder_status", "input_reminder_text", "created_at", "completed_at")) continue
                 if (fields.containsKey(key)) throw LocalStore.StoreException("TODO_INVALID", "Duplicate todo field: $path")
                 val raw = line.substringAfter(':').trim()
                 fields[key] = when {
@@ -36,10 +36,10 @@ internal object TodoDocumentParser {
             }
             buildJsonObject {
                 put("id", id); put("title", fields.getValue("title")); put("status", fields.getValue("status"))
-                put("due", fields["due"].orEmpty()); put("path", path)
+                put("due", fields["due"].orEmpty()); put("due_at", fields["due_at"].orEmpty()); put("path", path)
                 put("source", fields["source"] ?: "user"); put("operation_id", fields["operation_id"].orEmpty())
                 put("reminder_status", fields["reminder_status"].orEmpty()); put("reminder_text", fields["reminder_text"].orEmpty())
-                for (key in listOf("input_title", "input_due", "input_reminder_status", "input_reminder_text")) {
+                for (key in listOf("input_title", "input_due", "input_reminder_status", "input_reminder_text", "created_at", "completed_at")) {
                     fields[key]?.let { put(key, it) }
                 }
             }

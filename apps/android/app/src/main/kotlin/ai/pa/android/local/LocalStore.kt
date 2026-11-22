@@ -67,7 +67,8 @@ class LocalStore private constructor(private val root: File, private val isolate
         rebuildTodoIndexLocked()
         JsonObject(state.filterKeys { it != "fileTransaction" } + mapOf(
             "todos" to JsonArray(readTodos()),
-            "proposals" to JsonArray(state.array("proposals").map { memorySnapshot(it.jsonObject) })
+            "proposals" to JsonArray(state.array("proposals").map { memorySnapshot(it.jsonObject) }),
+            "schedules" to (state["schedules"] as? JsonArray ?: JsonArray(emptyList())),
         ))
     }
 
@@ -157,6 +158,45 @@ class LocalStore private constructor(private val root: File, private val isolate
         } }
     }
 
+    /** Persists a scheduled-task draft locally; automatic trigger/notification lands in R4. */
+    fun createSchedule(
+        title: String, schedule: String, prompt: String, domain: String,
+        source: String = "user", operationId: String = ""
+    ): String = synchronized(lock) {
+        require(title.isNotBlank() && schedule.isNotBlank() && prompt.isNotBlank()) { "Schedule title, cadence, and prompt are required" }
+        require(!title.contains('\n') && !title.contains('\r') && !schedule.contains('\n') && !schedule.contains('\r')) { "Schedule title and cadence must be single line" }
+        require(domain in contextDomains) { "Invalid schedule domain: $domain" }
+        val state = settleTransaction()
+        val existingList = state["schedules"] as? JsonArray ?: JsonArray(emptyList())
+        if (source.isNotEmpty() && operationId.isNotEmpty()) {
+            existingList.map { it.jsonObject }.singleOrNull {
+                it.text("source") == source && it.text("operation_id") == operationId
+            }?.let { existing ->
+                checkOperationInput(existing, mapOf("input_title" to title, "input_schedule" to schedule, "input_prompt" to prompt, "input_domain" to domain))
+                return@synchronized existing.text("id")
+            }
+        }
+        val id = newId()
+        val entry = buildJsonObject {
+            put("id", id); put("title", title); put("schedule", schedule); put("prompt", prompt)
+            put("domain", domain); put("status", "draft"); put("source", source); put("operation_id", operationId)
+            put("input_title", title); put("input_schedule", schedule); put("input_prompt", prompt); put("input_domain", domain)
+            put("created_at", now())
+        }
+        writeState(state.with("schedules", JsonArray(existingList + entry)))
+        id
+    }
+
+    fun deleteSchedule(id: String): Unit = synchronized(lock) {
+        changeState { state ->
+            val current = state["schedules"] as? JsonArray ?: return@changeState state
+            val filtered = current.filter { it.jsonObject.text("id") != id }
+            if (filtered.size == current.size) throw StoreException("NOT_FOUND", "Schedule not found: $id")
+            if (filtered.isEmpty()) JsonObject(state - "schedules")
+            else state.with("schedules", JsonArray(filtered))
+        }
+    }
+
     fun listFiles(): List<JsonObject> = synchronized(lock) {
         settleTransaction()
         rebuildTodoIndexLocked()
@@ -210,11 +250,12 @@ class LocalStore private constructor(private val root: File, private val isolate
     /** An operation id is scoped to its source; empty ids preserve the original create-each-time API. */
     fun addTodo(
         title: String, due: String = "", source: String = "user", operationId: String = "",
-        reminderStatus: String = "", reminderText: String = ""
+        reminderStatus: String = "", reminderText: String = "", dueAt: String = TodoTimeResolver.resolve(due)
     ): String = synchronized(lock) {
         require(title.isNotBlank()) { "Todo title is required" }
         require(source.isNotBlank()) { "Todo source is required" }
         require(!due.contains('\n') && !due.contains('\r')) { "Due must be one line" }
+        require(!dueAt.contains('\n') && !dueAt.contains('\r')) { "Resolved due_at must be one line" }
         require(reminderStatus in setOf("", "pending_time", "not_scheduled")) { "Invalid reminder status" }
         settleTransaction()
         if (operationId.isNotEmpty()) {
@@ -227,7 +268,8 @@ class LocalStore private constructor(private val root: File, private val isolate
         }
         val id = newId()
         val effectiveStatus = if (reminderText.isNotBlank()) "not_scheduled" else reminderStatus
-        val content = "---\nid: ${JsonPrimitive(id)}\ntitle: ${JsonPrimitive(title)}\nstatus: pending\ndue: ${JsonPrimitive(due)}\n" +
+        val createdAt = now()
+        val content = "---\nid: ${JsonPrimitive(id)}\ntitle: ${JsonPrimitive(title)}\nstatus: pending\ndue: ${JsonPrimitive(due)}\ndue_at: ${JsonPrimitive(dueAt)}\ncreated_at: ${JsonPrimitive(createdAt)}\ncompleted_at: \"\"\n" +
             "source: ${JsonPrimitive(source)}\noperation_id: ${JsonPrimitive(operationId)}\n" +
             "reminder_status: ${JsonPrimitive(effectiveStatus)}\nreminder_text: ${JsonPrimitive(reminderText)}\n" +
             "input_title: ${JsonPrimitive(title)}\ninput_due: ${JsonPrimitive(due)}\n" +
@@ -235,6 +277,28 @@ class LocalStore private constructor(private val root: File, private val isolate
             "---\n\n# ${title.replace('\n', ' ').replace('\r', ' ')}\n"
         writeMarkdown("todo/active/$id.md", content, null)
         id
+    }
+
+    /** Updates original due text and optional resolved absolute date/time; never schedules notifications. */
+    fun updateTodoDue(id: String, due: String, dueAt: String = TodoTimeResolver.resolve(due)): Unit = synchronized(lock) {
+        require(!due.contains('\n') && !due.contains('\r')) { "Due must be one line" }
+        require(!dueAt.contains('\n') && !dueAt.contains('\r')) { "Resolved due_at must be one line" }
+        settleTransaction()
+        val todo = readTodos().singleOrNull { it.text("id") == id }
+            ?: throw StoreException("NOT_FOUND", "Todo not found: $id")
+        val document = readDocument(todo.text("path"))
+        val lines = document.text("content").replace("\r\n", "\n").split('\n').toMutableList()
+        val end = lines.drop(1).indexOf("---") + 1
+        check(end > 0) { "Todo front matter is missing" }
+        val updates = mapOf("due" to due, "due_at" to dueAt)
+        for ((key, value) in updates) {
+            val index = (1 until end).firstOrNull { lines[it].substringBefore(':').trim() == key }
+            if (index != null) lines[index] = "$key: ${JsonPrimitive(value)}"
+        }
+        val missing = updates.filterKeys { key -> (1 until end).none { lines[it].substringBefore(':').trim() == key } }
+        lines.addAll(end, missing.map { (key, value) -> "$key: ${JsonPrimitive(value)}" })
+        writeMarkdown(todo.text("path"), lines.joinToString("\n"), document.text("revision"))
+        Unit
     }
 
     /** Records the user's answer only. No Android alarm or notification is scheduled here. */
@@ -269,6 +333,9 @@ class LocalStore private constructor(private val root: File, private val isolate
         check(end > 0) { "Todo front matter is missing" }
         val index = (1 until end).first { lines[it].substringBefore(':').trim() == "status" }
         lines[index] = "status: ${if (done) "done" else "pending"}"
+        val completedIndex = (1 until end).firstOrNull { lines[it].substringBefore(':').trim() == "completed_at" }
+        if (completedIndex != null) lines[completedIndex] = "completed_at: ${JsonPrimitive(if (done) now() else "")}"
+        else if (done) lines.add(end, "completed_at: ${JsonPrimitive(now())}")
         writeMarkdown(todo.text("path"), lines.joinToString("\n"), document.text("revision"))
         Unit
     }
@@ -731,7 +798,11 @@ class LocalStore private constructor(private val root: File, private val isolate
                 append("- [").append(indexText(todo.text("title"))).append("](<")
                     .append(indexLink(relative)).append(">)；时间：")
                     .append(indexText(todo.text("due").ifBlank { "未指定" }))
-                    .append("；提醒：").append(indexText(reminder))
+                val resolvedAt = todo.text("due_at")
+                if (resolvedAt.isNotBlank() && resolvedAt != todo.text("due")) {
+                    append("（推算：").append(indexText(resolvedAt)).append("）")
+                }
+                append("；提醒：").append(indexText(reminder))
                 if (todo.text("reminder_text").isNotBlank()) {
                     append("；提醒要求：").append(indexText(todo.text("reminder_text")))
                 }

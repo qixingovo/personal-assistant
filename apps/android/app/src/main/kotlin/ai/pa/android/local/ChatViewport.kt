@@ -4,10 +4,23 @@ package ai.pa.android.local
 internal class ChatViewport {
     private var initialized = false
     private var lastTail: String? = null
+    private var lastViewportHeight = 0
     var followingLatest = true
         private set
 
     fun userPosition(atLatest: Boolean) { followingLatest = atLatest }
+
+    /**
+     * Returns the tail index when the chat viewport height changes (e.g. IME open/close or
+     * multiline input growth) while following the latest message; null when reading history.
+     */
+    fun onViewportHeightChanged(height: Int, count: Int): Int? {
+        if(height <= 0) return null
+        val previous = lastViewportHeight
+        lastViewportHeight = height
+        if(previous <= 0 || previous == height) return null
+        return if(initialized && count > 0 && followingLatest) count - 1 else null
+    }
 
     /** null means preserve the exact LazyListState anchor and pixel offset. */
     fun target(count: Int, tailId: String?, searchIndex: Int?): Int? {

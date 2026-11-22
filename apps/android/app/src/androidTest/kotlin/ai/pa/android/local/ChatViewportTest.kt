@@ -53,4 +53,27 @@ class ChatViewportTest : InstrumentationTestCase() {
         assertNull(state.target(22, "c", null))
         assertNull(state.target(22, "c", null))
     }
+    fun testViewportHeightChangeKeepsTailOnlyWhileFollowingLatest() {
+        val state = ChatViewport()
+        assertNull(state.onViewportHeightChanged(640, 0))
+        state.target(10, "tail-a", null)
+        // First non-zero height sets baseline without extra scroll.
+        assertNull(state.onViewportHeightChanged(640, 10))
+        assertNull(state.onViewportHeightChanged(640, 10))
+        // Shrinking (keyboard opens or multiline input grows) follows tail.
+        assertEquals(9, state.onViewportHeightChanged(360, 10))
+        assertEquals(9, state.onViewportHeightChanged(300, 10))
+        // Restoring (keyboard closes) also keeps tail anchored.
+        assertEquals(9, state.onViewportHeightChanged(640, 10))
+    }
+    fun testViewportHeightChangePreservesReadingPositionWhenReadingHistory() {
+        val state = ChatViewport()
+        state.target(20, "tail-a", null)
+        assertNull(state.onViewportHeightChanged(640, 20))
+        state.userPosition(false)
+        assertNull(state.onViewportHeightChanged(360, 20))
+        assertNull(state.onViewportHeightChanged(640, 20))
+        state.userPosition(true)
+        assertEquals(19, state.onViewportHeightChanged(400, 20))
+    }
 }

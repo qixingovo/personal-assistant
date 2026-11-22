@@ -30,9 +30,9 @@
 
 - 项目目录：`C:\Users\Lenovo\Desktop\personal agent`。
 - 当前分支：`fix/task-continuation-reliability`。
-- 已核对 HEAD：`52487d4`。
-- 最新普通版：0.5.21，versionCode 27，包名 `ai.pa.android.cowork`（在 0.5.20 基础上完成 R8.6 原生前端美化）。
-- 当前工作区有大量已修改和未跟踪文件，包含此前备份恢复及近期路由修改。最新实现尚未提交到 Git。
+- 已核对 HEAD：`39796d2`。
+- 最新普通版：0.5.24，versionCode 30，包名 `ai.pa.android.cowork`（按 CR-016 新增主对话直建定时任务草稿与 `[◷]` 时钟角标/工作页「定时」列表、待办原文+推算绝对时间与手工修改、长工作任务 16384 tokens 额外上限与服务商兼容，并修复高屏 `UiVisualCaptureTest`）。
+- 当前工作区有 `0.5.22`～`0.5.24` 未提交源码/文档改动与 `trials/` 新建截图/日志/APK 产物，尚未提交到 Git。
 - 用户尚未要求 commit 或 push。保留当前改动，避免 reset、clean 或用旧版本覆盖。
 - 优先在同一个目录、同一个分支接手。新 worktree 默认不会携带这里的未提交修改和未跟踪文件。
 - APK 和运行证据位于 `trials`，部分受忽略规则排除。分支存在不等于这些产物已随 Git 保存。
@@ -54,7 +54,7 @@
 
 ## 当前定位与下一步
 
-当前主阶段为 R1。最新记录为 LOG-053（完成 CR-015 / R8.6 原生前端美化并交付 0.5.21）。R1.2 / RQ-07 路由修复（0.5.20 起）及 0.5.21 美化界面均等待用户真机覆盖安装后验证。G1 尚未通过（前端美化完成不代表长任务真机验收已通过）。
+当前主阶段为 **R3（可追溯的记忆与个人资料库）**。最新记录为 LOG-079：2026-11-22 用户口头确认 `0.5.24` 真机 4 项验证全部通过，**G1 关口通过**；按 CR-014/CR-016 跳过暂停中的 R2（待服务器备案完成后重启），正式进入 R3 启动前 Q0 澄清。
 
 ### 用户已经验证的部分
 
@@ -100,17 +100,17 @@
 - `CloudTransportDiagnosticsTest.kt`：付款要求、请求限制、服务不可用和正文超时。
 - `DeepSeekPolicyTest.kt`：厂商参数只作用于已限定的官方来源和模型。
 
-最近组合运行：151 项基线回归通过（[0.5.21 回归输出](../trials/r86-ui-0521.txt)，71.327s），外加[6 项任务继续合成测试](../trials/r86-task-continuation-0521.txt)（33.997s）及全页面视觉采集测试 `UiVisualCaptureTest`（1 项，39.941s）通过。这是模拟器与合成数据/合成模型结果，不代表真实模型已交付完整四周，也不是全仓全部测试（恢复独立验收包用例未重跑）。
+最近组合运行：Android 17 高屏模拟器（`Medium_Phone_API_37.0`，1080×2400 / 420dpi）通过 28 类 168 项 UI 与基线组合回归（[0.5.24 回归输出](../trials/r86-ui-0524.txt)，104.589s）、`OfflineAssistantTest#testLocalStoreSelfTest`（`OK (1 test)`，7.229s），外加[6 项任务继续合成测试](../trials/r86-task-continuation-0524.txt)（30.042s，端口 9919 合成服务）通过。这是模拟器与合成数据/合成模型结果，不代表真实模型已交付完整四周，也不覆盖真机实测与独立恢复验收包。
 
-相关说明：[R1 验收](r1-acceptance.md)、[任务继续可靠性](r1-task-reliability.md)。其中早期版本与统计保留为历史，不当作最新完成状态。
+相关说明：[R1 验收](r1-acceptance.md)、[任务继续可靠性](r1-task-reliability.md)、[0.5.21 独立验收报告](r86-independent-acceptance.md)、[对话 UI 重设计交接说明](dialog-ui-redesign-handoff.md)、[实机验证交接说明](real-device-verification-handoff.md)。其中早期版本与统计保留为历史，不当作最新完成状态。
 
-最新[普通版 APK](../trials/personal-assistant-0.5.21-debug.apk)（24,377,128 字节）SHA-256：
+最新[普通版 APK](../trials/personal-assistant-0.5.24-debug.apk)（23,742,304 字节）SHA-256：
 
 ```text
-43B1AC985CDD9EC6638EC1B3FF237ABAB2DE341EC82394E089C2E23634289E44
+8FAEBC017EE9F7FB8AC412F7C7AA35BCDD9CEAAABBD2BDCC59B85CEBA2815DFF
 ```
 
-包名 `ai.pa.android.cowork`，versionCode 27。覆盖安装，保留用户数据。遇到签名冲突先核对签名，避免卸载丢数据。
+包名 `ai.pa.android.cowork`，versionCode 30。覆盖安装，保留用户数据。遇到签名冲突先核对签名，避免卸载丢数据。
 
 ## 备份与恢复的暂停安排
 
@@ -171,50 +171,117 @@ ai.pa.android.cowork.test/ai.pa.android.local.R1TestRunner
 5. 记录后台进程、端口、设备和待收集结果；停止已无用途的任务。
 6. 若有新增 commit，提供哈希；提交或推送依用户明确要求执行。
 
+### 用户确认记录
+
+2026-11-20 用户确认待办状态与时间展示优化成功。确认范围为已完成事项从今日待办隐藏、已完成分组保留，以及建立/完成时间展示；“明天9点”仍保留用户原文的行为已说明。
+
 ### 原维护者独立验收补记
 
 已独立构建并复跑 152 项组合，全部通过。视觉整理有条件通过，完整交互验收仍待完成。键盘展开后最新消息未保持贴底，真实 320 dp 长标题证据不足，末尾可见性断言需加强。详见[验收报告](r86-independent-acceptance.md)。下一步先修这两项交互与适配问题，主路线见 LOG-054。
 
 ### 交回记录
 
-2026-11-18 完成 R8.6 / CR-015 原生 Android 前端美化（0.5.21，versionCode 27），交回原维护会话继续 R1 真机验证。
+2026-11-22 完成 CR-016 三项 R1 收口增强（`LOG-078`），交付 `0.5.24`（`versionCode 30`），待真机覆盖安装完成 G1 验收并转入 R3。
 
 1. **Git 与工作区状态**：
-   - 分支：`fix/task-continuation-reliability`，HEAD：`52487d4`（未新增 commit，未执行 push，保留全部 0.5.20 及此前未提交/未跟踪文件）。
-   - 本轮修改文件：
-     - `apps/android/app/build.gradle.kts`（升至 `versionCode = 27`, `versionName = "0.5.21"`）
-     - `apps/android/app/src/main/res/values/themes.xml`（启动背景 `#D9E8F6`）
-     - `apps/android/app/src/main/kotlin/ai/pa/android/local/ReadingTypography.kt`（`TodayPalette`、`StatusTone`、`StatusBadge`、`todayColorScheme` 与 `readingTypography`）
-     - `apps/android/app/src/main/kotlin/ai/pa/android/local/TodayChrome.kt`（收紧 `TodayHeader`/`TodayDock`、气泡自适应宽度、任务状态卡与可折叠执行记录分层）
-     - `apps/android/app/src/main/kotlin/ai/pa/android/local/ReadableMarkdown.kt`（H1/H2/H3 标题层级、引用竖条、代码块头与边框、行内代码背景）
-     - `apps/android/app/src/main/kotlin/ai/pa/android/local/PageTitleHeader.kt`（`TaskReaderHeader`、`PageTitleHeader`、分段式 `TaskModeSelector`）
-     - `apps/android/app/src/main/kotlin/ai/pa/android/local/LocalApp.kt`（应用新主题、对话末尾自动滚到底 `scrollToItem + scrollBy`、任务列表与详情层级重构、今日/资料卡片与文档阅读卡片统一）
-     - `apps/android/app/src/main/kotlin/ai/pa/android/local/BriefingPreferenceSummary.kt`、`BriefingPreferences.kt`、`DiaryPage.kt`、`SettingsHome.kt`、`TodaySearch.kt`
-     - `docs/project-roadmap.md`、`docs/agent-handoff.md`
-   - 本轮新增测试文件：
-     - `apps/android/app/src/androidTest/kotlin/ai/pa/android/local/UiVisualCaptureTest.kt`（在隔离缓存目录渲染全页面与适配场景并截图，未读取用户数据或真实凭据）
+   - 分支：`fix/task-continuation-reliability`，HEAD：`39796d2`（未新增 commit，未执行 push，保留全部未提交与未跟踪产物）。
+   - `0.5.24` 本轮新增/修改文件：
+     - `apps/android/app/build.gradle.kts`（升至 `versionCode = 30`, `versionName = "0.5.24"`）
+     - `apps/android/app/src/main/kotlin/ai/pa/android/local/TodoTimeResolver.kt`（新增确定性时间解析器，推算明确相对/显式时间为 `YYYY-MM-DD HH:mm` / `YYYY-MM-DD`，模糊表达返回空串）
+     - `apps/android/app/src/main/kotlin/ai/pa/android/local/TaskRouting.kt`（新增 `needsExtendedBudget(title, prompt)`）
+     - `apps/android/app/src/main/kotlin/ai/pa/android/local/CloudModel.kt`（增加 `extendedTaskBudget`：常规云端任务 `8192`、长工作任务与续写 `16384`，官方 `api.deepseek.com` `deepseek-chat` 夹紧至 `8192`；保留单 POST 无自动重试与 `finish_reason=length` 失败语义）
+     - `apps/android/app/src/main/kotlin/ai/pa/android/local/ChatPlanCodec.kt`、`ExecutionPolicy.kt`、`StateValidator.kt`、`TodoDocumentParser.kt`、`LocalStore.kt`、`LocalRuntime.kt`、`ChatEventPresentation.kt`、`TodayChrome.kt`、`LocalViewModel.kt`、`LocalApp.kt`（打通主对话 `schedules` 计划解析、本地持久化、结构化回执、`[◷]` 时钟角标及「查看定时」直达工作页「定时」与手工新建/删除；待办 `due_at` + 原文双存与今日页「修改时间」/实时推算预览）
+     - `apps/android/app/src/androidTest/kotlin/ai/pa/android/local/TodoTimeResolverTest.kt`（新增 3 项）、`SchedulePlanTest.kt`（新增 2 项）、`LongTaskOutputTest.kt`（扩充至 3 项）、`ChatEventPresentationTest.kt`（保持 11 项并覆盖结构化定时回执）、`UiVisualCaptureTest.kt`（修复 1080×2400 高屏历史阅读溢出、覆盖 `[◷]` 角标展开收起及超长对话触控滚动回退）
+     - `docs/project-roadmap.md`（升至 1.22 并追加 `LOG-078`）、`docs/agent-handoff.md`、`docs/real-device-verification-handoff.md`
 
-2. **设计规范摘要**：
+2. **0.5.24 构建、测试与产物（Android 17 `Medium_Phone_API_37.0`，1080×2400 / 420dpi）**：
+   - 28 类 168 项 UI 与基线组合回归：`OK (168 tests)`（104.589s），原始日志：[trials/r86-ui-0524.txt](../trials/r86-ui-0524.txt)。
+   - `OfflineAssistantTest#testLocalStoreSelfTest`：`OK (1 test)`（7.229s）。
+   - 6 项任务继续合成测试（配合 `python trials/r1-task-fixture.py` 9919 端口）：`OK (6 tests)`（30.042s），原始日志：[trials/r86-task-continuation-0524.txt](../trials/r86-task-continuation-0524.txt)。
+   - APK 路径：`trials/personal-assistant-0.5.24-debug.apk`（`23,742,304` 字节，SHA-256 `8FAEBC017EE9F7FB8AC412F7C7AA35BCDD9CEAAABBD2BDCC59B85CEBA2815DFF`）。
+
+3. **后台进程与未决事项**：
+   - 9919 合成服务已停止；测后关闭临时模拟器，无残留后台服务。
+   - **未完成 / 待验证**：真机覆盖安装 `0.5.24` 抽查主对话定时任务 `[◷]`、待办原文+推算日期与手工编辑、真实模型四周学习计划完整交付（G1）；通过后按 CR-016 直入 R3；R2 继续暂停待服务器备案完成。
+
+---
+
+#### 历史交回记录（0.5.23，2026-11-21）
+
+2026-11-21 补充实机验证交接文档 `docs/real-device-verification-handoff.md`，明确 0.5.23 覆盖安装、数据保留、对话角标与展开卡片、资料/待办/独立任务/定时任务、真实模型长任务和 G1 验收步骤。
+
+2026-11-21 完成对话 UI 操作角标与展开卡片重设计（[dialog-ui-redesign-handoff.md](dialog-ui-redesign-handoff.md) / `LOG-074`），交付 `0.5.23`（`versionCode 29`），交回继续 R1 真机验证。
+
+1. **Git 与工作区状态**：
+   - 分支：`fix/task-continuation-reliability`，HEAD：`39796d2`（未新增 commit，未执行 push，保留全部未提交与未跟踪产物）。
+   - `0.5.23` 本轮修改文件：
+     - `apps/android/app/build.gradle.kts`（升至 `versionCode = 29`, `versionName = "0.5.23"`）
+     - `apps/android/app/src/main/kotlin/ai/pa/android/local/ChatEventPresentation.kt`（新增 `projectChatDisplayItems` / `displayIndexForRawEvent`，支持同轮多事件归属、混合回执拆分为资料/待办角标、同轮任务创建与状态合并为单一 `[▣]` 角标、跨轮延迟完成卡保持独立，以及任务标题/状态/原因拆分去重）
+     - `apps/android/app/src/main/kotlin/ai/pa/android/local/TodayChrome.kt`（移除固定 `offset(y = (-92).dp)` 与气泡内嵌套卡片；实现 6 类自绘 `Canvas` 矢量微图标 `OperationVectorIcon` 与 `AttachedCategoryBadge`、气泡下方同宽左对齐 `AnimatedVisibility` 展开卡片 `AttachedOperationCard`，并恢复 `onOpenTask` 参数顺序兼容 `ReaderLayoutTest`）
+     - `apps/android/app/src/main/kotlin/ai/pa/android/local/LocalApp.kt`（接入 `projectChatDisplayItems` 与搜索索引映射、展开底条自动露出、`snapshotFlow { chatViewportHeight }.conflate()` + `withFrameNanos` 键盘动画滚动竞态保护及 `Chat` 级展开状态作用域）
+     - `apps/android/app/src/androidTest/kotlin/ai/pa/android/local/ChatEventPresentationTest.kt`（扩充至 11 项单测）
+     - `apps/android/app/src/androidTest/kotlin/ai/pa/android/local/UiVisualCaptureTest.kt`（覆盖收起/展开、去重断言、多角标独立展开、键盘收放/4 行增高/历史阅读保位、`320 dp + 1.3x` 对话收起与展开及工作/任务/今日/资料/日记全回归，并修复 Android 14 `AccessibilityNodeInfo.refresh()` 刷新校验）
+     - `docs/dialog-ui-redesign-handoff.md`、`docs/project-roadmap.md`（升至 1.19 并新增 `LOG-074`）、`docs/agent-handoff.md`
+
+2. **0.5.23 实测截图位置（18 张，模拟器 `emulator-5558` 720x1280 / 320dpi）**：
+   - 对话收起/展开核心对照：`trials/ui-0523-chat-collapsed.png`、`ui-0523-chat-expanded.png`
+   - 多角标（1 行回复 + 资料 `[▤]` + 待办 `[✓]`）独立开关：`trials/ui-0523-chat-multi-collapsed.png`、`ui-0523-chat-multi-expanded.png`
+   - 键盘贴底、4 行增高、收起复原与历史阅读保位：`trials/ui-0523-chat-keyboard.png`、`ui-0523-chat-multiline.png`、`ui-0523-chat-after-ime.png`、`ui-0523-chat-history-ime.png`
+   - 真实 `320 dp (640 px) + 1.3x` 对话收起与展开：`trials/ui-0523-small-chat-collapsed.png`、`ui-0523-small-chat-expanded.png`
+   - 超长聊天末尾与 `320 dp + 1.3x` 任务/工作/其余底栏复检：`trials/ui-0523-chat-long-tail.png`、`ui-0523-small-work-list.png`、`ui-0523-small-task-top.png`、`ui-0523-small-task-keyboard.png`、`ui-0523-small-task-end.png`、`ui-0523-today.png`、`ui-0523-library.png`、`ui-0523-diary.png`
+
+3. **0.5.23 构建、测试与产物**：
+   - 161 项 UI 与基线组合回归：`OK (161 tests)`（87.273s），原始日志：[trials/r86-ui-0523.txt](../trials/r86-ui-0523.txt)。
+   - 6 项任务继续合成测试（配合 `python trials/r1-task-fixture.py` 9919 端口）：`OK (6 tests)`（32.857s），原始日志：[trials/r86-task-continuation-0523.txt](../trials/r86-task-continuation-0523.txt)。
+   - APK 路径：`trials/personal-assistant-0.5.23-debug.apk`（24,470,491 字节，SHA-256 `5DF40C893B2F4BDDC4B8F02C432152BA89247DA2207C8F22997F6FF0C176FEAB`）。
+
+4. **后台进程与未决事项**：
+   - 9919 合成服务、模拟器 `emulator-5558` 及 `adb` 5044 守护进程均已停止；当前无后台任务运行。
+   - **未完成 / 待验证**：
+     - 真机覆盖安装 `0.5.23`，目视核对收起/展开手感、真实输入法高度变化及长文滚动体验。
+     - 真实模型长任务验收（打开原有四周 Python 学习计划任务直接重试，核对第 1～4 周全文、聊天完成卡与路由修正）与 G1 仍待真机确认。
+     - 独立恢复验收包（`-PrestoreAcceptance=true`）与 `OfflineAssistantTest` 未在本轮重新运行；R2 按 CR-014 保持暂停。
+
+---
+
+#### 历史交回记录（0.5.22，2026-11-19）
+
+2026-11-19 完成 0.5.21 独立验收返修（R8.6 / CR-015），交付 `0.5.22`（`versionCode 28`），交回继续 R1 真机验证。
+
+1. **Git 与工作区状态**：
+   - 分支：`fix/task-continuation-reliability`，HEAD：`39796d2`（未新增 commit，未执行 push，保留全部未提交与未跟踪产物）。
+   - `0.5.22` 本轮修改文件：
+     - `apps/android/app/build.gradle.kts`（升至 `versionCode = 28`, `versionName = "0.5.22"`）
+     - `apps/android/app/src/main/kotlin/ai/pa/android/local/ChatViewport.kt`（新增 `lastViewportHeight` 与 `onViewportHeightChanged(height, count)`，仅在 `initialized && count > 0 && followingLatest` 时随视口高度变化返回尾条索引，阅读旧消息时返回 `null`）
+     - `apps/android/app/src/main/kotlin/ai/pa/android/local/TodayChrome.kt`（`TodayDock` 检测 `WindowInsets.ime.getBottom(LocalDensity.current) > 0`，在 `imeOpen && showComposer` 时收紧五底栏为 `32.dp` 横排图标+文字胶囊样式，保留全部 5 个 `Role.Tab`）
+     - `apps/android/app/src/main/kotlin/ai/pa/android/local/LocalApp.kt`（对话列表挂载 `Modifier.onSizeChanged`、`LaunchedEffect(chatViewportHeight)`、`scrollChatToBottom`、`programmaticChatScroll` 防误判与键盘态有消息时收起未配置提示卡；工作列表与任务详情改用中文领域标签+状态徽章分离、`FlowRow`、次级折叠卡内展示 `执行类型：<类型>（kind · domain）` 与底部单行操作按钮 `maxLines = 1, softWrap = false`）
+     - `apps/android/app/src/androidTest/kotlin/ai/pa/android/local/ChatViewportTest.kt`（新增 `testViewportHeightChangeKeepsTailOnlyWhileFollowingLatest`、`testViewportHeightChangePreservesReadingPositionWhenReadingHistory`，共 8 项通过）
+     - `apps/android/app/src/androidTest/kotlin/ai/pa/android/local/UiVisualCaptureTest.kt`（P2-01 键盘收放/1→4 行输入/上滑历史保位验证、P2-02 自定义 `Layout` 强制 `640 px` = `320 dp @ 320 dpi` 配合 `Configuration.screenWidthDp = 320` 与 `fontScale = 1.3f` 并断言 `measuredRootWidthPx == 640`、P3-01 `assertVisibleInContentViewport` 屏幕边界可见性断言及超长气泡 `LONG_CHAT_TAIL_SENTINEL` / >140 字符代码行 `LONG_CODE_TAIL_SENTINEL`）
+     - `docs/project-roadmap.md`（更新至 1.16 并追加 `LOG-056`）、`docs/agent-handoff.md`
+
+2. **0.5.21 基础视觉规范摘要（沿用未改）**：
    - 背景：`TodayPalette.pageBrush`（`#D9E8F6 -> #EDF3F9 -> #F6F3EE` 柔和晨雾渐变）。
    - 卡片与气泡：纯白卡片 `#FFFFFF`（`1.dp` 描边 `#E1EAF3`，圆角 `16.dp`/`18.dp`）、次级折叠卡 `#F8FAFD`（描边 `#E4ECF4`）、用户气泡 `#DFEEFC`、执行记录条 `#F1F6FB`。
    - 字重字号：内置 `Noto Sans SC`，大标题 `24.sp` / `titleLarge` `19.sp` / `titleMedium` `16.sp` / 正文 `16.sp`（行高 `26.sp`）/ 辅助 `12.sp`；不用缩小字号换紧凑。
    - 状态色：`Success`（`#1E6B4B` / `#E6F5EE`）、`Running`（`#2B5F8F` / `#E5F0FA`）、`Warning`（`#945D14` / `#FDF3E3`）、`Danger`（`#B83232` / `#FCEBEB`）。
 
-3. **截图对照位置**：
-   - 改前基准（8 张，拷贝自基线产物）：`trials/before-chat.png`、`before-task-top.png`、`before-task-end.png`、`before-task-follow.png`、`before-today.png`、`before-work-list.png`、`before-library.png`、`before-diary.png`。
-   - 改后实机截图（15 张，模拟器 `emulator-5556` 720x1280 / 320dpi）：`trials/ui-0521-chat.png`、`ui-0521-chat-keyboard.png`、`ui-0521-chat-retry.png`、`ui-0521-work-list.png`、`ui-0521-task-top.png`、`ui-0521-task-end.png`、`ui-0521-task-follow.png`、`ui-0521-task-small.png`、`ui-0521-task-failed.png`、`ui-0521-today.png`、`ui-0521-library.png`、`ui-0521-library-doc.png`、`ui-0521-diary.png`、`ui-0521-search.png`、`ui-0521-settings.png`。
+3. **0.5.22 实测截图位置（13 张，模拟器 `emulator-5556` 720x1280 / 320dpi）**：
+   - P2-01 键盘与多行输入：`trials/ui-0522-chat-before-ime.png`、`ui-0522-chat-keyboard.png`、`ui-0522-chat-multiline.png`、`ui-0522-chat-after-ime.png`、`ui-0522-chat-history-ime.png`
+   - P3-01 超长聊天末尾与正文末尾：`trials/ui-0522-chat-long-tail.png`、`ui-0522-small-task-end.png`
+   - P2-02 真实 320 dp (`640 px`) + 1.3x 字体适配：`trials/ui-0522-small-work-list.png`、`ui-0522-small-task-top.png`、`ui-0522-small-task-keyboard.png`、`ui-0522-small-task-end.png`
+   - 其余底栏一致性复检：`trials/ui-0522-today.png`、`ui-0522-library.png`、`ui-0522-diary.png`
+   - 历史 0.5.21 前后对照：`trials/before-*.png`（8 张）与 `trials/ui-0521-*.png`（15 张）。
 
-4. **构建、测试与产物**：
+4. **0.5.22 构建、测试与产物**：
    - 构建命令（`apps/android`）：`gradle.bat :app:assembleDebug :app:assembleDebugAndroidTest '-Pr1Runner=ai.pa.android.local.R1TestRunner' --offline --console=plain`（`BUILD SUCCESSFUL`）。
-   - 151 项基线组合回归：`OK (151 tests)`（71.327s），日志：[trials/r86-ui-0521.txt](../trials/r86-ui-0521.txt)。
-   - 6 项任务继续合成测试（配合 `python trials/r1-task-fixture.py` 9919 端口）：`OK (6 tests)`（33.997s），日志：[trials/r86-task-continuation-0521.txt](../trials/r86-task-continuation-0521.txt)。
-   - 全页面视觉截图测试（含 1.3x 系统字体滚动到底与软键盘弹出）：`UiVisualCaptureTest` `OK (1 test)`（39.941s）。
-   - APK 路径：`trials/personal-assistant-0.5.21-debug.apk`（24,377,128 字节，SHA-256 `43B1AC985CDD9EC6638EC1B3FF237ABAB2DE341EC82394E089C2E23634289E44`）。
+   - 154 项 UI 与基线组合回归：`OK (154 tests)`（93.787s），原始日志：[trials/r86-ui-0522.txt](../trials/r86-ui-0522.txt)。
+   - 6 项任务继续合成测试（配合 `python trials/r1-task-fixture.py` 9919 端口）：`OK (6 tests)`（35.311s），原始日志：[trials/r86-task-continuation-0522.txt](../trials/r86-task-continuation-0522.txt)。
+   - APK 路径：`trials/personal-assistant-0.5.22-debug.apk`（23,676,764 字节，SHA-256 `DF80A9C37F123C449A68338164685D8B6154FF83612DA550F1E57F989F64A0B0`）。
 
 5. **后台进程与未决事项**：
-   - 9919 合成服务、模拟器 `emulator-5556` 及 `adb` 5044 守护任务均已在交接前停止；模拟器上已安装 0.5.21 普通版与测试版。
+   - 9919 合成服务、模拟器 `emulator-5556` 及 `adb` 5044 守护进程均已停止；当前无后台任务运行。模拟器上已安装 0.5.22 普通版与测试版。
    - **未完成 / 待验证**：
-     - 真机覆盖安装 0.5.21 并目视确认实际手机屏幕、软键盘避让与夜间/日光对比度。
+     - 真机覆盖安装 0.5.22，目视核对真实手机输入法高度变化（含分屏/悬浮键盘）、320 dp 窄屏及长文滚动体验。
      - 真实模型长任务验收（打开原有四周 Python 学习计划任务直接重试，核对第 1～4 周全文、聊天完成卡与路由修正）与 G1 仍待真机确认。
-     - `ui-0521-task-small.png` 在测试宿主中因 `LocalApp` 根布局全屏填充未缩窄至 320dp（实际已在模拟器 360dp 宽 + 1.3 倍系统字体下通过视觉验证）。
+     - 在 320 dp + 1.3 倍字体工作列表卡片顶行，超宽徽章「已中断，等待确认重试」占用大部分宽度时，左侧「项目领域」会优雅省略为「项目…」，而进入任务详情顶部的 `FlowRow` 则可完整换行显示「已中断，等待确认重试」与「项目领域」。
      - 独立恢复验收包（`-PrestoreAcceptance=true`）与 `OfflineAssistantTest` 未在本轮重新运行；R2 按 CR-014 保持暂停。

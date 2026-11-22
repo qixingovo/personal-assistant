@@ -74,6 +74,25 @@ internal object StateValidator {
                 require(memoryOperations.add(proposal.text("source") to proposal.text("operation_id"))) { "Duplicate memory operation" }
             }
         }
+        state["schedules"]?.let { raw ->
+            val scheduleIds = mutableSetOf<String>()
+            val scheduleOperations = mutableSetOf<Pair<String, String>>()
+            (raw as? JsonArray ?: error("Expected array: schedules")).forEach { item ->
+                val schedule = item.jsonObject
+                for (key in listOf("id", "title", "schedule", "prompt", "domain", "status", "source", "operation_id", "created_at")) {
+                    requireString(schedule, key)
+                }
+                require(scheduleIds.add(schedule.text("id")) && schedule.text("id").isNotBlank())
+                require(schedule.text("title").isNotBlank() && schedule.text("schedule").isNotBlank() && schedule.text("prompt").isNotBlank())
+                require(schedule.text("domain") in contextDomains && schedule.text("status") in scheduleStatuses)
+                for (key in listOf("input_title", "input_schedule", "input_prompt", "input_domain")) {
+                    if (schedule[key] != null) requireString(schedule, key)
+                }
+                if (schedule.text("source").isNotEmpty() && schedule.text("operation_id").isNotEmpty()) {
+                    require(scheduleOperations.add(schedule.text("source") to schedule.text("operation_id"))) { "Duplicate schedule operation" }
+                }
+            }
+        }
         state["fileTransaction"]?.let { value ->
             val intent = value.jsonObject
             requireProposalPath(intent.text("path")); requireContentSize(intent.text("content"))
@@ -101,6 +120,7 @@ internal object StateValidator {
     private val taskKinds = setOf("general", "coding", "research")
     private val contextDomains = setOf("learning", "life", "projects")
     private val taskStatuses = setOf("draft", "queued", "running", "completed", "failed", "interrupted", "waiting_computer", "cancelled")
+    private val scheduleStatuses = setOf("draft", "paused")
     private val chatStatuses = setOf("idle", "running", "queued", "failed", "interrupted")
     private val eventTypes = setOf("user", "reply", "state", "tool_start", "tool_end", "error")
 }

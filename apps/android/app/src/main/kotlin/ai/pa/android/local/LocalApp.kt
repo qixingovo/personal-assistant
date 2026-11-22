@@ -9,6 +9,7 @@ import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -21,7 +22,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
@@ -33,6 +36,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
@@ -55,40 +59,84 @@ internal fun LocalApp(m: LocalViewModel = viewModel()) {
     var briefingEditor by rememberSaveable { mutableStateOf(false) }
     var briefingVersion by remember { mutableIntStateOf(0) }
     var taskMenu by remember { mutableStateOf(false) }
-    var scheduledInfo by rememberSaveable { mutableStateOf(false) }
     var workTab by rememberSaveable { mutableIntStateOf(0) }
     // Own the viewport outside the conditional page: switching tabs must not rebuild it.
     val chatEvents = m.data.rows("events")
-    val chatList = rememberLazyListState(initialFirstVisibleItemIndex = chatEvents.lastIndex.coerceAtLeast(0))
+    val chatTasks = m.data.rows("tasks")
+    val chatItems = remember(chatEvents, chatTasks) { projectChatDisplayItems(chatEvents, chatTasks) }
+    val chatList = rememberLazyListState(initialFirstVisibleItemIndex = chatItems.lastIndex.coerceAtLeast(0))
     val chatViewport = remember { ChatViewport() }
     var chatPositioned by remember { mutableStateOf(false) }
+    var chatViewportHeight by remember { mutableIntStateOf(0) }
+    var programmaticChatScroll by remember { mutableIntStateOf(0) }
+    var revealBottomToken by remember { mutableIntStateOf(0) }
     val chatTail = chatEvents.lastOrNull()?.str("id")
-    LaunchedEffect(chatEvents.size, chatTail, jumpMessage) {
-        val jump = jumpMessage
-        val target = chatViewport.target(chatEvents.size, chatTail, jump)
+    val currentChatItemCount by rememberUpdatedState(chatItems.size)
+    suspend fun scrollChatToBottom(target: Int) {
+        programmaticChatScroll++
+        try {
+            if(chatList.layoutInfo.visibleItemsInfo.none { it.index == target }) {
+                chatList.scrollToItem(target)
+            }
+            repeat(2) {
+                val info = chatList.layoutInfo
+                val last = info.visibleItemsInfo.lastOrNull()
+                val remaining = if(last != null && last.index == target) {
+                    (last.offset + last.size + info.afterContentPadding - info.viewportEndOffset).coerceAtLeast(0)
+                } else 100_000
+                if(remaining > 0) chatList.scrollBy(remaining.toFloat())
+            }
+            withFrameNanos { }
+        } finally {
+            programmaticChatScroll--
+        }
+    }
+    LaunchedEffect(chatItems.size, chatTail, jumpMessage) {
+        val jump = jumpMessage?.let { displayIndexForRawEvent(chatItems, it) }
+        val target = chatViewport.target(chatItems.size, chatTail, jump)
         if(target != null) {
             if(jump != null) {
-                chatList.scrollToItem(target)
+                programmaticChatScroll++
+                try {
+                    chatList.scrollToItem(target)
+                    withFrameNanos { }
+                } finally { programmaticChatScroll-- }
             } else {
-                chatList.scrollToItem(target)
-                val remaining = chatList.layoutInfo.let { info ->
-                    val last = info.visibleItemsInfo.lastOrNull()
-                    if(last != null && last.index == target) {
-                        (last.offset + last.size + info.afterContentPadding - info.viewportEndOffset).coerceAtLeast(0)
-                    } else 100_000
-                }
-                if(remaining > 0) chatList.scrollBy(remaining.toFloat())
+                scrollChatToBottom(target)
             }
         }
         // Complete positioning before exposing a newly loaded history.
-        if(chatEvents.isNotEmpty()) chatPositioned = true
-        if(jump != null && chatEvents.isNotEmpty()) jumpMessage = null
+        if(chatItems.isNotEmpty()) chatPositioned = true
+        if(jumpMessage != null && chatItems.isNotEmpty()) jumpMessage = null
     }
     LaunchedEffect(chatList) {
-        var wasScrolling = false
-        snapshotFlow { chatList.isScrollInProgress to chatList.canScrollForward }.collect { (scrolling, canForward) ->
-            if(scrolling || wasScrolling) chatViewport.userPosition(!canForward)
-            wasScrolling = scrolling
+        snapshotFlow { chatViewportHeight }.conflate().collect { height ->
+            val target = chatViewport.onViewportHeightChanged(height, currentChatItemCount)
+            if(target != null) scrollChatToBottom(target)
+        }
+    }
+    LaunchedEffect(revealBottomToken) {
+        if(revealBottomToken > 0 && currentChatItemCount > 0) {
+            delay(100)
+            scrollChatToBottom(currentChatItemCount - 1)
+            delay(240)
+            scrollChatToBottom(currentChatItemCount - 1)
+        }
+    }
+    LaunchedEffect(chatList) {
+        var userScrollActive = false
+        snapshotFlow {
+            Triple(chatList.isScrollInProgress, chatList.canScrollForward, programmaticChatScroll > 0)
+        }.collect { (scrolling, canForward, programmatic) ->
+            if(programmatic) {
+                userScrollActive = false
+            } else if(scrolling) {
+                userScrollActive = true
+                chatViewport.userPosition(!canForward)
+            } else if(userScrollActive) {
+                chatViewport.userPosition(!canForward)
+                userScrollActive = false
+            }
         }
     }
     val context = LocalContext.current
@@ -152,7 +200,7 @@ internal fun LocalApp(m: LocalViewModel = viewModel()) {
                     !settingsHome && m.tab == 2 -> PageTitleHeader("任务", "新建任务菜单", "add", { taskMenu = true }) {
                         DropdownMenu(expanded = taskMenu, onDismissRequest = { taskMenu = false }) {
                             DropdownMenuItem(text = { Text("新建任务") }, onClick = { taskMenu = false; m.selectedTask = null; workTab = 0; newItem = "task" })
-                            DropdownMenuItem(text = { Text("新建定时任务") }, onClick = { taskMenu = false; m.selectedTask = null; workTab = 1; scheduledInfo = true })
+                            DropdownMenuItem(text = { Text("新建定时任务") }, onClick = { taskMenu = false; m.selectedTask = null; workTab = 1; newItem = "schedule" })
                         }
                     }
                     else -> TodayHeader(
@@ -186,7 +234,7 @@ internal fun LocalApp(m: LocalViewModel = viewModel()) {
                 }
                 if(settingsHome) SettingsHome(m, { settingsHome = false }, { settings = true }, { if(!backupBusy) export.launch("personal-assistant-backup.zip") }, { if(!backupBusy) inspectBackup.launch(arrayOf("application/zip", "application/octet-stream")) }) else when(m.tab) {
                     4 -> DiaryPage(m.store) { m.error = it }
-                    0 -> Chat(m, { settings = true }, chatList, chatPositioned || chatEvents.isEmpty())
+                    0 -> Chat(m, { settings = true }, { m.selectedTask = null; workTab = 1; m.tab = 2 }, chatItems, chatList, chatPositioned || chatItems.isEmpty(), { chatViewportHeight = it }) { revealBottomToken++ }
                     1 -> Today(m, { newItem = "todo" }, { briefingEditor = true }, briefingVersion)
                     2 -> Work(m, workTab, { workTab = it })
                     else -> Library(m, { newItem = "file" }, { export.launch("personal-assistant-backup.zip") }, { if(m.dirty) discard = { m.closeFile() } else m.closeFile() }, { move -> if(m.dirty) discard = move else move() }, { searching = true }, { m.tab = 0 })
@@ -208,7 +256,6 @@ internal fun LocalApp(m: LocalViewModel = viewModel()) {
             }
         }
         if(briefingEditor) BriefingPreferencesSheet(onDismiss = { briefingEditor = false }, onSaved = { briefingVersion++ })
-        if(scheduledInfo) AlertDialog(onDismissRequest = { scheduledInfo = false }, title = { Text("新建定时任务") }, text = { Text("菜单入口已就位。自动定时执行与重启恢复将在 R4 接通，当前尚未创建计划。普通任务可离线保存为草稿；待办提醒要求仍在今日页管理。") }, confirmButton = { TextButton(onClick = { scheduledInfo = false }) { Text("知道了") } })
         if(backupBusy) AlertDialog(onDismissRequest = {}, title = { Text("正在处理备份") }, text = { LinearProgressIndicator(Modifier.fillMaxWidth()) }, confirmButton = {
             if(previewJob?.isActive == true) TextButton(onClick = {
                 previewJob?.cancel()
@@ -262,10 +309,21 @@ private fun Bubble(e: JsonObject) {
 }
 
 @Composable
-private fun Chat(m: LocalViewModel, settings: () -> Unit, list: androidx.compose.foundation.lazy.LazyListState, positioned: Boolean) {
-    val events = m.data.rows("events"); val status = m.data.str("chatStatus", "idle")
+private fun Chat(
+    m: LocalViewModel,
+    settings: () -> Unit,
+    onOpenSchedules: () -> Unit,
+    items: List<ChatDisplayItem>,
+    list: androidx.compose.foundation.lazy.LazyListState,
+    positioned: Boolean,
+    onViewportHeight: (Int) -> Unit = {},
+    onRevealBottom: () -> Unit = {},
+) {
+    val status = m.data.str("chatStatus", "idle")
+    val imeOpen = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+    val expandedGroups = remember { mutableStateMapOf<String, Boolean>() }
     Column(Modifier.fillMaxSize()) {
-        if(!m.configured) {
+        if(!m.configured && !(imeOpen && items.isNotEmpty())) {
             Surface(
                 color = TodayPalette.CardPure.copy(alpha = 0.94f),
                 shape = RoundedCornerShape(14.dp),
@@ -291,7 +349,7 @@ private fun Chat(m: LocalViewModel, settings: () -> Unit, list: androidx.compose
                 }
             }
         }
-        if(events.isEmpty()) {
+        if(items.isEmpty()) {
             Column(
                 modifier = Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()).padding(24.dp),
                 verticalArrangement = Arrangement.Center,
@@ -314,17 +372,26 @@ private fun Chat(m: LocalViewModel, settings: () -> Unit, list: androidx.compose
             }
         } else {
             LazyColumn(
-                modifier = Modifier.weight(1f).then(if(positioned) Modifier else Modifier.graphicsLayer { alpha = 0f }),
+                modifier = Modifier.weight(1f)
+                    .onSizeChanged { onViewportHeight(it.height) }
+                    .then(if(positioned) Modifier else Modifier.graphicsLayer { alpha = 0f }),
                 state = list,
                 contentPadding = PaddingValues(top = 6.dp, bottom = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
-                items(events, key = { it.str("id") }) { e ->
+                itemsIndexed(items, key = { _, item -> item.key }) { itemIndex, item ->
                     TodayMessage(
-                        type = e.str("type"),
-                        content = e.str("content"),
-                        notice = chatNotice(e.str("content"), m.data.rows("tasks")),
+                        type = item.event.str("type"),
+                        content = item.event.str("content"),
+                        notice = item.notice,
                         onOpenTask = { id -> m.selectedTask = id; m.tab = 2 },
+                        onOpenSchedules = onOpenSchedules,
+                        attachedGroups = item.attachedGroups,
+                        isGroupExpanded = { expandedGroups[it] == true },
+                        onToggleGroup = { groupId, expanded ->
+                            expandedGroups[groupId] = expanded
+                            if (expanded && itemIndex == items.lastIndex) onRevealBottom()
+                        },
                     )
                 }
             }
@@ -376,14 +443,57 @@ private fun Chat(m: LocalViewModel, settings: () -> Unit, list: androidx.compose
 
 @Composable
 private fun Today(m: LocalViewModel, add: () -> Unit, editBriefing: () -> Unit, briefingVersion: Int) {
-    val todos = m.data.rows("todos"); val proposals = m.data.rows("proposals").filter { it.str("status") == "pending" }
+    val todos = m.data.rows("todos").filter { it.str("status") != "done" }; val proposals = m.data.rows("proposals").filter { it.str("status") == "pending" }
     val applied = m.data.rows("proposals").filter { it.str("status") == "applied" }.takeLast(20).reversed()
     var reminderId by remember { mutableStateOf<String?>(null) }
     var reminderText by remember { mutableStateOf("") }
+    var editDueId by remember { mutableStateOf<String?>(null) }
+    var editDueRaw by remember { mutableStateOf("") }
+    var editDueAt by remember { mutableStateOf("") }
     if(reminderId != null) AlertDialog(onDismissRequest = { reminderId = null }, title = { Text("记录提醒要求") }, text = { Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text("请写明提前多久或具体提醒时间。这里只保存要求，系统通知尚未接通。", style = MaterialTheme.typography.bodyMedium)
         OutlinedTextField(reminderText, { reminderText = it }, label = { Text("例如：提前30分钟") }, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp))
     } }, confirmButton = { TextButton(onClick = { m.setReminder(reminderId!!, reminderText); reminderId = null }, enabled = reminderText.isNotBlank() && !m.busy) { Text("保存要求") } }, dismissButton = { TextButton(onClick = { reminderId = null }) { Text("返回") } })
+    if(editDueId != null) AlertDialog(
+        onDismissRequest = { editDueId = null },
+        title = { Text("修改待办时间") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("可同时保留时间原文与推算后的绝对日期时间；留空表示未指定。系统通知尚未接通。", style = MaterialTheme.typography.bodySmall, color = TodayPalette.InkSecondary)
+                OutlinedTextField(
+                    value = editDueRaw,
+                    onValueChange = { next ->
+                        val prevAuto = TodoTimeResolver.resolve(editDueRaw)
+                        editDueRaw = next
+                        if (editDueAt.isBlank() || editDueAt == prevAuto) editDueAt = TodoTimeResolver.resolve(next)
+                    },
+                    label = { Text("时间原文（例如：明天上午 9 点）") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                )
+                OutlinedTextField(
+                    value = editDueAt,
+                    onValueChange = { editDueAt = it },
+                    label = { Text("绝对时间（例如：2026-11-22 09:00，可手动改）") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                )
+                val autoResolved = TodoTimeResolver.resolve(editDueRaw)
+                if (autoResolved.isNotBlank() && autoResolved != editDueAt) {
+                    TextButton(
+                        onClick = { editDueAt = autoResolved },
+                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
+                    ) { Text("按原文重新推算：$autoResolved") }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = { m.updateTodoDue(editDueId!!, editDueRaw, editDueAt); editDueId = null }, enabled = !m.busy) { Text("保存时间") }
+        },
+        dismissButton = { TextButton(onClick = { editDueId = null }) { Text("返回") } },
+    )
     Column(Modifier.fillMaxSize()) {
         LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             item { BriefingPreferenceSummary(briefingVersion, editBriefing) }
@@ -409,7 +519,7 @@ private fun Today(m: LocalViewModel, add: () -> Unit, editBriefing: () -> Unit, 
                         Checkbox(todo.str("status") == "done", { m.todoDone(todo.str("id"), it) })
                         Column(Modifier.weight(1f).padding(end = 6.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                             Text(todo.str("title"), style = MaterialTheme.typography.titleMedium, color = TodayPalette.Ink)
-                            if(todo.str("due").isNotBlank()) Text(todo.str("due"), style = MaterialTheme.typography.bodySmall, color = TodayPalette.Primary)
+                            TodoTimeSummary(todo)
                             if(todo.str("reminder_status").isNotBlank()) {
                                 Text(
                                     if(todo.str("reminder_status") == "pending_time") "提醒时间待补充 · 通知未生效"
@@ -417,11 +527,24 @@ private fun Today(m: LocalViewModel, add: () -> Unit, editBriefing: () -> Unit, 
                                     style = MaterialTheme.typography.labelSmall,
                                     color = TodayPalette.Muted,
                                 )
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 TextButton(
-                                    onClick = { reminderId = todo.str("id"); reminderText = todo.str("reminder_text") },
+                                    onClick = {
+                                        editDueId = todo.str("id")
+                                        editDueRaw = todo.str("due")
+                                        editDueAt = todo.str("due_at")
+                                    },
                                     contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp),
                                     modifier = Modifier.defaultMinSize(minHeight = 36.dp),
-                                ) { Text("填写/修改提醒要求") }
+                                ) { Text("修改时间") }
+                                if(todo.str("reminder_status").isNotBlank()) {
+                                    TextButton(
+                                        onClick = { reminderId = todo.str("id"); reminderText = todo.str("reminder_text") },
+                                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp),
+                                        modifier = Modifier.defaultMinSize(minHeight = 36.dp),
+                                    ) { Text("填写/修改提醒要求") }
+                                }
                             }
                         }
                     }
@@ -502,9 +625,11 @@ private fun Today(m: LocalViewModel, add: () -> Unit, editBriefing: () -> Unit, 
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun Work(m: LocalViewModel, workTab: Int, onWorkTab: (Int) -> Unit) {
     val tasks = m.data.rows("tasks"); val task = tasks.find { it.str("id") == m.selectedTask }
+    val schedules = m.data.rows("schedules")
     var follow by rememberSaveable(m.selectedTask) { mutableStateOf("") }
     var showTaskPrompt by rememberSaveable(m.selectedTask) { mutableStateOf(false) }
     var showTaskHistory by rememberSaveable(m.selectedTask) { mutableStateOf(false) }
@@ -512,17 +637,60 @@ internal fun Work(m: LocalViewModel, workTab: Int, onWorkTab: (Int) -> Unit) {
     Column(Modifier.fillMaxSize()) {
         if(task == null) {
             TaskModeSelector(workTab, onWorkTab)
-            if(workTab == 1) Column(Modifier.fillMaxWidth().padding(16.dp)) {
-                Surface(
-                    color = TodayPalette.CardPure,
-                    shape = RoundedCornerShape(18.dp),
-                    border = BorderStroke(1.dp, TodayPalette.BorderSubtle),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("定时任务尚未启用", style = MaterialTheme.typography.titleLarge, color = TodayPalette.Ink)
-                        Text("定时任务用于在指定时间执行一次，或按周期自动执行。此能力将在 R4 接入。", style = MaterialTheme.typography.bodyMedium, color = TodayPalette.InkSecondary)
-                        Text("当前页面不会创建或执行计划。带截止时间的待办仍在「今日」和「资料 → 待办」中管理，不属于自动执行任务。", style = MaterialTheme.typography.bodySmall, color = TodayPalette.Muted)
+            if(workTab == 1) LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                item {
+                    Surface(
+                        color = ScheduleTone.container,
+                        shape = RoundedCornerShape(16.dp),
+                        border = BorderStroke(1.dp, ScheduleTone.border),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text("定时计划草稿 · 自动执行将在 R4 接通", style = MaterialTheme.typography.labelLarge, color = ScheduleTone.text, fontWeight = FontWeight.SemiBold)
+                            Text("可在主对话直接创建（如“每天早上 9 点整理学习计划”）或点右上角“＋”新建。当前只保存在手机，不会在后台自动触发或发送系统通知。", style = MaterialTheme.typography.bodySmall, color = TodayPalette.InkSecondary)
+                        }
+                    }
+                }
+                if (schedules.isEmpty()) item {
+                    Surface(
+                        color = TodayPalette.CardPure,
+                        shape = RoundedCornerShape(18.dp),
+                        border = BorderStroke(1.dp, TodayPalette.BorderSubtle),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text("还没有定时任务草稿", style = MaterialTheme.typography.titleMedium, color = TodayPalette.Ink)
+                            Text("在对话中提出周期性要求（例如“每天早上 9 点提醒我复盘”），或点击右上角“＋”新建定时任务草稿。带截止时间的普通待办仍在「今日」和「资料 → 待办」管理。", style = MaterialTheme.typography.bodySmall, color = TodayPalette.Muted)
+                        }
+                    }
+                }
+                items(schedules, key = { it.str("id") }) { s ->
+                    val domainLabel = when(s.str("domain")) { "life" -> "生活领域"; "learning" -> "学习领域"; "projects" -> "项目领域"; else -> s.str("domain") }
+                    Surface(
+                        color = TodayPalette.CardPure,
+                        shape = RoundedCornerShape(16.dp),
+                        border = BorderStroke(1.dp, ScheduleTone.border),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(Modifier.padding(horizontal = 16.dp, vertical = 14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                                Text(domainLabel, style = MaterialTheme.typography.labelMedium, color = TodayPalette.Muted, modifier = Modifier.weight(1f))
+                                StatusBadge("草稿 · 待接通", ScheduleTone)
+                            }
+                            Text(s.str("title"), style = MaterialTheme.typography.titleMedium, color = TodayPalette.Ink, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            Text("周期  ${s.str("schedule")}", style = MaterialTheme.typography.bodySmall, color = ScheduleTone.text, fontWeight = FontWeight.Medium)
+                            if (s.str("prompt").isNotBlank() && s.str("prompt") != s.str("title")) {
+                                Text(s.str("prompt"), style = MaterialTheme.typography.bodySmall, color = TodayPalette.InkSecondary, maxLines = 3, overflow = TextOverflow.Ellipsis)
+                            }
+                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                                Text("定时执行与系统通知尚未接通", style = MaterialTheme.typography.labelSmall, color = TodayPalette.Muted)
+                                TextButton(onClick = { m.deleteSchedule(s.str("id")) }, enabled = !m.busy) { Text("移除") }
+                            }
+                        }
                     }
                 }
             } else LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -543,7 +711,7 @@ internal fun Work(m: LocalViewModel, workTab: Int, onWorkTab: (Int) -> Unit) {
                 }
                 items(tasks, key = { it.str("id") }) { t ->
                     val status = t.str("status")
-                    val domainLabel = when(t.str("domain")) { "life" -> "生活"; "learning" -> "学习"; "projects" -> "项目"; else -> t.str("domain") }
+                    val domainLabel = when(t.str("domain")) { "life" -> "生活领域"; "learning" -> "学习领域"; "projects" -> "项目领域"; else -> t.str("domain") }
                     val preview = (if(t.str("kind") in setOf("general", "research")) taskContinuationResult(t) else t.str("result"))
                         .lineSequence().map { it.trim().trimStart('#', '>', '-', '*', ' ') }.firstOrNull { it.isNotBlank() }
                         ?: t.str("prompt").lineSequence().firstOrNull { it.isNotBlank() }.orEmpty()
@@ -554,21 +722,27 @@ internal fun Work(m: LocalViewModel, workTab: Int, onWorkTab: (Int) -> Unit) {
                         modifier = Modifier.fillMaxWidth().clickable { m.selectedTask = t.str("id") },
                     ) {
                         Column(Modifier.padding(horizontal = 16.dp, vertical = 14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
                                 Text(
-                                    t.str("title"),
-                                    style = MaterialTheme.typography.titleMedium,
-                                    color = TodayPalette.Ink,
-                                    maxLines = 2,
+                                    domainLabel,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = TodayPalette.Muted,
+                                    maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.weight(1f),
+                                    modifier = Modifier.weight(1f).padding(end = 8.dp),
                                 )
                                 StatusBadge(label(status), TodayPalette.statusTone(status))
                             }
+                            Text(
+                                t.str("title"),
+                                style = MaterialTheme.typography.titleMedium,
+                                color = TodayPalette.Ink,
+                                maxLines = 3,
+                                overflow = TextOverflow.Ellipsis,
+                            )
                             if(preview.isNotBlank()) {
                                 Text(preview, style = MaterialTheme.typography.bodySmall, color = TodayPalette.InkSecondary, maxLines = 2, overflow = TextOverflow.Ellipsis)
                             }
-                            Text("$domainLabel · ${t.str("domain")} · ${t.str("kind")}", style = MaterialTheme.typography.labelSmall, color = TodayPalette.Muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                     }
                 }
@@ -577,17 +751,20 @@ internal fun Work(m: LocalViewModel, workTab: Int, onWorkTab: (Int) -> Unit) {
             val taskStatus = task.str("status")
             val tone = TodayPalette.statusTone(taskStatus)
             val answer = if(task.str("kind") in setOf("general", "research")) taskContinuationResult(task) else task.str("result")
+            val domainLabel = when(task.str("domain")) { "life" -> "生活领域"; "learning" -> "学习领域"; "projects" -> "项目领域"; else -> task.str("domain") }
+            val kindLabel = when(task.str("kind")) { "general" -> "云端文本"; "research" -> "资料整理"; "coding" -> "电脑编程"; else -> task.str("kind") }
             LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 item {
                     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Row(
+                        FlowRow(
                             modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                            itemVerticalAlignment = Alignment.CenterVertically,
                         ) {
                             StatusBadge(label(taskStatus), tone)
                             Text(
-                                "${task.str("domain")} · ${task.str("kind")}",
+                                domainLabel,
                                 style = MaterialTheme.typography.labelMedium,
                                 color = TodayPalette.Muted,
                                 maxLines = 1,
@@ -655,6 +832,13 @@ internal fun Work(m: LocalViewModel, workTab: Int, onWorkTab: (Int) -> Unit) {
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Column(Modifier.padding(horizontal = 12.dp, vertical = 4.dp)) {
+                            Text(
+                                "执行类型：$kindLabel（${task.str("kind")} · ${task.str("domain")}）",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = TodayPalette.Muted,
+                                modifier = Modifier.padding(top = 8.dp, bottom = 6.dp),
+                            )
+                            HorizontalDivider(color = TodayPalette.BorderSoft)
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 verticalAlignment = Alignment.CenterVertically,
@@ -729,9 +913,13 @@ internal fun Work(m: LocalViewModel, workTab: Int, onWorkTab: (Int) -> Unit) {
                         Button(
                             onClick = { showFollow = true },
                             shape = RoundedCornerShape(100.dp),
-                            contentPadding = PaddingValues(horizontal = 18.dp, vertical = 8.dp),
+                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
                         ) {
-                            Text(when(taskStatus) { "draft" -> "开始执行"; "failed", "interrupted", "cancelled" -> "补充 / 重试"; else -> "补充要求" })
+                            Text(
+                                text = when(taskStatus) { "draft" -> "开始执行"; "failed", "interrupted", "cancelled" -> "补充 / 重试"; else -> "补充要求" },
+                                maxLines = 1,
+                                softWrap = false,
+                            )
                         }
                     }
                 }
@@ -816,7 +1004,7 @@ internal fun Library(m: LocalViewModel, add: () -> Unit, export: () -> Unit, bac
                         ) {
                             Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                                 Text(todo.str("title"), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, color = TodayPalette.Ink)
-                                Text(todo.str("due").ifBlank { "事项时间未填写" } + " · " + if(todo.str("reminder_status") == "pending_time") "提醒时间待补充" else "系统通知未生效", style = MaterialTheme.typography.labelSmall, color = TodayPalette.Muted)
+                                TodoTimeSummary(todo)
                             }
                         }
                     }
@@ -902,7 +1090,7 @@ internal fun Library(m: LocalViewModel, add: () -> Unit, export: () -> Unit, bac
                         }
                     }
                 }
-                items(children.documents, key = { it.path }) { document -> LibraryDocumentCard(document, m.busy) { m.openFile(document.path) } }
+                items(children.documents, key = { it.path }) { document -> LibraryDocumentCard(document, m.busy, showPath = false) { m.openFile(document.path) } }
                 if(children.folders.isEmpty() && children.documents.isEmpty()) item { Text("这里还没有内容文档。可以新建文档，或查看目录说明。", color = TodayPalette.Muted) }
             }
         }
@@ -910,7 +1098,24 @@ internal fun Library(m: LocalViewModel, add: () -> Unit, export: () -> Unit, bac
 }
 
 @Composable
-private fun LibraryDocumentCard(document: LibraryDocument, busy: Boolean, open: () -> Unit) {
+private fun TodoTimeSummary(todo: kotlinx.serialization.json.JsonObject) {
+    val done = todo.str("status") == "done"
+    val due = todo.str("due")
+    val dueAt = todo.str("due_at")
+    val dueLabel = when {
+        dueAt.isNotBlank() && due.isNotBlank() && dueAt != due -> "$dueAt（原文：$due）"
+        due.isNotBlank() -> due
+        dueAt.isNotBlank() -> dueAt
+        else -> "未设置"
+    }
+    val created = todo.str("created_at").ifBlank { "未记录" }
+    val completed = todo.str("completed_at")
+    Text(if (done && completed.isNotBlank()) "完成  $completed" else "截止  $dueLabel", style = MaterialTheme.typography.bodySmall, color = if (done) TodayPalette.Success.text else TodayPalette.Primary)
+    Text("建立  $created" + if (done && completed.isNotBlank()) "  ·  截止  $dueLabel" else "", style = MaterialTheme.typography.labelSmall, color = TodayPalette.Muted)
+}
+
+@Composable
+private fun LibraryDocumentCard(document: LibraryDocument, busy: Boolean, showPath: Boolean = true, open: () -> Unit) {
     Surface(
         color = TodayPalette.CardPure,
         shape = RoundedCornerShape(16.dp),
@@ -920,24 +1125,56 @@ private fun LibraryDocumentCard(document: LibraryDocument, busy: Boolean, open: 
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
             Text(document.title, style = MaterialTheme.typography.titleMedium, color = TodayPalette.Ink, maxLines = 2, overflow = TextOverflow.Ellipsis)
             if(document.summary.isNotBlank()) Text(document.summary, maxLines = 3, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall, color = TodayPalette.InkSecondary)
-            Text(document.path + " · ${document.size} B" + if(document.isIndex) " · 目录说明" else "", color = TodayPalette.Muted, style = MaterialTheme.typography.labelSmall)
+            Text((if(showPath) document.path + " · " else "") + "${document.size} B" + if(document.isIndex) " · 目录说明" else "", color = TodayPalette.Muted, style = MaterialTheme.typography.labelSmall)
         }
     }
 }
 
 @Composable
 private fun NewItem(m: LocalViewModel, kind: String, dismiss: () -> Unit) {
-    var title by rememberSaveable { mutableStateOf("") }; var body by rememberSaveable { mutableStateOf("") }; var domain by rememberSaveable { mutableStateOf("life") }; var type by rememberSaveable { mutableStateOf("general") }; var error by remember { mutableStateOf<String?>(null) }
-    AlertDialog(onDismissRequest = dismiss, title = { Text(when(kind) { "todo" -> "记录待办"; "file" -> "新建本地文档"; else -> "独立任务草稿" }) }, text = {
+    var title by rememberSaveable { mutableStateOf("") }
+    var body by rememberSaveable { mutableStateOf("") }
+    var extra by rememberSaveable { mutableStateOf("") }
+    var domain by rememberSaveable { mutableStateOf("life") }
+    var type by rememberSaveable { mutableStateOf("general") }
+    var error by remember { mutableStateOf<String?>(null) }
+    AlertDialog(onDismissRequest = dismiss, title = { Text(when(kind) { "todo" -> "记录待办"; "file" -> "新建本地文档"; "schedule" -> "新建定时任务草稿"; else -> "独立任务草稿" }) }, text = {
         Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             OutlinedTextField(title, { title = it }, label = { Text(if(kind == "file") "例如 learning/notes.md" else "标题") })
-            if(kind == "todo") OutlinedTextField(body, { body = it }, label = { Text("截止时间原文（可留空）") })
+            if(kind == "todo") {
+                OutlinedTextField(
+                    value = body,
+                    onValueChange = { next ->
+                        val prevAuto = TodoTimeResolver.resolve(body)
+                        body = next
+                        if (extra.isBlank() || extra == prevAuto) extra = TodoTimeResolver.resolve(next)
+                    },
+                    label = { Text("截止时间原文（如 明天上午9点，可留空）") },
+                )
+                OutlinedTextField(
+                    value = extra,
+                    onValueChange = { extra = it },
+                    label = { Text("推算绝对时间（可手动修改）") },
+                    singleLine = true,
+                )
+            }
+            if(kind == "schedule") {
+                OutlinedTextField(body, { body = it }, label = { Text("执行周期/时间（如 每天上午 9:00）") }, singleLine = true)
+                OutlinedTextField(extra, { extra = it }, label = { Text("到期执行要求（可留空，默认同标题）") }, minLines = 2)
+                Row { listOf("life", "learning", "projects").forEach { d -> FilterChip(domain == d, { domain = d }, label = { Text(d) }) } }
+                Text("仅保存为手机本地计划草稿；自动定时执行与系统通知将在 R4 接通。", style = MaterialTheme.typography.bodySmall, color = TodayPalette.Muted)
+            }
             if(kind == "task") { OutlinedTextField(body, { body = it }, label = { Text("需求") }, minLines = 3); Row { listOf("general", "research", "coding").forEach { k -> FilterChip(type == k, { type = k }, label = { Text(k) }) } }; Row { listOf("life", "learning", "projects").forEach { d -> FilterChip(domain == d, { domain = d }, label = { Text(d) }) } } }
             error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
         }
     }, confirmButton = { TextButton(onClick = { try {
         require(title.isNotBlank()) { "请填写内容" }
-        when(kind) { "todo" -> m.addTodo(title, body); "file" -> m.newFile(title); else -> { require(body.isNotBlank()) { "请填写需求" }; m.createTask(title, body, type, domain) } }; dismiss()
+        when(kind) {
+            "todo" -> m.addTodo(title, body, extra)
+            "file" -> m.newFile(title)
+            "schedule" -> { require(body.isNotBlank()) { "请填写执行周期或时间" }; m.createSchedule(title, body, extra, domain) }
+            else -> { require(body.isNotBlank()) { "请填写需求" }; m.createTask(title, body, type, domain) }
+        }; dismiss()
     } catch(e: Exception) { error = e.message } }, enabled = !m.busy) { Text("保存") } }, dismissButton = { TextButton(onClick = dismiss) { Text("返回") } })
 }
 

@@ -148,9 +148,17 @@ internal class LocalViewModel @JvmOverloads constructor(app: Application, val ru
         require(title.isNotBlank() && prompt.isNotBlank()) { "请填写标题和需求" }
         store.createTask(title.trim(), prompt.trim(), kind, domain)
     }
-    fun addTodo(title: String, due: String) = action {
+    fun createSchedule(title: String, schedule: String, prompt: String, domain: String) = action {
+        require(title.isNotBlank() && schedule.isNotBlank()) { "请填写标题和执行周期" }
+        store.createSchedule(title.trim(), schedule.trim(), prompt.trim().ifBlank { title.trim() }, domain)
+    }
+    fun deleteSchedule(id: String) = action { store.deleteSchedule(id) }
+    fun addTodo(title: String, due: String, dueAt: String = TodoTimeResolver.resolve(due.trim())) = action {
         require(title.isNotBlank()) { "请填写待办内容" }
-        store.addTodo(title.trim(), due.trim())
+        store.addTodo(title.trim(), due.trim(), dueAt = dueAt.trim())
+    }
+    fun updateTodoDue(id: String, due: String, dueAt: String) = action {
+        store.updateTodoDue(id, due.trim(), dueAt.trim())
     }
     fun todoDone(id: String, done: Boolean) = action { store.setTodoDone(id, done) }
     fun proposal(id: String, accept: Boolean) = action { store.resolveProposal(id, accept) }

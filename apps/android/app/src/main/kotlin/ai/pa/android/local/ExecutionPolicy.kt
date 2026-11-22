@@ -27,6 +27,11 @@ internal object ExecutionPolicy {
         return ""
     }
     fun reminderText(source: String): String = Regex("提前\\s*\\d+\\s*(?:分钟|分|小时|天)|(?:当天|当时|到时|准时)提醒").find(source)?.value.orEmpty()
+    fun scheduleAllowed(source: String): Boolean =
+        !Regex("不要(?:创建|设置|安排|定时)|别(?:创建|设置|安排|定时)|只是举例|测试数据").containsMatchIn(source) &&
+            Regex("定时|每天|每日|每周|每晚|每早|每月|定期|周期|循环|every\\s+day|daily|weekly|monthly|schedule", RegexOption.IGNORE_CASE).containsMatchIn(source)
+    fun scheduleTimeEvidence(schedule: String, source: String): String =
+        timeEvidence(schedule, source).ifBlank { schedule.trim().replace('\n', ' ').replace('\r', ' ').take(160) }
     fun shortOnly(source: String): Boolean = Regex("短故事|小故事|笑话|两句话").containsMatchIn(source) &&
         !Regex("复杂|详细|长篇|调研|研究|代码|编程|并行|独立任务|项目|分析报告").containsMatchIn(source)
     fun replyContent(reply: String): String {

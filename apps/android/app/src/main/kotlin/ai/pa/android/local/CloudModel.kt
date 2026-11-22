@@ -21,11 +21,28 @@ import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
-private fun cloudOutputBudget(jsonObject: Boolean, taskOutput: Boolean): Int =
-    if(taskOutput && !jsonObject) 8192 else 4096
+internal fun cloudOutputBudget(
+    config: ModelConfig,
+    jsonObject: Boolean,
+    taskOutput: Boolean,
+    extendedTaskBudget: Boolean = false,
+): Int {
+    if (!taskOutput || jsonObject) return 4096
+    if (!extendedTaskBudget) return 8192
+    val url = config.endpoint.toHttpUrlOrNull()
+    val officialDeepSeek = url?.scheme == "https" && url.host == "api.deepseek.com" && url.port == 443
+    // Official DeepSeek deepseek-chat enforces an 8192 output ceiling; avoid predictable HTTP 400.
+    return if (officialDeepSeek && config.model == "deepseek-chat") 8192 else 16384
+}
 
 /** Pure request policy; vendor parameters stay limited to the verified official origin and models. */
-internal fun cloudRequestPayload(config: ModelConfig, messages: List<CloudModel.Message>, jsonObject: Boolean, taskOutput: Boolean = false): JsonObject {
+internal fun cloudRequestPayload(
+    config: ModelConfig,
+    messages: List<CloudModel.Message>,
+    jsonObject: Boolean,
+    taskOutput: Boolean = false,
+    extendedTaskBudget: Boolean = false,
+): JsonObject {
     val url = config.endpoint.toHttpUrlOrNull()
     val disableThinking = url?.scheme == "https" && url.host == "api.deepseek.com" && url.port == 443 &&
         config.model in setOf("deepseek-flash", "deepseek-v4-pro")
@@ -35,7 +52,7 @@ internal fun cloudRequestPayload(config: ModelConfig, messages: List<CloudModel.
             buildJsonObject { put("role", message.role); put("content", message.content) }
         }))
         put("temperature", 0.3)
-        put("max_tokens", cloudOutputBudget(jsonObject, taskOutput))
+        put("max_tokens", cloudOutputBudget(config, jsonObject, taskOutput, extendedTaskBudget))
         if (disableThinking) put("thinking", buildJsonObject { put("type", "disabled") })
         if (jsonObject) put("response_format", buildJsonObject { put("type", "json_object") })
     }
@@ -93,12 +110,14 @@ class CloudModel internal constructor(private val settings: ModelSettings, priva
         messages: List<Message>,
         jsonObject: Boolean = false,
         taskOutput: Boolean = false,
+        extendedTaskBudget: Boolean = false,
     ): String {
-        val root = exchange(config, messages, jsonObject, taskOutput)
+        val budget = cloudOutputBudget(config, jsonObject, taskOutput, extendedTaskBudget)
+        val root = exchange(config, messages, jsonObject, taskOutput, extendedTaskBudget)
         val first = (root["choices"] as? JsonArray)?.firstOrNull() as? JsonObject
         val finish = (first?.get("finish_reason") as? JsonPrimitive)?.contentOrNull
         if (finish == "length") throw CloudException(if(taskOutput && !jsonObject) {
-            "模型输出被长度上限截断（本次请求上限 ${cloudOutputBudget(jsonObject, taskOutput)} tokens，服务商实际限制可能更低）。本次正文未保存为结果；可在原任务里指定先写哪一部分，再手动重试。"
+            "模型输出被长度上限截断（本次请求上限 $budget tokens，服务商实际限制可能更低）。本次正文未保存为结果；可在原任务里指定先写哪一部分，再手动重试。"
         } else "模型输出被长度上限截断，本轮操作未执行；请缩短要求后显式重试")
         if (finish == "content_filter") throw CloudException("模型服务中止了输出（content_filter），本轮操作未执行；请检查服务端状态")
         if (finish in setOf("aborted", "insufficient_system_resource", "tool_calls"))
@@ -136,13 +155,19 @@ class CloudModel internal constructor(private val settings: ModelSettings, priva
         else "模型网络请求失败；请检查网络与服务配置后显式重试"
     )
 
-    private suspend fun exchange(config: ModelConfig, messages: List<Message>, jsonObject: Boolean, taskOutput: Boolean = false): JsonObject {
+    private suspend fun exchange(
+        config: ModelConfig,
+        messages: List<Message>,
+        jsonObject: Boolean,
+        taskOutput: Boolean = false,
+        extendedTaskBudget: Boolean = false,
+    ): JsonObject {
         require(config.configured) { "请先配置模型服务与 API Key，再显式重试" }
         val base = settings.validate(config)
         val url = base.newBuilder().addPathSegments("chat/completions").build()
         // addPathSegments appends to the configured /v1 base, never resolve an untrusted model URL.
         check(url.host == base.host && url.scheme == base.scheme && url.port == base.port)
-        val payload = cloudRequestPayload(config, messages, jsonObject, taskOutput)
+        val payload = cloudRequestPayload(config, messages, jsonObject, taskOutput, extendedTaskBudget)
         val request = Request.Builder().url(url)
             .header("Authorization", "Bearer ${config.apiKey}")
             .header("Accept", "application/json")
