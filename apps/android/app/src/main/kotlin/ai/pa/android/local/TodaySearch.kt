@@ -88,7 +88,10 @@ internal fun todaySearchHits(events: List<JsonObject>, documents: List<LibraryDo
             TodaySearchHit.Message(index, if (event.str("type") == "user") "你" else "助理", todaySearchExcerpt(event.str("content"), needle))
         }.toList()
         1 -> documents.asSequence().filter {
-            it.title.contains(needle, true) || it.path.contains(needle, true) || it.summary.contains(needle, true)
+            it.title.contains(needle, true) ||
+                it.path.contains(needle, true) ||
+                it.summary.contains(needle, true) ||
+                it.searchableText.contains(needle, true)
         }.take(todaySearchLimit + 1).map { TodaySearchHit.Document(it) }.toList()
         2 -> todaySearchLinks(events, documents, needle)
         else -> emptyList()

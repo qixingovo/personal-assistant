@@ -25,7 +25,7 @@ internal object MemoryIntent {
     fun simpleFact(source: String): String? {
         if (veto.containsMatchIn(source) || source.length > 180 || Regex("[？?\n]|提醒|待办|明天|后天|上课|安排|任务").containsMatchIn(source)) return null
         val stripped = source.trim().replace(Regex("^(?:请|帮我|你|麻烦|把|将|再|也)*(?:记住|记下|记一下|记录(?:下|一下)?|保存(?:下|一下)?|计入(?:个人)?资料|记入(?:个人)?资料)[：:，,\\s]*"), "").trim().trimEnd('。', '！', '!')
-        if (!Regex("^(?:我|本人)(?:喜欢|不喜欢|爱吃|爱喝|不爱|讨厌|偏好|习惯|叫|的名字是|是|住在|在.{1,12}工作|正在学习|学习)").containsMatchIn(stripped)) return null
+        if (!Regex("^(?:我|本人)(?:现在|目前|已经|最近)?(?:喜欢|不喜欢|爱吃|爱喝|不爱|不吃|不喝|不再|戒|讨厌|偏好|习惯|常用|不用|不使用|叫|的名字是|是|住在|居住在|搬到|搬去了|在.{1,12}工作|正在学习|学习)").containsMatchIn(stripped)) return null
         if (Regex("(?:吗|呢|是否|好像|可能|也许|猜|听说)|[；;]|(?:但是|不过|他说|她说|也喜欢|也爱|而且|以及)").containsMatchIn(stripped)) return null
         return stripped.takeIf { it.length in 4..120 }
     }
@@ -35,11 +35,30 @@ internal object MemoryIntent {
         return appendMemoryFacts(before, content).removePrefix(before).trim()
     }
 
+    private val groundingVeto = Regex("不要|别记|先别|不必|不用|别保存|别记录|猜测|假设|例如|举例|测试数据|他说|她说|台词|引用|如果")
+    private val topicSwitch = Regex("^(?:帮我写|写个|写一|讲个|讲一|创建.*任务|新建.*任务|帮我.*任务|每天|每周|定时|明天|后天|提醒我)")
+
     fun grounded(evidence: String, content: String): Boolean {
-        if (Regex("不要|别记|先别|不必|不用|别保存|别记录|猜测|假设|例如|举例|测试数据|他说|她说|台词|引用|如果").containsMatchIn(evidence)) return false
-        val authorized = evidence.split(Regex("[，,；;。\\n]"))
-            .filter { requested(it) }.joinToString("\n")
-        if(authorized.isBlank()) return false
+        if (groundingVeto.containsMatchIn(evidence)) return false
+        val authorizedClauses = mutableListOf<String>()
+        for (sentence in evidence.split(Regex("[；;。！!？?\\n]"))) {
+            var active = false
+            for (clause in sentence.split(Regex("[，,]"))) {
+                val trimmed = clause.trim()
+                if (trimmed.isEmpty()) continue
+                when {
+                    veto.containsMatchIn(trimmed) -> active = false
+                    requested(trimmed) -> {
+                        active = true
+                        authorizedClauses += trimmed
+                    }
+                    active && !topicSwitch.containsMatchIn(trimmed) -> authorizedClauses += trimmed
+                    else -> active = false
+                }
+            }
+        }
+        val authorized = authorizedClauses.joinToString("\n")
+        if (authorized.isBlank()) return false
         fun key(text: String) = text.replace(Regex("用户|本人|我|你"), "").replace(Regex("[\\s\\p{P}]"), "")
         val facts = content.lines().filter { it.isNotBlank() && !it.trim().startsWith("#") }.map(::key).filter { it.isNotEmpty() }
         val proof = key(authorized)

@@ -30,9 +30,9 @@
 
 - 项目目录：`C:\Users\Lenovo\Desktop\personal agent`。
 - 当前分支：`fix/task-continuation-reliability`。
-- 已核对 HEAD：`39796d2`。
-- 最新普通版：0.5.24，versionCode 30，包名 `ai.pa.android.cowork`（按 CR-016 新增主对话直建定时任务草稿与 `[◷]` 时钟角标/工作页「定时」列表、待办原文+推算绝对时间与手工修改、长工作任务 16384 tokens 额外上限与服务商兼容，并修复高屏 `UiVisualCaptureTest`）。
-- 当前工作区有 `0.5.22`～`0.5.24` 未提交源码/文档改动与 `trials/` 新建截图/日志/APK 产物，尚未提交到 Git。
+- 已核对 HEAD：`a05b28a`（已推送至 `origin/fix/task-continuation-reliability`，保存 `0.5.24` G1 检查点与 `CR-017` 立项）。
+- 最新普通版：0.5.28，versionCode 34，包名 `ai.pa.android.cowork`（R3 / G3 已通过用户真机验收；在 0.5.27 方案 A 记忆管理基础上移除资料页卡片冗余文件大小，并将今日页「早晚报 · 内容偏好」改为默认收起、点击展开）。
+- 当前工作区有 `0.5.25`～`0.5.28` 未提交源码/测试/文档改动与 `trials/` 新建日志/APK 产物，尚未提交到 Git。
 - 用户尚未要求 commit 或 push。保留当前改动，避免 reset、clean 或用旧版本覆盖。
 - 优先在同一个目录、同一个分支接手。新 worktree 默认不会携带这里的未提交修改和未跟踪文件。
 - APK 和运行证据位于 `trials`，部分受忽略规则排除。分支存在不等于这些产物已随 Git 保存。
@@ -54,7 +54,7 @@
 
 ## 当前定位与下一步
 
-当前主阶段为 **R3（可追溯的记忆与个人资料库）**。最新记录为 LOG-079：2026-11-22 用户口头确认 `0.5.24` 真机 4 项验证全部通过，**G1 关口通过**；按 CR-014/CR-016 跳过暂停中的 R2（待服务器备案完成后重启），正式进入 R3 启动前 Q0 澄清。
+当前主阶段转入 **R4（待办、系统提醒与周期执行）**。最新记录为 LOG-084：2026-11-22 用户口头确认 R3 全部 4 项真机通过（**G3 通过**），`0.5.28`（`versionCode 34`）补齐两项界面微调（去文件大小、早晚报默认收起）；下一步可先备份 `R3 / 0.5.28` 检查点并启动 R4 需求澄清（R2 继续暂停待服务器备案完成）。
 
 ### 用户已经验证的部分
 
@@ -100,17 +100,17 @@
 - `CloudTransportDiagnosticsTest.kt`：付款要求、请求限制、服务不可用和正文超时。
 - `DeepSeekPolicyTest.kt`：厂商参数只作用于已限定的官方来源和模型。
 
-最近组合运行：Android 17 高屏模拟器（`Medium_Phone_API_37.0`，1080×2400 / 420dpi）通过 28 类 168 项 UI 与基线组合回归（[0.5.24 回归输出](../trials/r86-ui-0524.txt)，104.589s）、`OfflineAssistantTest#testLocalStoreSelfTest`（`OK (1 test)`，7.229s），外加[6 项任务继续合成测试](../trials/r86-task-continuation-0524.txt)（30.042s，端口 9919 合成服务）通过。这是模拟器与合成数据/合成模型结果，不代表真实模型已交付完整四周，也不覆盖真机实测与独立恢复验收包。
+最近组合运行：Android 17 高屏模拟器（`Medium_Phone_API_37.0`，1080×2400 / 420dpi，`emulator-5556`）通过 30 类 175 项 UI 与基线组合回归（[0.5.25 回归输出](../trials/r86-ui-0525.txt)，145.284s）、`OfflineAssistantTest#testLocalStoreSelfTest`（`OK (1 test)`，23.724s）、[6 项任务继续合成测试](../trials/r86-task-continuation-0525.txt)（34.742s，端口 9919 合成服务）及[6 项记忆纠错合成测试](../trials/r3-memory-correction-0525.txt)（56.728s，端口 9920 合成服务），共 188 项全部通过。这是模拟器与合成数据/合成模型结果，不覆盖真机实测与真实模型 G3 验收，也不覆盖独立恢复验收包。
 
 相关说明：[R1 验收](r1-acceptance.md)、[任务继续可靠性](r1-task-reliability.md)、[0.5.21 独立验收报告](r86-independent-acceptance.md)、[对话 UI 重设计交接说明](dialog-ui-redesign-handoff.md)、[实机验证交接说明](real-device-verification-handoff.md)。其中早期版本与统计保留为历史，不当作最新完成状态。
 
-最新[普通版 APK](../trials/personal-assistant-0.5.24-debug.apk)（23,742,304 字节）SHA-256：
+最新[普通版 APK](../trials/personal-assistant-0.5.28-debug.apk)（23,840,608 字节）SHA-256：
 
 ```text
-8FAEBC017EE9F7FB8AC412F7C7AA35BCDD9CEAAABBD2BDCC59B85CEBA2815DFF
+842EDDDECC544B937F9D3E4D7DD96227C2482C5E001468E4BFDF32608403B717
 ```
 
-包名 `ai.pa.android.cowork`，versionCode 30。覆盖安装，保留用户数据。遇到签名冲突先核对签名，避免卸载丢数据。
+包名 `ai.pa.android.cowork`，versionCode 34。覆盖安装，保留用户数据。遇到签名冲突先核对签名，避免卸载丢数据。
 
 ## 备份与恢复的暂停安排
 
@@ -181,7 +181,36 @@ ai.pa.android.cowork.test/ai.pa.android.local.R1TestRunner
 
 ### 交回记录
 
-2026-11-22 完成 CR-016 三项 R1 收口增强（`LOG-078`），交付 `0.5.24`（`versionCode 30`），待真机覆盖安装完成 G1 验收并转入 R3。
+2026-11-22 完成 `0.5.24` 检查点备份（`a05b28a`）并实施 CR-017 / R3（1A / 2A / 3A，`LOG-081`），交付 `0.5.25`（`versionCode 31`），待真机覆盖安装完成 **G3 验收**。
+
+1. **Git 与工作区状态**：
+   - 分支：`fix/task-continuation-reliability`，HEAD：`a05b28a`（已推送 `origin/fix/task-continuation-reliability`）；`0.5.25` 源码、测试、文档与 `trials/` 产物留在工作区未提交。
+   - `0.5.25` 本轮新增/修改文件：
+     - `apps/android/app/build.gradle.kts`（升至 `versionCode = 31`, `versionName = "0.5.25"`）
+     - `apps/android/app/src/main/kotlin/ai/pa/android/local/MemoryTaxonomy.kt`（新增：事实/偏好/目标/临时上下文分类、来源置信度、适用范围与删除/召回边界说明）
+     - `apps/android/app/src/main/kotlin/ai/pa/android/local/LocalRetriever.kt`（新增：零费用本地可解释检索，中文 2/3-gram + ASCII 词元打分，排除历史区/日记/索引/归档/任务私有记录，支持主对话受控跨领域召回与独立任务严格单领域隔离）
+     - `apps/android/app/src/main/kotlin/ai/pa/android/local/MemoryHub.kt`（新增：`MemoryManagementView` 统一记忆管理页，支持状态/类型筛选、确认/忽略/纠正/标记过期/撤销/打开文档及边界说明）
+     - `apps/android/app/src/main/kotlin/ai/pa/android/local/MemoryMerge.kt`（新增 `## 已更新 / 历史记录`、`stripMemoryHistory`、`supersedeConflictingMemory`、`correctMemoryFact`、`archiveMemoryFact`，保持原 `appendMemoryFacts` 兼容）
+     - `apps/android/app/src/main/kotlin/ai/pa/android/local/StateValidator.kt`、`ChatPlanCodec.kt`、`MemoryIntent.kt`、`LocalStore.kt`、`LocalRuntime.kt`、`LocalViewModel.kt`、`LibraryNavigation.kt`、`TodaySearch.kt`、`LocalApp.kt`（打通矛盾替换落盘与回执、CAS 手工纠正与标记过期、资料页首区「记忆管理」卡片入口、今日页直达按钮、归档弹窗边界说明与正文 active 检索）
+     - `apps/android/app/src/androidTest/kotlin/ai/pa/android/local/MemoryTaxonomyAndSupersedeTest.kt`（新增 4 项）、`LocalRetrieverTest.kt`（新增 3 项）、`UiVisualCaptureTest.kt`（补充「记忆管理」入口、边界说明与返回断言）
+     - `docs/project-roadmap.md`（升至 `1.25` 并追加 `LOG-081`）、`docs/agent-handoff.md`、`docs/real-device-verification-handoff.md`
+
+2. **0.5.25 构建、测试与产物（Android 17 `Medium_Phone_API_37.0`，1080×2400 / 420dpi，`emulator-5556`）**：
+   - 30 类 175 项 UI 与基线组合回归：`OK (175 tests)`（145.284s），原始日志：[trials/r86-ui-0525.txt](../trials/r86-ui-0525.txt)。
+   - `OfflineAssistantTest#testLocalStoreSelfTest`：`OK (1 test)`（23.724s）。
+   - 6 项任务继续合成测试（配合 `python trials/r1-task-fixture.py` 9919 端口）：`OK (6 tests)`（34.742s），原始日志：[trials/r86-task-continuation-0525.txt](../trials/r86-task-continuation-0525.txt)。
+   - 6 项记忆纠错合成测试（配合 `python trials/r1-memory-fixture.py` 9920 端口）：`OK (6 tests)`（56.728s），原始日志：[trials/r3-memory-correction-0525.txt](../trials/r3-memory-correction-0525.txt)。
+   - APK 路径：`trials/personal-assistant-0.5.25-debug.apk`（`23,824,220` 字节，SHA-256 `6E59E8EEACA487E834AD00C7034EFBA798E9C9D43FFEF2688F0FB2C6A5BB2F05`）。
+
+3. **后台进程与未决事项**：
+   - 9919 与 9920 合成服务及临时模拟器 `emulator-5556` 均已关闭，无残留后台服务（注意本机另有一台外接/常驻设备 `127.0.0.1:16384`，执行 `adb` 时务必显式 `-s` 指定目标设备）。
+   - **未完成 / 待验证**：真机覆盖安装 `0.5.25` 完成 R3 / G3 四项实测（资料页「记忆管理」入口与边界说明、矛盾偏好纠正移入历史区且不再污染模型回答、手工纠正与标记过期、跨领域问答召回与归档不召回）；R2 继续暂停待服务器备案完成。
+
+---
+
+#### 历史交回记录（0.5.24，2026-11-22）
+
+2026-11-22 完成 CR-016 三项 R1 收口增强（`LOG-078`），交付 `0.5.24`（`versionCode 30`），用户真机 4 项验证全部通过（G1 通过，`LOG-079`），并提交检查点 `a05b28a` 推送至 `origin/fix/task-continuation-reliability`。
 
 1. **Git 与工作区状态**：
    - 分支：`fix/task-continuation-reliability`，HEAD：`39796d2`（未新增 commit，未执行 push，保留全部未提交与未跟踪产物）。

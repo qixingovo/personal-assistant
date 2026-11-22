@@ -489,13 +489,39 @@ class UiVisualCaptureTest : InstrumentationTestCase() {
             fontScale = 1.0f
             instrumentation.runOnMainSync { model.selectedTask = null; model.tab = 1 }
             waitForText("今日待办")
-            Thread.sleep(350)
+            waitForText("早晚报 · 内容偏好")
+            waitForText("展开 ⌄")
+            assertNull("Briefing preference details must start collapsed", node(freshRoot(), "早间简报"))
+            click("早晚报 · 内容偏好")
+            waitForText("早间简报")
+            waitForText("收起 ⌃")
+            Thread.sleep(250)
+            capture("ui-0528-today-briefing-expanded.png")
+            click("早晚报 · 内容偏好")
+            waitForText("展开 ⌄")
+            Thread.sleep(250)
             capture("ui-0523-today.png")
 
             instrumentation.runOnMainSync { model.tab = 3; model.closeFile() }
+            waitForText("记忆管理")
             waitForText("个人资料")
             Thread.sleep(350)
-            capture("ui-0523-library.png")
+            capture("ui-0525-library.png")
+
+            // CR-017 (1A + Plan A): Open unified Memory Management hub from Library and verify 3-tab structure & boundary notice.
+            click("记忆管理")
+            waitForText("当前生效 (")
+            waitForText("变更记录 (")
+            waitForText("删除、纠正与召回边界说明")
+            Thread.sleep(300)
+            capture("ui-0527-memory-hub-active.png")
+            click("变更记录 (")
+            waitForText("仅每份文档的「最近一次改动」支持一键撤销")
+            Thread.sleep(250)
+            capture("ui-0527-memory-hub-logs.png")
+            click("‹ 资料")
+            waitForText("个人资料")
+            Thread.sleep(250)
 
             instrumentation.runOnMainSync { model.tab = 4 }
             waitForText("所有日记 · 2 篇")

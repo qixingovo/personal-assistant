@@ -5,7 +5,7 @@ import kotlinx.serialization.json.*
 /** Same decoder used for model replies, explicit retry and read-only backup inspection. */
 internal object ChatPlanCodec {
     data class TaskSpec(val title: String, val prompt: String, val kind: String, val domain: String)
-    data class MemorySpec(val path: String, val content: String)
+    data class MemorySpec(val path: String, val content: String, val category: String = "")
     data class TodoSpec(val title: String, val due: String)
     data class ScheduleSpec(val title: String, val schedule: String, val prompt: String, val domain: String)
     data class Plan(
@@ -43,7 +43,8 @@ internal object ChatPlanCodec {
         val memories = root.objects("memory").take(3).mapNotNull { memory ->
             val path = ExecutionPolicy.normalizePath(memory.text("path"))
             val content = memory.textOrNull("content")
-            if (!validMemoryPath(path) || content.isNullOrBlank() || content.length > 24000) { issues += "记忆未保存：路径或内容不合法（${path.take(120)}）。"; null } else MemorySpec(path, content)
+            val category = MemoryCategory.fromCode(memory.text("category"))?.code.orEmpty()
+            if (!validMemoryPath(path) || content.isNullOrBlank() || content.length > 24000) { issues += "记忆未保存：路径或内容不合法（${path.take(120)}）。"; null } else MemorySpec(path, content, category)
         }
         val todos = root.objects("todos").take(5).mapNotNull { todo ->
             val title = todo.text("title").trim().take(300)

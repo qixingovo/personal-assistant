@@ -14,7 +14,8 @@ internal data class LibraryDocument(
     val summary: String,
     val size: Long,
     val isIndex: Boolean,
-    val categoryId: String?
+    val categoryId: String?,
+    val searchableText: String = "",
 )
 
 internal data class LibraryCategory(val id: String, val title: String, val description: String)
@@ -72,8 +73,9 @@ internal fun libraryDocument(source: LibrarySource): LibraryDocument {
         line.isNotBlank() && !headingPattern.matches(line) && line != heading &&
             !Regex("^(=+|-+)\\s*$").matches(line) && !line.startsWith("<!--")
     }.take(3).joinToString(" ").take(180)
+    val searchable = stripMemoryHistory(source.content.take(8192)).trim()
     return LibraryDocument(source.path, title, summary, source.size,
-        fileName.equals("index.md", true) || fileName.equals("readme.md", true), libraryCategoryId(source.path))
+        fileName.equals("index.md", true) || fileName.equals("readme.md", true), libraryCategoryId(source.path), searchable)
 }
 
 internal fun libraryCategoryCards(documents: List<LibraryDocument>): List<LibraryCategoryCard> =

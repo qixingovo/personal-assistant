@@ -4,16 +4,16 @@
 
 | 项目 | 当前值 |
 |---|---|
-| 路线版本 | 1.24 |
+| 路线版本 | 1.29 |
 | 建立日期 | 2026-11-17，上海时区 |
-| 当前产品基线 | 安卓个人助理 0.5.24（versionCode 30）真机测试包，已完成 CR-016（主对话定时任务草稿与 `[◷]` 时钟角标/工作页「定时」、待办原文+推算绝对时间与手工修改、长工作任务 16384 tokens 输出预算与服务商兼容）并通过用户真机 4 项验证 |
-| 当前阶段 | R3：可追溯的记忆与个人资料库（按 CR-016 跳过暂停中的 R2 直入 R3） |
-| 当前工作项 | R3 启动实施中（CR-017 / LOG-080）：已完成 `0.5.24` 检查点提交备份与 R3 需求确认（1A 资料页统一记忆卡片入口、2A 矛盾纠正旧条目移入历史区且不再注入模型、3A 本地可解释检索且主对话受控跨领域召回） |
-| 最近通过的关口 | G1：真实模型闭环与 0.5.24 真机核心链路通过（2026-11-22 用户口头确认 4 项真机验证全部通过，未附截图/日志；叠加 0.5.24 模拟器 168+1+6 项合成回归） |
-| 下一关口 | G3：可追溯记忆与个人资料库验收（R2 按 CR-014/CR-016 继续暂停，待服务器备案完成后补齐） |
+| 当前产品基线 | 安卓个人助理 0.5.28（versionCode 34）真机测试包，R3 核心链路（记忆管理方案 A、矛盾偏好替换入历史区且不再注入、跨领域召回与归档不召回）已通过用户真机验收（G3 通过），并补齐资料页去文件大小与今日页早晚报默认收起微调 |
+| 当前阶段 | R4：待办、系统提醒与周期执行（G3 已通过，CR-018 已确认：1A / 2A 含早晚报开关 / 3A；R2 继续暂停待服务器备案完成） |
+| 当前工作项 | R4 启动实施中（CR-018 / LOG-085）：已完成 `0.5.28`（G3 通过）GitHub 检查点备份与 R4 需求确认，开始实施本地系统通知、快捷操作与重启恢复、定时任务/早晚报可开关提醒及可选自动执行、安静时段与提醒去重 |
+| 最近通过的关口 | G3：可追溯记忆与个人资料库验收通过（2026-11-22 用户口头确认 0.5.26/0.5.27 真机第 1～4 项及方案 A 记忆管理全部通过，未附截图/日志；叠加 0.5.27 模拟器 177+1+6 项与 0.5.28 模拟器 14 项 UI 回归） |
+| 下一关口 | G4：待办、系统提醒与周期执行验收（R2 按 CR-014/CR-016 继续暂停，待服务器备案完成后补齐） |
 | 当前外部依赖 | 云服务器备案（R2 云备份依赖，用户备案完成后通知重启） |
-| 真机验证 | 2026-11-22 用户口头确认 0.5.24 真机覆盖安装后 4 项核心场景全部通过（主对话定时任务 `[◷]` 与工作页「定时」、待办原文+推算绝对时间与修改时间、模糊时间不硬猜、四周 Python 学习计划云端文本任务完整交付第 1～4 周）；历史已见连续主答、记忆追加/撤销与待办重开保留 |
-| 需求关口 | Q0 常设；RQ-04～RQ-06（1A/2A/3B）、CR-016 与 CR-017（R3：1A/2A/3A）已确认 |
+| 真机验证 | 2026-11-22 用户口头确认 R3 全部 4 项真机验证通过（G3 通过）；0.5.28 两项界面微调已通过模拟器 14 项 UI 回归；R4 真机 G4 验收待实施后进行 |
+| 需求关口 | Q0 常设；RQ-04～RQ-06（1A/2A/3B）、CR-016、CR-017（R3：1A/2A/3A）与 CR-018（R4：1A/2A 含早晚报开关/3A）已确认 |
 | 执行约束 | 每次推进、恢复工作或改变路线，先回到本文定位 |
 
 本文是项目推进的唯一主路线。
@@ -96,6 +96,14 @@ Q0 是贯穿全程的常设关口，不替代 R0～R9。
 1. **统一记忆管理入口（1A）**：在底栏「**资料**」页首区设置「记忆管理」卡片入口（保持五底栏不变，符合 RQ-13），集中展示全部记忆条目（类型：事实/偏好/目标/临时上下文；状态：当前生效/待确认/已更新/已撤销/已归档；来源与时间），支持确认、编辑、纠正、忽略、撤销与删除范围说明；「今日」页保留轻量待确认入口并可直达。
 2. **矛盾记忆纠正保留演变历史（2A）**：当新事实/偏好与已有当前记忆冲突（如「喜欢吃抹茶蛋糕」→「现在戒糖，不吃抹茶蛋糕了」），旧条目移入文档底部「已更新 / 历史记录」区（标记更新日期与替换原因）而非直接抹除，**上下文检索与模型注入严格排除历史区与已删/已归档条目**，确保旧偏好不再作为当前事实干扰回答，同时用户可查演变过程。
 3. **本地可解释检索与受控跨领域召回（3A）**：用纯本地零费用分词/关键词相关性打分检索替换固定按字母序取前 3 文件的 `contextFor`；主对话在预算上限内优先检索当前领域并允许受控召回其他领域高相关片段（仍严格排除独立任务私有执行记录、已删文档与历史过期区），独立任务保持单领域隔离不变。
+
+### 2026-11-22 R4 需求澄清确认（CR-018：1A、2A 含早晚报开关、3A）
+
+用户明确回复「提交github，1A2A(早晚报功能可以选择开关)3A」，作为 R4 实施与 G4 验收的正式依据：
+
+1. **待办到期本地系统通知（1A）**：接入安卓本地 `NotificationManager` + `AlarmManager` 提醒，支持通知快捷按钮「完成」与「延后 15 分钟」、点击跳转应用对应页面，并支持手机重启后自动重排（`BOOT_COMPLETED` / `MY_PACKAGE_REPLACED` / 时区变化）。通知权限关闭或系统限制时诚实展示状态与跳转开启入口，不假装设置成功。
+2. **定时任务与早晚报到点触发（2A + 早晚报可开关）**：接通工作页「定时任务」与「早晚报」到点本地通知；早晚报功能提供独立开关（可关闭整个早晚报功能，也可分别开启早/晚间提醒），定时任务与早晚报均默认仅发本地提醒，仅在用户显式勾选「到点自动调用模型执行」时才在后台发起云端生成并留存执行记录，不静默消耗额度。
+3. **安静时段与提醒去重（3A）**：提供可配置的安静时段（支持开关与起止时间，如 `23:00–07:00`），安静时段内的非紧急周期提醒自动顺延至安静时段结束时提醒；建立触发去重与状态记录，避免一次性提醒重复弹出。
 
 ### 用户测试进入需求的规则
 
@@ -1077,8 +1085,74 @@ CR-002 影响：增加需求关口，保留 R0～R9 编号与顺序。
 ### LOG-080：0.5.24 GitHub 备份检查点与 R3（CR-017）正式立项
 
 - **当前定位**：按用户明确要求先完成 `0.5.24`（G1 通过）GitHub 备份检查点，并登记 `CR-017`（1A / 2A / 3A）正式启动 R3。
-- **备份范围**：在现有分支 `fix/task-continuation-reliability` 提交 `0.5.22`～`0.5.24` 全部源码、测试、文档及 `0.5.24` 关键合成回归日志（`trials/r86-ui-0524.txt`、`trials/r86-task-continuation-0524.txt`），推送至 `origin/fix/task-continuation-reliability`（保持 `main` 不变；排除凭据、设备个人数据、构建缓存、本地配置与二进制 APK）。
+- **备份范围**：在现有分支 `fix/task-continuation-reliability` 提交 `0.5.22`～`0.5.24` 全部源码、测试、文档及 `0.5.24` 关键合成回归日志（`trials/r86-ui-0524.txt`、`trials/r86-task-continuation-0524.txt`），提交哈希 **`a05b28a`**，已推送至 `origin/fix/task-continuation-reliability`（保持 `main` 不变；排除凭据、设备个人数据、构建缓存、本地配置与二进制 APK）。
 - **下一步**：实施 R3（`0.5.25`）——可追溯记忆元数据与矛盾纠正历史区（R3.1～R3.3）、本地可解释检索引擎与受控跨领域召回（R3.4～R3.5）、资料页统一「记忆管理」卡片与删除边界透明化（R3.6～R3.7）。
+
+### LOG-081：R3（CR-017：1A / 2A / 3A）首轮实现与 0.5.25 模拟器全套合成回归通过
+
+- **当前定位**：R3-0.5.25（CR-017），路线升级为 `1.25`；`0.5.25`（`versionCode = 31`）已完成代码实现、离线构建与模拟器 188 项合成回归，**G3 尚待真机覆盖安装与真实模型验收**。R2 按 CR-014/CR-016 继续暂停，保留原有本地备份与 `-PrestoreAcceptance=true` 门禁。
+- **实现范围（向后兼容旧对话、旧记忆、旧待办与空白恢复基线）**：
+  1. **1A — 资料页「记忆管理」统一入口与删除边界透明化（R3.1 / R3.6 / R3.7）**：新增 [MemoryTaxonomy.kt](../apps/android/app/src/main/kotlin/ai/pa/android/local/MemoryTaxonomy.kt)（事实/偏好/目标/临时上下文分类、置信度来源说明、适用范围标签与删除/纠正/召回边界说明）和 [MemoryHub.kt](../apps/android/app/src/main/kotlin/ai/pa/android/local/MemoryHub.kt)（`MemoryManagementView` 支持按状态/类型筛选、展示来源原话/目标文件/时间/置信度/替换摘要，支持待确认「确认/忽略」、当前生效「纠正/标记过期/撤销/打开文档」）；在 [LocalApp.kt](../apps/android/app/src/main/kotlin/ai/pa/android/local/LocalApp.kt) 的「资料」页首区新增「记忆管理」卡片入口（保持五底栏不变），并在「今日」页记忆区提供「记忆管理 ›」快捷直达，同时在文件归档确认弹窗中补充删除与召回影响范围说明；[StateValidator.kt](../apps/android/app/src/main/kotlin/ai/pa/android/local/StateValidator.kt) 与 [LocalStore.kt](../apps/android/app/src/main/kotlin/ai/pa/android/local/LocalStore.kt) 向后兼容扩展记忆元数据字段并动态补齐旧记录展示信息。
+  2. **2A — 矛盾记忆纠正保留演变历史且排除注入（R3.2 / R3.3）**：[MemoryMerge.kt](../apps/android/app/src/main/kotlin/ai/pa/android/local/MemoryMerge.kt) 保留既有 `appendMemoryFacts` / `deduplicateMemoryPreview` 兼容语义，新增 `MEMORY_HISTORY_HEADING`（`## 已更新 / 历史记录`）、`stripMemoryHistory`、`supersedeConflictingMemory`、`correctMemoryFact` 与 `archiveMemoryFact`；[MemoryIntent.kt](../apps/android/app/src/main/kotlin/ai/pa/android/local/MemoryIntent.kt) 扩展明确偏好/属性更新句式（如「现在戒糖，不吃抹茶蛋糕了」「搬到北京了」）；当新事实/偏好与已有当前条目冲突或用户手工点击「纠正 / 标记过期」时，旧条目移入文档底部 `## 已更新 / 历史记录` 并标注更新日期与原因，且上下文注入（`contextFor` / `profile` / `retrieveContext`）与资料正文检索（[LibraryNavigation.kt](../apps/android/app/src/main/kotlin/ai/pa/android/local/LibraryNavigation.kt) / [TodaySearch.kt](../apps/android/app/src/main/kotlin/ai/pa/android/local/TodaySearch.kt)）严格排除历史区与已归档文件，防止旧事实回流污染模型回答。
+  3. **3A — 本地可解释检索与受控跨领域召回（R3.4 / R3.5）**：新增零费用确定性本地检索引擎 [LocalRetriever.kt](../apps/android/app/src/main/kotlin/ai/pa/android/local/LocalRetriever.kt)（中文 2/3-gram 与英文/数字词元打分、路径与正文加权、命中片段窗口提取与可解释 `Hit` 命中依据），替换固定按字母序取前 3 文件的上下文拼装；[LocalRuntime.kt](../apps/android/app/src/main/kotlin/ai/pa/android/local/LocalRuntime.kt) 在主对话中启用 `allowCrossDomain = true`（主领域优先 + 高分阈值 `CROSS_DOMAIN_MIN_SCORE = 8` 受控跨领域召回，预算有界，严格排除 `life/diary/` 日记、目录索引、归档文件、历史记录区与任务私有日志），在独立工作任务中保持 `allowCrossDomain = false` 严格单领域隔离；同步在 [LocalViewModel.kt](../apps/android/app/src/main/kotlin/ai/pa/android/local/LocalViewModel.kt) 与 [ChatPlanCodec.kt](../apps/android/app/src/main/kotlin/ai/pa/android/local/ChatPlanCodec.kt) 补齐操作与可选分类字段。
+- **构建与模拟器验证（Android 17 / API 37 `Medium_Phone_API_37.0`，1080×2400 / 420dpi，`emulator-5556`）**：
+  - 离线构建 `:app:assembleDebug` 与 `:app:assembleDebugAndroidTest` 通过。
+  - 30 类 175 项 UI 与基线组合回归：`OK (175 tests)`（145.284s），含新增 [MemoryTaxonomyAndSupersedeTest.kt](../apps/android/app/src/androidTest/kotlin/ai/pa/android/local/MemoryTaxonomyAndSupersedeTest.kt)（4 项）、[LocalRetrieverTest.kt](../apps/android/app/src/androidTest/kotlin/ai/pa/android/local/LocalRetrieverTest.kt)（3 项）及扩展后的 `UiVisualCaptureTest`（覆盖资料页「记忆管理」卡片入口、边界说明与返回）；原始日志：[trials/r86-ui-0525.txt](../trials/r86-ui-0525.txt)。
+  - `OfflineAssistantTest#testLocalStoreSelfTest`：`OK (1 test)`（23.724s）。
+  - `TaskContinuationTest`（配合 9919 合成服务，测后已停）：`OK (6 tests)`（34.742s）；原始日志：[trials/r86-task-continuation-0525.txt](../trials/r86-task-continuation-0525.txt)。
+  - `MemoryCorrectionTest`（配合 9920 合成服务，测后已停）：`OK (6 tests)`（56.728s）；原始日志：[trials/r3-memory-correction-0525.txt](../trials/r3-memory-correction-0525.txt)。
+  - 测后已关闭临时模拟器 `emulator-5556`，无后台进程残留。
+- **交付产物**：[0.5.25 普通版 APK](../trials/personal-assistant-0.5.25-debug.apk)，包名 `ai.pa.android.cowork`，`versionName = 0.5.25`，`versionCode = 31`，文件大小 `23,824,220` 字节，SHA-256 `6E59E8EEACA487E834AD00C7034EFBA798E9C9D43FFEF2688F0FB2C6A5BB2F05`（未提交 `0.5.25` 变更至 Git，保持工作区干净衔接 `a05b28a`）。
+- **验证边界与下一步**：以上 188 项均为离线构建与模拟器合成数据/合成模型验证，**不代表真机与真实模型下的 G3 已通过**。下一步请用户在真机覆盖安装 `0.5.25` 完成 4 项 R3 核心链路验证（资料页「记忆管理」入口与边界说明、矛盾偏好纠正移入历史区且不再污染回答、手工纠正/标记过期、跨领域问答召回与归档不召回），确认通过后即可正式关闭 G3。
+
+### LOG-082：0.5.26 修复真机反馈的含逗号矛盾偏好未替换入历史区问题
+
+- **当前定位**：R3-0.5.26（CR-017），路线升级为 `1.26`；针对 2026-11-22 用户 `0.5.25` 真机截图反馈（`profile.md` 同时残留「喜欢吃抹茶蛋糕」与「我现在戒糖了，不吃抹茶蛋糕了」），定位并修复 4 处根因，交付 `0.5.26`（`versionCode = 32`）待真机复测第 2 项并执行第 4 项具体用例。
+- **根因与修复**：
+  1. [MemoryIntent.kt](../apps/android/app/src/main/kotlin/ai/pa/android/local/MemoryIntent.kt)：原 `grounded()` 按逗号拆分子句并过滤 `requested()`，导致「记住我现在戒糖了，不吃抹茶蛋糕了」后半句因逗号被剔除，错误降级为待确认提案。已改为按句切分并允许同一句中紧跟记忆指令后的非换题逗号子句继承授权，同时保留 `groundingVeto` 与话题切换（故事/待办/任务）拦截。
+  2. [LocalRuntime.kt](../apps/android/app/src/main/kotlin/ai/pa/android/local/LocalRuntime.kt)：待确认提案分支原直接做 `before + "\n\n" + delta` 字符串拼接，确认后不会把冲突旧条目移入历史区。现改为同样经 `supersedeConflictingMemory` 生成提案正文，无论直存还是手工确认都能正确归入 `## 已更新 / 历史记录`。
+  3. [ExecutionPolicy.kt](../apps/android/app/src/main/kotlin/ai/pa/android/local/ExecutionPolicy.kt)：`memoryReply()` 补齐对 `记忆已更新：` 回执前缀的识别，避免触发替换时主对话回复落入默认追问。
+  4. [MemoryMerge.kt](../apps/android/app/src/main/kotlin/ai/pa/android/local/MemoryMerge.kt)：放宽 `supersedeConflictingMemory` 对已有非代码块短行的匹配（不再因原行含逗号被 `factLines` 跳过），并补齐「戒糖了/恢复吃/又喜欢」等表达，确保反向修改也能正常移入历史区。
+- **构建与模拟器验证（`emulator-5556`，测后已关闭模拟器与 9920 服务）**：
+  - 离线构建 `:app:assembleDebug` 与 `:app:assembleDebugAndroidTest` 通过（JDK 17）。
+  - 8 类 47 项记忆与协议回归（含新增 `MemoryIntentTest` 含逗号授权与 `memoryReply` 断言、`MemoryTaxonomyAndSupersedeTest` 含逗号矛盾替换与反向恢复测试）：`OK (47 tests)`（15.391s）。
+  - `MemoryCorrectionTest`（9920 合成服务）：`OK (6 tests)`（51.205s）。
+- **交付产物**：[0.5.26 普通版 APK](../trials/personal-assistant-0.5.26-debug.apk)，包名 `ai.pa.android.cowork`，`versionName = 0.5.26`，`versionCode = 32`，文件大小 `24,694,375` 字节，SHA-256 `46A3E93F3E1A9638B717478DFEA0F2ED8E9B50A55510077592E777BC8248A3C8`（未提交 Git）。
+- **验证边界与下一步**：模拟器 47 + 6 项通过不代表真机 G3 通过；下一步由用户真机覆盖安装 `0.5.26` 复测第 2 项（矛盾偏好替换）并执行第 4 项具体跨领域检索与归档不召回用例。
+
+### LOG-083：0.5.26 真机第 2/3 项通过，按方案 A 完成 0.5.27 记忆管理与撤销范围清晰化改造
+
+- **当前定位**：R3-0.5.27（CR-017），路线升级为 `1.27`；2026-11-22 用户口头确认 `0.5.26` 真机第 2 项、第 3 项通过，并反馈原记忆管理中「保存 / 撤销保存」功能复杂、撤销范围不清晰。用户确认采用 **方案 A**，本轮已完成重构并交付 `0.5.27`（`versionCode = 33`）。
+- **方案 A 改动范围（向后兼容旧状态、旧文档与空白恢复基线）**：
+  1. **分离「当前生效记忆」与「变更记录」**：[LocalStore.kt](../apps/android/app/src/main/kotlin/ai/pa/android/local/LocalStore.kt) 的 `snapshot()` 新增 `active_memories` 投影，直接从 `profile.md` 及已应用记忆文档的当前有效区（剥离 `## 已更新 / 历史记录`）提取单条当前生效记忆并关联来源元数据；新增行级操作 `correctMemoryLine` 与 `expireMemoryLine`（记录简洁的 `action_kind` 与 `action_summary`，不再把整份文档全文塞进记录预览），[StateValidator.kt](../apps/android/app/src/main/kotlin/ai/pa/android/local/StateValidator.kt) 兼容放行可选 `action_kind` / `action_summary`。
+  2. **三栏清爽结构 + 范围确认撤销弹窗**：[MemoryHub.kt](../apps/android/app/src/main/kotlin/ai/pa/android/local/MemoryHub.kt) 重构为「当前生效 / 待确认 / 变更记录」三栏——日常在「当前生效」按条执行「修改 / 停用 / 查看原文」，彻底移除日常卡片上的「撤销保存」干扰；在「变更记录」仅对每份文档的**最近一次改动**展示「撤销本次改动」，点击后强制弹出确认框写明目标文档、被撤销操作、将恢复/还原的范围以及不包含聊天记录与其他文档/旧备份。
+  3. **精简「今日」页记忆区块**：[LocalApp.kt](../apps/android/app/src/main/kotlin/ai/pa/android/local/LocalApp.kt) 移除「今日」页重复堆叠的 5 张历史保存记录卡（及灰色撤销按钮），改为有待确认项时才展示「待确认的记忆建议」+ 常驻一张精简「长期记忆」摘要直达卡；同步更新 [LocalViewModel.kt](../apps/android/app/src/main/kotlin/ai/pa/android/local/LocalViewModel.kt) 与资料页「记忆管理」真实生效计数。
+- **构建与模拟器验证（`emulator-5556`，测后已关闭临时模拟器与 9920 服务）**：
+  - 离线构建 `:app:assembleDebug` 与 `:app:assembleDebugAndroidTest` 通过（JDK 17）。
+  - 30 类 177 项 UI 与基线组合回归（含新增 `MemoryTaxonomyAndSupersedeTest#testActiveMemoriesProjectionAndConciseUndoScopeForPlanA` 与 `UiVisualCaptureTest` 三栏记忆管理校验）：`OK (177 tests)`（125.861s）；原始日志：[trials/r86-ui-0527.txt](../trials/r86-ui-0527.txt)。
+  - `OfflineAssistantTest#testLocalStoreSelfTest`：`OK (1 test)`（7.798s）。
+  - `MemoryCorrectionTest`（9920 合成服务）：`OK (6 tests)`（49.176s）。
+- **交付产物**：[0.5.27 普通版 APK](../trials/personal-assistant-0.5.27-debug.apk)，包名 `ai.pa.android.cowork`，`versionName = 0.5.27`，`versionCode = 33`，文件大小 `23,840,604` 字节，SHA-256 `3BC33B05441CF5C69718B6F996B7E86506A5D54DDC7FEBCD49170E862B581214`（未提交 Git）。
+- **验证边界与下一步**：模拟器 184 项通过不替代真机验收；下一步请用户覆盖安装 `0.5.27`，核对新版「记忆管理」三栏与撤销确认范围是否清晰，并完成第 4 项（4A 跨领域召回 / 4B 归档不召回），通过后即关闭 G3。
+
+### LOG-084：R3 真机全部通过（G3 通过），交付 0.5.28 界面微调并准备进入 R4
+
+- **当前定位**：R3 收口完成（**G3 通过**），路线升级为 `1.28`；按既定路线（R2 继续暂停待服务器备案完成），下一阶段进入 **R4：待办、系统提醒与周期执行**。
+- **G3 真机验收记录**：2026-11-22 用户口头确认 R3 第 4 项（4A 跨领域召回 + 4B 归档不召回）同样通过，叠加此前口头通过的第 1～3 项与方案 A 记忆管理改造，**G3 正式通过**（属用户口头确认通过，未附截图与设备日志；叠加 `0.5.27` 模拟器 177 + 1 + 6 项全套回归）。
+- **0.5.28 界面微调（响应用户即时体验反馈）**：
+  1. [LocalApp.kt](../apps/android/app/src/main/kotlin/ai/pa/android/local/LocalApp.kt)：`LibraryDocumentCard` 移除冗余的 `${document.size} B` 文件大小展示，在分类子目录且非目录说明文档时不再渲染多余页脚行。
+  2. [BriefingPreferenceSummary.kt](../apps/android/app/src/main/kotlin/ai/pa/android/local/BriefingPreferenceSummary.kt)：「今日」页「早晚报 · 内容偏好」卡片默认收起（仅显示简洁标题、已填状态与「展开 ⌄ / 编辑」），点击卡片即可平滑展开/收起阅读完整早晚间偏好。
+- **构建与模拟器验证（`emulator-5556`，测后已关闭临时模拟器）**：
+  - 离线构建 `:app:assembleDebug` 与 `:app:assembleDebugAndroidTest` 通过（JDK 17）。
+  - 4 类 14 项 UI 与偏好回归（`BriefingPreferencesTest`、`TodaySearchTest`、`PageHeaderNavigationTest`、`UiVisualCaptureTest`，新增早晚报默认收起与点击展开/收起断言）：`OK (14 tests)`（65.831s）。
+- **交付产物**：[0.5.28 普通版 APK](../trials/personal-assistant-0.5.28-debug.apk)，包名 `ai.pa.android.cowork`，`versionName = 0.5.28`，`versionCode = 34`，文件大小 `23,840,608` 字节，SHA-256 `842EDDDECC544B937F9D3E4D7DD96227C2482C5E001468E4BFDF32608403B717`（未提交 Git）。
+- **验证边界与下一步**：`0.5.28` 两项微调已通过模拟器 UI 验证，待真机顺手确认；随后可按用户意愿先做 `R3 / 0.5.28` GitHub 检查点备份，并开展 **R4（待办、系统提醒与周期执行）** 启动前 Q0 需求澄清。
+
+### LOG-085：0.5.28（G3 通过）GitHub 备份检查点与 R4（CR-018）正式立项
+
+- **当前定位**：按用户明确指示先提交并推送 `0.5.28`（G3 通过）检查点至 GitHub，并登记 `CR-018`（1A / 2A 含早晚报开关 / 3A）正式启动 **R4：待办、系统提醒与周期执行**。
+- **备份范围**：在分支 `fix/task-continuation-reliability` 提交 `0.5.25`～`0.5.28` 全部源码、测试、文档与回归日志（`trials/r86-ui-0525.txt`、`trials/r86-task-continuation-0525.txt`、`trials/r3-memory-correction-0525.txt`、`trials/r86-ui-0527.txt`），推送至 `origin/fix/task-continuation-reliability`（保持 `main` 不变；排除凭据、本地配置与二进制 APK）。
+- **下一步**：实施 R4（`0.5.29`）——待办截止/提前量提醒计算与去重、Android 本地通知通道与快捷操作（完成/延后 15 分钟）、重启恢复、定时任务启用/暂停与可选自动执行、早晚报功能总开关与分时段触发、安静时段配置与权限/省电状态透明提示。
 
 ### LOG-074：发放实机验证安装包
 

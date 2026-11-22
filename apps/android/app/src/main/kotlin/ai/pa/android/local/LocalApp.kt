@@ -211,7 +211,7 @@ internal fun LocalApp(m: LocalViewModel = viewModel()) {
                 }
             } }, bottomBar = { TodayDock(
                 tab = m.tab,
-                onTab = { i -> val move = { settingsHome = false; m.tab = i }; if(m.dirty) discard = move else move() },
+                onTab = { i -> val move = { settingsHome = false; if(i == 3 && m.tab == 3) m.openMemoryHub = false; m.tab = i }; if(m.dirty) discard = move else move() },
                 input = m.input, onInput = { m.input = it }, onSend = m::send,
                 sendEnabled = !m.busy && !m.diagnosing && m.input.isNotBlank() && m.data.str("chatStatus", "idle") !in active,
                 showComposer = !settingsHome && m.tab == 0,
@@ -444,7 +444,7 @@ private fun Chat(
 @Composable
 private fun Today(m: LocalViewModel, add: () -> Unit, editBriefing: () -> Unit, briefingVersion: Int) {
     val todos = m.data.rows("todos").filter { it.str("status") != "done" }; val proposals = m.data.rows("proposals").filter { it.str("status") == "pending" }
-    val applied = m.data.rows("proposals").filter { it.str("status") == "applied" }.takeLast(20).reversed()
+    val activeMemoriesCount = m.data.rows("active_memories").size
     var reminderId by remember { mutableStateOf<String?>(null) }
     var reminderText by remember { mutableStateOf("") }
     var editDueId by remember { mutableStateOf<String?>(null) }
@@ -550,73 +550,72 @@ private fun Today(m: LocalViewModel, add: () -> Unit, editBriefing: () -> Unit, 
                     }
                 }
             }
-            item { Text("待确认的记忆整理", style = MaterialTheme.typography.titleMedium, color = TodayPalette.Ink, modifier = Modifier.padding(top = 10.dp)) }
-            if(proposals.isEmpty()) item {
-                Surface(color = TodayPalette.CardSoft, shape = RoundedCornerShape(16.dp), border = BorderStroke(1.dp, TodayPalette.BorderSoft), modifier = Modifier.fillMaxWidth()) {
-                    Text("助理整理的长期记忆建议会出现在这里，不直接覆盖原文。", color = TodayPalette.Muted, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(16.dp))
+            if(proposals.isNotEmpty()) {
+                item {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(top = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text("待确认的记忆建议（${proposals.size}）", style = MaterialTheme.typography.titleMedium, color = TodayPalette.Ink)
+                        TextButton(
+                            onClick = { m.closeFile(); m.openMemoryHub = true; m.tab = 3 },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        ) { Text("记忆管理 ›") }
+                    }
                 }
-            }
-            items(proposals) { p ->
-                Surface(
-                    color = TodayPalette.CardPure,
-                    shape = RoundedCornerShape(16.dp),
-                    border = BorderStroke(1.dp, TodayPalette.BorderSubtle),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text(p.str("path"), style = MaterialTheme.typography.labelLarge, color = TodayPalette.Primary, fontWeight = FontWeight.SemiBold)
-                        Text(p.str("content"), style = MaterialTheme.typography.bodyMedium, color = TodayPalette.Ink, maxLines = 12)
-                        Text("来源：${p.str("source")}", style = MaterialTheme.typography.labelSmall, color = TodayPalette.Muted)
-                        if(p.str("proposal_conflict") == "true") {
-                            Surface(color = TodayPalette.Danger.container, shape = RoundedCornerShape(10.dp), border = BorderStroke(1.dp, TodayPalette.Danger.border)) {
-                                Text("原文已更新或归档，这份旧建议暂存为历史。请先查看当前原文，避免覆盖新修改。", style = MaterialTheme.typography.bodySmall, color = TodayPalette.Danger.text, modifier = Modifier.padding(10.dp))
+                items(proposals) { p ->
+                    Surface(
+                        color = TodayPalette.CardPure,
+                        shape = RoundedCornerShape(16.dp),
+                        border = BorderStroke(1.dp, TodayPalette.Warning.border),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                                StatusBadge(p.str("memory_category_label").ifBlank { "个人事实" }, TodayPalette.Running)
+                                StatusBadge(p.str("scope_label").ifBlank { MemoryTaxonomy.scopeLabel(p.str("path")) }, TodayPalette.Neutral)
                             }
-                        }
-                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                            TextButton(onClick = { m.proposal(p.str("id"), true) }, enabled = !m.busy && p.str("can_apply") == "true") { Text("确认保存") }
-                            if(p.str("document_status") != "absent") TextButton(onClick = { m.openFile(p.str("path")); m.tab = 3 }, enabled = !m.busy) { Text("查看原文") }
-                            TextButton(onClick = { m.proposal(p.str("id"), false) }, enabled = !m.busy) { Text("忽略") }
+                            Text(p.str("path"), style = MaterialTheme.typography.labelLarge, color = TodayPalette.Primary, fontWeight = FontWeight.SemiBold)
+                            Text(p.str("action_summary").ifBlank { p.str("content") }, style = MaterialTheme.typography.bodyMedium, color = TodayPalette.Ink, maxLines = 6)
+                            Text("来源：${p.str("source")}", style = MaterialTheme.typography.labelSmall, color = TodayPalette.Muted)
+                            if(p.str("proposal_conflict") == "true") {
+                                Surface(color = TodayPalette.Danger.container, shape = RoundedCornerShape(10.dp), border = BorderStroke(1.dp, TodayPalette.Danger.border)) {
+                                    Text("原文已更新或归档，这份旧建议不可直接覆盖。请先查看当前原文或忽略。", style = MaterialTheme.typography.bodySmall, color = TodayPalette.Danger.text, modifier = Modifier.padding(10.dp))
+                                }
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                TextButton(onClick = { m.proposal(p.str("id"), true) }, enabled = !m.busy && p.str("can_apply") == "true") { Text("确认保存") }
+                                if(p.str("document_status") != "absent") TextButton(onClick = { m.openFile(p.str("path")); m.tab = 3 }, enabled = !m.busy) { Text("查看原文") }
+                                TextButton(onClick = { m.proposal(p.str("id"), false) }, enabled = !m.busy) { Text("忽略") }
+                            }
                         }
                     }
                 }
             }
             item {
-                Column(Modifier.padding(top = 10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text("记忆保存记录（最近20项）", style = MaterialTheme.typography.titleMedium, color = TodayPalette.Ink)
-                    Text("以下是历史保存快照，当前事实以资料中的原文为准。", style = MaterialTheme.typography.bodySmall, color = TodayPalette.Muted)
-                }
-            }
-            items(applied) { p ->
                 Surface(
                     color = TodayPalette.CardPure,
                     shape = RoundedCornerShape(16.dp),
                     border = BorderStroke(1.dp, TodayPalette.BorderSubtle),
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier.fillMaxWidth().padding(top = 6.dp).clickable {
+                        m.closeFile(); m.openMemoryHub = true; m.tab = 3
+                    },
                 ) {
-                    Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-                            Text(p.str("path"), style = MaterialTheme.typography.labelLarge, color = TodayPalette.Primary, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
-                            val snapTone = when(p.str("document_status")) {
-                                "absent" -> TodayPalette.Warning
-                                "changed" -> TodayPalette.Running
-                                else -> TodayPalette.Success
-                            }
-                            StatusBadge(
-                                when(p.str("document_status")) {
-                                    "absent" -> "已归档"
-                                    "changed" -> "原文已更新"
-                                    else -> "保存时快照"
-                                },
-                                snapTone,
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                            Text("长期记忆", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, color = TodayPalette.Ink)
+                            Text(
+                                "当前生效 $activeMemoriesCount 条" + if (proposals.isNotEmpty()) " · 待确认 ${proposals.size} 条" else " · 可按条修改、停用或查看变更记录",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = TodayPalette.InkSecondary,
                             )
                         }
-                        Text(p.str("content"), style = MaterialTheme.typography.bodyMedium, color = TodayPalette.Ink, maxLines = 8)
-                        Text("来源：${p.str("source")}", style = MaterialTheme.typography.labelSmall, color = TodayPalette.Muted)
-                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                            TextButton(onClick = { m.openFile(p.str("path")); m.tab = 3 }, enabled = !m.busy && p.str("document_status") != "absent") { Text("查看/编辑当前原文") }
-                            TextButton(onClick = { m.undoMemory(p.str("id")) }, enabled = !m.busy && p.str("can_undo") == "true") { Text("撤销本次保存") }
-                        }
-                        if(p.str("can_undo") != "true") Text("原文后续有变更，请在资料中编辑；撤销保留版本检查。", style = MaterialTheme.typography.labelSmall, color = TodayPalette.Muted)
+                        Text("记忆管理 ›", style = MaterialTheme.typography.labelLarge, color = TodayPalette.Primary, fontWeight = FontWeight.SemiBold)
                     }
                 }
             }
@@ -1027,7 +1026,19 @@ internal fun Library(m: LocalViewModel, add: () -> Unit, export: () -> Unit, bac
                 }
             }
         }
-        if(deleting) AlertDialog(onDismissRequest = { deleting = false }, title = { Text("归档文档？") }, text = { Text("原文会移动到手机归档区。当前导出仅含活动资料和状态，归档原文另留在手机应用存储中。") }, confirmButton = { TextButton(onClick = { m.deleteFile(); deleting = false }) { Text("归档") } }, dismissButton = { TextButton(onClick = { deleting = false }) { Text("返回") } })
+        if(deleting) AlertDialog(
+            onDismissRequest = { deleting = false },
+            title = { Text("归档这篇文档？") },
+            text = { Text("归档后立即移出当前资料并停止作为长期记忆召回；原文保留在手机应用归档区。\n\n历史聊天记录与已导出的旧备份快照不受影响，重新导出才会反映最新资料。") },
+            confirmButton = { TextButton(onClick = { m.deleteFile(); deleting = false }) { Text("确认归档") } },
+            dismissButton = { TextButton(onClick = { deleting = false }) { Text("返回") } },
+        )
+    } else if(m.openMemoryHub) {
+        MemoryManagementView(
+            m = m,
+            onBack = { m.openMemoryHub = false },
+            onOpenFile = { target -> m.openMemoryHub = false; m.openFile(target) },
+        )
     } else Column(Modifier.fillMaxSize()) {
         val category = libraryCategories.firstOrNull { it.id == folder?.substringBefore('/') }
         val heading = when { allFiles -> "全部文件"; folder != null -> if(folder == category?.id) category?.title.orEmpty() else folder.orEmpty().substringAfterLast('/'); else -> "资料" }
@@ -1045,6 +1056,28 @@ internal fun Library(m: LocalViewModel, add: () -> Unit, export: () -> Unit, bac
                 items(m.libraryDocuments, key = { it.path }) { document -> LibraryDocumentCard(document, m.busy) { m.openFile(document.path) } }
                 if(m.libraryDocuments.isEmpty()) item { Text("还没有文档，可以先记录一篇。", color = TodayPalette.Muted) }
             } else if(folder == null) {
+                item(key = "memory_hub_entry") {
+                    val allMemoryRows = m.data.rows("proposals")
+                    val pendingMem = allMemoryRows.count { it.str("status") == "pending" }
+                    val activeMem = m.data.rows("active_memories").size
+                    Surface(
+                        color = TodayPalette.CardPure,
+                        shape = RoundedCornerShape(16.dp),
+                        border = BorderStroke(1.dp, if (pendingMem > 0) TodayPalette.Warning.border else TodayPalette.Primary.copy(alpha = 0.28f)),
+                        modifier = Modifier.fillMaxWidth().clickable { m.openMemoryHub = true },
+                    ) {
+                        Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text("记忆管理", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, color = TodayPalette.Ink)
+                                Text("按条查看、修改或停用当前记忆，并在变更记录中按范围撤销", color = TodayPalette.InkSecondary, style = MaterialTheme.typography.bodySmall)
+                            }
+                            StatusBadge(
+                                if (pendingMem > 0) "待确认 $pendingMem" else "生效 $activeMem 条",
+                                if (pendingMem > 0) TodayPalette.Warning else TodayPalette.Success,
+                            )
+                        }
+                    }
+                }
                 items(libraryCategoryCards(m.libraryDocuments), key = { it.category.id }) { card ->
                     Surface(
                         color = TodayPalette.CardPure,
@@ -1116,6 +1149,10 @@ private fun TodoTimeSummary(todo: kotlinx.serialization.json.JsonObject) {
 
 @Composable
 private fun LibraryDocumentCard(document: LibraryDocument, busy: Boolean, showPath: Boolean = true, open: () -> Unit) {
+    val meta = listOfNotNull(
+        document.path.takeIf { showPath },
+        "目录说明".takeIf { document.isIndex },
+    ).joinToString(" · ")
     Surface(
         color = TodayPalette.CardPure,
         shape = RoundedCornerShape(16.dp),
@@ -1125,7 +1162,7 @@ private fun LibraryDocumentCard(document: LibraryDocument, busy: Boolean, showPa
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
             Text(document.title, style = MaterialTheme.typography.titleMedium, color = TodayPalette.Ink, maxLines = 2, overflow = TextOverflow.Ellipsis)
             if(document.summary.isNotBlank()) Text(document.summary, maxLines = 3, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall, color = TodayPalette.InkSecondary)
-            Text((if(showPath) document.path + " · " else "") + "${document.size} B" + if(document.isIndex) " · 目录说明" else "", color = TodayPalette.Muted, style = MaterialTheme.typography.labelSmall)
+            if(meta.isNotBlank()) Text(meta, color = TodayPalette.Muted, style = MaterialTheme.typography.labelSmall)
         }
     }
 }

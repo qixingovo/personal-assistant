@@ -26,6 +26,11 @@ class MemoryIntentTest : InstrumentationTestCase() {
         assertFalse(MemoryIntent.grounded("例如记住我喜欢喝奶茶", "喜欢喝奶茶"))
         assertTrue(MemoryIntent.grounded("帮我写一个幽默小故事，帮我记录我喜欢吃抹茶蛋糕，帮我记录我明天9点要上课", "喜欢吃抹茶蛋糕"))
         assertFalse(MemoryIntent.grounded("写个短故事，主角说我喜欢喝奶茶", "喜欢喝奶茶"))
+        assertTrue(MemoryIntent.grounded("记住我现在戒糖了，不吃抹茶蛋糕了", "我现在戒糖了，不吃抹茶蛋糕了"))
+        assertTrue(MemoryIntent.grounded("记住我现在戒糖，不吃抹茶蛋糕了", "现在戒糖，不吃抹茶蛋糕"))
+        assertFalse(MemoryIntent.grounded("记住我喜欢喝奶茶，帮我写个短故事主角喜欢吃榴莲", "喜欢吃榴莲"))
+        assertEquals("已更新你的资料，旧记录已移入「已更新 / 历史记录」，不再作为当前事实。",
+            ExecutionPolicy.memoryReply(listOf("记忆已更新：profile.md（旧记录已移入「已更新 / 历史记录」，不再作为当前事实）。")))
     }
     fun testFalseSuccessPhrasesUseActualReceipts() {
         for (reply in listOf("好，记下了：你喜欢喝奶茶。", "记住了。", "好，把“喜欢喝奶茶”计入个人资料。", "已帮你记下：口味。")) {

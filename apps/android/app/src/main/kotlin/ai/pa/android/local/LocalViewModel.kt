@@ -48,6 +48,7 @@ internal class LocalViewModel @JvmOverloads constructor(app: Application, val ru
     private var refreshing = false
     var error by mutableStateOf<String?>(null)
     var tab by mutableIntStateOf(0)
+    var openMemoryHub by mutableStateOf(false)
     var input by mutableStateOf("")
     var selectedTask by mutableStateOf<String?>(null)
     var path by mutableStateOf<String?>(null)
@@ -162,7 +163,25 @@ internal class LocalViewModel @JvmOverloads constructor(app: Application, val ru
     }
     fun todoDone(id: String, done: Boolean) = action { store.setTodoDone(id, done) }
     fun proposal(id: String, accept: Boolean) = action { store.resolveProposal(id, accept) }
-    fun undoMemory(id: String) = action { store.undoMemory(id); store.appendChat("state", "记忆已撤销；原文及撤销记录保留。") }
+    fun undoMemory(id: String) = action { store.undoMemory(id); store.appendChat("state", "已撤销最近一次记忆改动；目标文档已恢复到改动前版本。") }
+    fun correctMemory(id: String, newFact: String) = action {
+        require(newFact.isNotBlank()) { "请填写修改后的内容" }
+        store.correctMemory(id, newFact.trim())
+        store.appendChat("state", "记忆已修改；旧记录已移入「已更新 / 历史记录」，不再作为当前事实。")
+    }
+    fun correctMemoryLine(path: String, oldText: String, newFact: String) = action {
+        require(newFact.isNotBlank()) { "请填写修改后的内容" }
+        store.correctMemoryLine(path, oldText, newFact.trim())
+        store.appendChat("state", "记忆已修改；旧记录已移入「已更新 / 历史记录」，不再作为当前事实。")
+    }
+    fun expireMemory(id: String) = action {
+        store.expireMemory(id)
+        store.appendChat("state", "记忆已停用；旧记录已移入「已更新 / 历史记录」，不再作为当前事实。")
+    }
+    fun expireMemoryLine(path: String, oldText: String) = action {
+        store.expireMemoryLine(path, oldText)
+        store.appendChat("state", "记忆已停用；旧记录已移入「已更新 / 历史记录」，不再作为当前事实。")
+    }
     fun setReminder(id: String, text: String) = action { require(text.isNotBlank()) { "请填写提醒时间" }; store.updateTodoReminder(id, text.trim()) }
     fun openFile(name: String) = action {
         val file = store.readFile(name)

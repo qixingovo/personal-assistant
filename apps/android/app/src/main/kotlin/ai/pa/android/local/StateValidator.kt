@@ -51,8 +51,15 @@ internal object StateValidator {
             requireProposalPath(proposal.text("path")); requireContentSize(proposal.text("content"))
             require(proposal["revision"] == JsonNull || (proposal["revision"] is JsonPrimitive && proposal["revision"]!!.jsonPrimitive.isString))
             require(proposal.text("status") in setOf("pending", "applied", "rejected", "undone"))
-            for (key in listOf("operation_id", "input_content", "memory_mode", "created_at", "applied_at", "undone_at", "applied_revision")) {
+            for (key in listOf(
+                "operation_id", "input_content", "memory_mode", "created_at", "applied_at", "undone_at", "applied_revision",
+                "memory_category", "confidence_note", "scope_label", "superseded_count", "superseded_summary",
+                "action_kind", "action_summary",
+            )) {
                 if (proposal[key] != null) requireString(proposal, key)
+            }
+            if (proposal["memory_category"] != null) {
+                require(proposal.text("memory_category") in setOf("fact", "preference", "goal", "temporary"))
             }
             if (proposal["input_revision"] != null) {
                 require(proposal["input_revision"] == JsonNull || (proposal["input_revision"] as? JsonPrimitive)?.isString == true)

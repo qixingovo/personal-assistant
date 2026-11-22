@@ -65,9 +65,11 @@ class LocalStore private constructor(private val root: File, private val isolate
     fun snapshot(): JsonObject = synchronized(lock) {
         val state = recoverFileTransaction(readState())
         rebuildTodoIndexLocked()
+        val proposalSnapshots = state.array("proposals").map { memorySnapshot(it.jsonObject) }
         JsonObject(state.filterKeys { it != "fileTransaction" } + mapOf(
             "todos" to JsonArray(readTodos()),
-            "proposals" to JsonArray(state.array("proposals").map { memorySnapshot(it.jsonObject) }),
+            "proposals" to JsonArray(proposalSnapshots),
+            "active_memories" to JsonArray(buildActiveMemoriesLocked(proposalSnapshots)),
             "schedules" to (state["schedules"] as? JsonArray ?: JsonArray(emptyList())),
         ))
     }
@@ -341,7 +343,14 @@ class LocalStore private constructor(private val root: File, private val isolate
     }
 
     /** Proposal revision compares the original nullable input exactly, even after apply/reject/undo. */
-    fun addProposal(path: String, content: String, revision: String?, source: String, operationId: String = ""): String = synchronized(lock) {
+    fun addProposal(
+        path: String,
+        content: String,
+        revision: String?,
+        source: String,
+        operationId: String = "",
+        category: String = "",
+    ): String = synchronized(lock) {
         requireProposalPath(path)
         require(source.isNotBlank()) { "Proposal source is required" }
         requireContentSize(content)
@@ -359,10 +368,14 @@ class LocalStore private constructor(private val root: File, private val isolate
             }
         }
         val id = newId()
+        val resolvedCategory = MemoryTaxonomy.classify(content, path, category)
         val proposal = buildJsonObject {
             put("id", id); put("path", path); put("content", content); put("revision", inputRevision)
             put("source", source); put("status", "pending"); put("operation_id", operationId)
             put("input_content", content); put("input_revision", inputRevision); put("memory_mode", "proposal"); put("created_at", now())
+            put("memory_category", resolvedCategory.code)
+            put("scope_label", MemoryTaxonomy.scopeLabel(path))
+            put("confidence_note", MemoryTaxonomy.confidenceNote("proposal", "pending", source))
         }
         writeState(state.with("proposals", JsonArray(state.array("proposals") + proposal)))
         id
@@ -371,11 +384,17 @@ class LocalStore private constructor(private val root: File, private val isolate
     /**
      * Append explicit facts without replacing the document. baseRevision follows saveFile CAS:
      * null is create-only, otherwise it must match the current document. Exact blocks and
-     * conservative independent short fact lines are deduplicated; no semantic paraphrase merge.
+     * conservative independent short fact lines are deduplicated; unambiguous contradictions
+     * move superseded active lines into "## 已更新 / 历史记录" (CR-017 2A).
      * A nonempty operation id is immutable and scoped to source, including after undo.
      */
     fun applyExplicitMemory(
-        path: String, content: String, baseRevision: String?, source: String, operationId: String
+        path: String,
+        content: String,
+        baseRevision: String?,
+        source: String,
+        operationId: String,
+        category: String = "",
     ): String = synchronized(lock) {
         requireProposalPath(path)
         require(source.isNotBlank() && content.isNotBlank()) { "Memory source and content are required" }
@@ -395,14 +414,133 @@ class LocalStore private constructor(private val root: File, private val isolate
         verifyCurrentRevision(path, baseRevision)
         val beforeExists = committedExists(resolvePath(path))
         val before = if (beforeExists) readDocument(path).text("content") else ""
-        val merged = mergeMemory(before, content)
+        val stamp = now()
+        val outcome = supersedeConflictingMemory(before, content, date = stamp.take(10))
+        val merged = outcome.mergedContent
         requireContentSize(merged)
         val id = newId()
+        val resolvedCategory = MemoryTaxonomy.classify(content, path, category)
+        val snippet = shortMemorySnippet(content)
+        val superseded = outcome.supersededLines
+        val actionKind = if (superseded.isNotEmpty()) "update" else "save"
+        val actionSummary = if (superseded.isNotEmpty()) {
+            "更新写入「$snippet」（替换 ${superseded.size} 条旧记录）"
+        } else {
+            "写入记忆「$snippet」"
+        }
         val proposal = buildJsonObject {
             put("id", id); put("path", path); put("content", merged)
             put("revision", baseRevision?.let { JsonPrimitive(it) } ?: JsonNull)
             put("source", source); put("status", "pending"); put("operation_id", operationId)
-            put("input_content", content); put("memory_mode", "append"); put("created_at", now())
+            put("input_content", content); put("input_revision", baseRevision?.let { JsonPrimitive(it) } ?: JsonNull)
+            put("memory_mode", "append"); put("created_at", stamp)
+            put("memory_category", resolvedCategory.code)
+            put("scope_label", MemoryTaxonomy.scopeLabel(path))
+            put("confidence_note", MemoryTaxonomy.confidenceNote("append", "applied", source))
+            put("action_kind", actionKind)
+            put("action_summary", actionSummary)
+            if (superseded.isNotEmpty()) {
+                put("superseded_count", superseded.size.toString())
+                put("superseded_summary", superseded.joinToString("；").take(400))
+            }
+        }
+        writeState(state.with("proposals", JsonArray(state.array("proposals") + proposal)))
+        resolveProposal(id, true)
+        id
+    }
+
+    /** R3.6 / CR-017 (2A): Correct an applied memory by moving old active line(s) into history and writing [newFact]. */
+    fun correctMemory(proposalId: String, newFact: String, reason: String = "用户手工修改"): String = synchronized(lock) {
+        val state = settleTransaction()
+        val original = findEntry(state, "proposals", proposalId)
+        val path = original.text("path")
+        val oldTarget = original.text("input_content").ifBlank { original.text("content") }
+        correctMemoryLine(path, oldTarget, newFact, reason, original.text("memory_category"))
+    }
+
+    /** R3.6 / Plan A: Directly modify a specific active fact line in [path], archiving the old line to history. */
+    fun correctMemoryLine(
+        path: String,
+        oldText: String,
+        newFact: String,
+        reason: String = "用户手工修改",
+        category: String = "",
+    ): String = synchronized(lock) {
+        val clean = newFact.trim()
+        require(clean.isNotEmpty()) { "修改后的内容不能为空" }
+        requireProposalPath(path)
+        val state = settleTransaction()
+        val current = readDocument(path)
+        val stamp = now()
+        val updated = correctMemoryFact(current.text("content"), oldText, clean, date = stamp.take(10), reason = reason)
+        requireContentSize(updated)
+        val oldSnippet = shortMemorySnippet(oldText)
+        val newSnippet = shortMemorySnippet(clean)
+        val id = newId()
+        val opId = "correct-$id"
+        val resolvedCategory = MemoryTaxonomy.classify(clean, path, category)
+        val rev = JsonPrimitive(current.text("revision"))
+        val source = "user: 手工修改记忆"
+        val proposal = buildJsonObject {
+            put("id", id); put("path", path); put("content", updated)
+            put("revision", rev); put("source", source); put("status", "pending"); put("operation_id", opId)
+            put("input_content", clean); put("input_revision", rev); put("memory_mode", "proposal"); put("created_at", stamp)
+            put("memory_category", resolvedCategory.code)
+            put("scope_label", MemoryTaxonomy.scopeLabel(path))
+            put("confidence_note", "用户手工修改的当前记忆")
+            put("action_kind", "correct")
+            put("action_summary", "将「$oldSnippet」改为「$newSnippet」")
+            if (oldSnippet.isNotBlank()) {
+                put("superseded_count", "1")
+                put("superseded_summary", oldSnippet)
+            }
+        }
+        writeState(state.with("proposals", JsonArray(state.array("proposals") + proposal)))
+        resolveProposal(id, true)
+        id
+    }
+
+    /** R3.6 / CR-017 (2A): Mark an applied memory as expired by moving its active line(s) into history. */
+    fun expireMemory(proposalId: String, reason: String = "用户停用"): String = synchronized(lock) {
+        val state = settleTransaction()
+        val original = findEntry(state, "proposals", proposalId)
+        val path = original.text("path")
+        val oldTarget = original.text("input_content").ifBlank { original.text("content") }
+        expireMemoryLine(path, oldTarget, reason, original.text("memory_category"))
+    }
+
+    /** R3.6 / Plan A: Directly deactivate a specific active fact line in [path], moving it to history. */
+    fun expireMemoryLine(
+        path: String,
+        oldText: String,
+        reason: String = "用户停用",
+        category: String = "",
+    ): String = synchronized(lock) {
+        requireProposalPath(path)
+        val state = settleTransaction()
+        val current = readDocument(path)
+        val stamp = now()
+        val updated = archiveMemoryFact(current.text("content"), oldText, date = stamp.take(10), reason = reason)
+        requireContentSize(updated)
+        val oldSnippet = shortMemorySnippet(oldText)
+        val id = newId()
+        val opId = "expire-$id"
+        val resolvedCategory = MemoryTaxonomy.classify(oldText, path, category)
+        val rev = JsonPrimitive(current.text("revision"))
+        val source = "user: 手工停用记忆"
+        val proposal = buildJsonObject {
+            put("id", id); put("path", path); put("content", updated)
+            put("revision", rev); put("source", source); put("status", "pending"); put("operation_id", opId)
+            put("input_content", oldSnippet); put("input_revision", rev); put("memory_mode", "proposal"); put("created_at", stamp)
+            put("memory_category", resolvedCategory.code)
+            put("scope_label", MemoryTaxonomy.scopeLabel(path))
+            put("confidence_note", "已停用并移入文档历史区")
+            put("action_kind", "expire")
+            put("action_summary", "停用「$oldSnippet」（已移入历史区）")
+            if (oldSnippet.isNotBlank()) {
+                put("superseded_count", "1")
+                put("superseded_summary", oldSnippet)
+            }
         }
         writeState(state.with("proposals", JsonArray(state.array("proposals") + proposal)))
         resolveProposal(id, true)
@@ -435,8 +573,6 @@ class LocalStore private constructor(private val root: File, private val isolate
         Unit
     }
 
-    private fun mergeMemory(before: String, content: String): String = appendMemoryFacts(before, content)
-
     private fun undoArchivePath(id: String, path: String): String =
         "memory-undo-${hash(id.toByteArray(Charsets.UTF_8)).removePrefix("sha256-")}/$path"
 
@@ -454,6 +590,43 @@ class LocalStore private constructor(private val root: File, private val isolate
             current != proposal.text("applied_revision") -> "conflict"
             else -> "available"
         }
+        val category = MemoryTaxonomy.classify(
+            proposal.text("input_content").ifBlank { proposal.text("content") },
+            path,
+            proposal.text("memory_category"),
+        )
+        val scope = proposal.text("scope_label").ifBlank { MemoryTaxonomy.scopeLabel(path) }
+        val confidence = proposal.text("confidence_note").ifBlank {
+            MemoryTaxonomy.confidenceNote(proposal.text("memory_mode"), proposal.text("status"), proposal.text("source"))
+        }
+        val actionKind = proposal.text("action_kind").ifBlank {
+            val src = proposal.text("source")
+            when {
+                src.contains("标记过期") || src.contains("停用") -> "expire"
+                src.contains("手工纠正") || src.contains("手工修改") -> "correct"
+                src.contains("整理重复行") -> "clean"
+                (proposal.text("superseded_count").toIntOrNull() ?: 0) > 0 -> "update"
+                else -> "save"
+            }
+        }
+        val supersededSummary = proposal.text("superseded_summary")
+        val actionSummary = proposal.text("action_summary").ifBlank {
+            val rawInput = proposal.text("input_content").ifBlank { proposal.text("content") }
+            val preview = shortMemorySnippet(stripMemoryHistory(rawInput))
+            when (actionKind) {
+                "expire" -> if (supersededSummary.isNotBlank()) "停用「$supersededSummary」（已移入历史区）" else "停用一条记忆并移入历史区"
+                "correct" -> if (supersededSummary.isNotBlank()) "将「$supersededSummary」改为「$preview」" else "手工修改了「$path」中的记忆"
+                "clean" -> "整理合并了「$path」中的重复短句"
+                "update" -> "更新写入「$preview」"
+                else -> if (preview.isNotBlank()) "写入「$preview」" else "更新「$path」"
+            }
+        }
+        val beforeExists = (proposal["before_exists"] as? JsonPrimitive)?.booleanOrNull
+        val undoScopeSummary = when {
+            beforeExists == false -> "本次为新建文档，确认撤销后会将整份「$path」移入归档区（不再作为当前资料）。"
+            supersededSummary.isNotBlank() -> "确认撤销后，会将整份「$path」恢复到本次改动前的内容：撤销本次改动，并还原已移入历史区的「$supersededSummary」。"
+            else -> "确认撤销后，会将整份「$path」恢复到本次改动前的内容。"
+        }
         return proposal.with("can_undo", JsonPrimitive(undoStatus == "available"))
             .with("undo_status", JsonPrimitive(undoStatus))
             .with("document_status", JsonPrimitive(when {
@@ -464,7 +637,96 @@ class LocalStore private constructor(private val root: File, private val isolate
             }))
             .with("can_apply", JsonPrimitive(proposal.text("status") == "pending" && !stale))
             .with("proposal_conflict", JsonPrimitive(stale))
+            .with("memory_category", JsonPrimitive(category.code))
+            .with("memory_category_label", JsonPrimitive(category.label))
+            .with("scope_label", JsonPrimitive(scope))
+            .with("confidence_note", JsonPrimitive(confidence))
+            .with("action_kind", JsonPrimitive(actionKind))
+            .with("action_summary", JsonPrimitive(actionSummary))
+            .with("undo_scope_summary", JsonPrimitive(undoScopeSummary))
     }
+
+    private fun buildActiveMemoriesLocked(proposalSnapshots: List<JsonObject>): List<JsonObject> {
+        val candidatePaths = LinkedHashSet<String>()
+        if (committedExists(resolvePath("profile.md"))) candidatePaths += "profile.md"
+        proposalSnapshots.forEach { p ->
+            val path = p.text("path")
+            if (p.text("status") == "applied" && !path.startsWith("life/diary/") && !path.endsWith("/index.md") && committedExists(resolvePath(path))) {
+                candidatePaths += path
+            }
+        }
+        val appliedDescending = proposalSnapshots.filter { it.text("status") == "applied" }.asReversed()
+        val items = mutableListOf<JsonObject>()
+        for (path in candidatePaths) {
+            val activeBody = stripMemoryHistory(readDocument(path).text("content"))
+            val lines = extractActiveMemoryLines(activeBody)
+            val pathProposals = appliedDescending.filter { it.text("path") == path }
+            lines.forEachIndexed { idx, line ->
+                val norm = normalizeActiveLineKey(line)
+                val matched = pathProposals.firstOrNull { p ->
+                    val input = p.text("input_content")
+                    input.isNotBlank() && input.lines().any { normalizeActiveLineKey(it) == norm }
+                } ?: pathProposals.firstOrNull { p ->
+                    p.text("action_kind") != "expire" && stripMemoryHistory(p.text("content")).lines().any { normalizeActiveLineKey(it) == norm }
+                }
+                val category = MemoryTaxonomy.classify(line, path, matched?.text("memory_category").orEmpty())
+                val scope = MemoryTaxonomy.scopeLabel(path)
+                val createdAt = matched?.text("created_at").orEmpty()
+                val source = matched?.text("source").orEmpty().ifBlank { "文档原文（$path）" }
+                items += buildJsonObject {
+                    put("id", "$path::$idx::$norm")
+                    put("path", path)
+                    put("text", line)
+                    put("memory_category", category.code)
+                    put("memory_category_label", category.label)
+                    put("scope_label", scope)
+                    put("created_at", createdAt)
+                    put("source", source)
+                    put("proposal_id", matched?.text("id").orEmpty())
+                }
+            }
+        }
+        return items
+    }
+
+    private fun extractActiveMemoryLines(activeMarkdown: String): List<String> {
+        val result = mutableListOf<String>()
+        val rawLines = activeMarkdown.replace("\r\n", "\n").lines()
+        var inFrontMatter = false
+        var inFence = false
+        for ((index, raw) in rawLines.withIndex()) {
+            val trimmed = raw.trim()
+            if (index == 0 && trimmed == "---") {
+                inFrontMatter = true
+                continue
+            }
+            if (inFrontMatter) {
+                if (trimmed == "---" || trimmed == "...") inFrontMatter = false
+                continue
+            }
+            if (trimmed.startsWith("```") || trimmed.startsWith("~~~")) {
+                inFence = !inFence
+                continue
+            }
+            if (inFence || trimmed.isEmpty() || trimmed.startsWith("#")) continue
+            val clean = trimmed.removePrefix("- ").removePrefix("* ").removePrefix("+ ").trim()
+            if (clean.length >= 2) result += clean
+        }
+        return result
+    }
+
+    private fun normalizeActiveLineKey(raw: String): String =
+        raw.trim()
+            .removePrefix("- ").removePrefix("* ").removePrefix("+ ").trim()
+            .replace(Regex("^(用户|本人|我)[ \\t]*"), "")
+            .trimEnd('.', '。', '!', '！')
+
+    private fun shortMemorySnippet(raw: String): String =
+        raw.replace("\r\n", "\n").lines()
+            .map { it.trim().removePrefix("- ").removePrefix("* ").removePrefix("+ ").trim() }
+            .firstOrNull { it.isNotBlank() && !it.startsWith("#") }
+            .orEmpty()
+            .take(80)
 
     /**
      * A write-ahead intent makes Markdown + proposal status recoverable across process death.
@@ -502,7 +764,7 @@ class LocalStore private constructor(private val root: File, private val isolate
         Unit
     }
 
-    /** Domain documents only: never chat, task events, state, credentials or another domain. */
+    /** Domain documents only (active sections without history): never chat, task events, state, credentials or another domain. */
     fun contextFor(domain: String): String = synchronized(lock) {
         settleTransaction()
         require(domain in contextDomains) { "Invalid context domain: $domain" }
@@ -512,12 +774,36 @@ class LocalStore private constructor(private val root: File, private val isolate
         buildString {
             for (path in selected) {
                 if (remaining == 0) break
-                val text = "## $path\n${readDocument(path).text("content")}\n"
+                val active = stripMemoryHistory(readDocument(path).text("content"))
+                if (active.isBlank()) continue
+                val text = "## $path\n$active\n"
                 val part = text.take(remaining)
                 append(part)
                 remaining -= part.length
             }
         }
+    }
+
+    /**
+     * R3.4 / R3.5 / CR-017 (3A): Explainable local retrieval over active Markdown documents.
+     * Excludes archived/deleted documents, "## 已更新 / 历史记录" blocks, diary, indexes, chat,
+     * task private histories and credentials.
+     */
+    internal fun retrieveContext(
+        query: String,
+        primaryDomain: String,
+        allowCrossDomain: Boolean,
+        maxChars: Int = 6000,
+    ): LocalRetriever.Result = synchronized(lock) {
+        settleTransaction()
+        require(primaryDomain in contextDomains) { "Invalid context domain: $primaryDomain" }
+        val docs = markdownPaths().mapNotNull { path ->
+            val domain = path.substringBefore('/', "")
+            if (domain !in contextDomains || path.endsWith("/index.md") || path.startsWith("life/diary/")) null
+            else if (!allowCrossDomain && domain != primaryDomain) null
+            else LocalRetriever.Document(path, readDocument(path).text("content"))
+        }
+        LocalRetriever.retrieve(docs, query, primaryDomain, allowCrossDomain, maxChars)
     }
 
     fun recoverInterrupted(): Unit = synchronized(lock) {

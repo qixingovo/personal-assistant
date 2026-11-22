@@ -169,4 +169,256 @@ private fun shortFactKey(body: String, allowBullets: Boolean): String? {
 }
 
 private fun hasFactLead(text: String): Boolean =
-    Regex("^(?:不喜欢|喜欢|更喜欢|最喜欢|不爱吃|不爱喝|爱吃|爱喝|讨厌|不偏好|偏好|不习惯|习惯|常用|不使用|使用|不用|不希望|希望|不想要|想要|居住在|不住在|住在|来自|不是|是|从不|不会|会|工作于|就读于|每天|每周|年龄|生日|职业).+").matches(text)
+    Regex("^(?:不喜欢|喜欢|更喜欢|最喜欢|不爱吃|不爱喝|爱吃|爱喝|讨厌|不偏好|偏好|不习惯|习惯|常用|不使用|使用|不用|不希望|希望|不想要|想要|居住在|不住在|住在|来自|不是|是|从不|不会|会|工作于|就读于|每天|每周|年龄|生日|职业|戒|不吃|不喝|不再).+").matches(text)
+
+internal const val MEMORY_HISTORY_HEADING = "## 已更新 / 历史记录"
+
+internal data class MemorySupersedeResult(
+    val mergedContent: String,
+    val supersededLines: List<String> = emptyList(),
+)
+
+/**
+ * R3.3 / CR-017 (2A): Strip the "## 已更新 / 历史记录" section from Markdown before context
+ * injection or active-fact deduplication, so superseded/expired records never act as current truth.
+ */
+internal fun stripMemoryHistory(content: String): String {
+    val split = splitMemorySections(content)
+    return split.active.trimEnd()
+}
+
+/**
+ * R3.3 / CR-017 (2A): Conservative contradiction detection for short personal fact/preference lines.
+ * When incoming facts contradict an active short fact (e.g., "喜欢吃抹茶蛋糕" -> "不喜欢吃抹茶蛋糕" / "戒糖不吃抹茶蛋糕",
+ * or single-valued profile attribute updates like "住在上海" -> "住在北京"), moves the superseded active
+ * line into "## 已更新 / 历史记录" and appends the new fact into the active section.
+ * When no contradiction exists, delegates byte-for-byte to [appendMemoryFacts].
+ */
+internal fun supersedeConflictingMemory(
+    before: String,
+    incoming: String,
+    date: String,
+    reason: String = "偏好或事实更新",
+): MemorySupersedeResult {
+    if (before.isBlank() || incoming.isBlank()) {
+        return MemorySupersedeResult(appendMemoryFacts(before, incoming), emptyList())
+    }
+    val sections = splitMemorySections(before)
+    val incomingSignatures = extractIncomingFactSignatures(incoming)
+    if (incomingSignatures.isEmpty()) {
+        val mergedActive = appendMemoryFacts(sections.active, incoming)
+        return MemorySupersedeResult(rejoinMemorySections(mergedActive, sections.history, sections.newline), emptyList())
+    }
+    val activeBlocks = memoryBlocks(sections.active)
+    val removals = mutableListOf<IntRange>()
+    val superseded = mutableListOf<String>()
+    for (block in activeBlocks) {
+        if (block.fenced) continue
+        for (line in block.lines) {
+            val trimmed = line.body.trim()
+            if (trimmed.length !in 2..120 || trimmed.startsWith("#")) continue
+            val activeSigs = extractIncomingFactSignatures(trimmed)
+            if (activeSigs.isEmpty()) continue
+            if (activeSigs.any { activeSig -> incomingSignatures.any { incomingSig -> factsConflict(activeSig, incomingSig) } }) {
+                removals += (line.start until line.start + line.raw.length)
+                superseded += trimmed.removePrefix("- ").removePrefix("* ").removePrefix("+ ").trim()
+            }
+        }
+    }
+    if (superseded.isEmpty()) {
+        val mergedActive = appendMemoryFacts(sections.active, incoming)
+        return MemorySupersedeResult(rejoinMemorySections(mergedActive, sections.history, sections.newline), emptyList())
+    }
+    val cleanedActive = omitMemoryRanges(sections.active, removals).replace(Regex("(?:\r?\n){3,}"), "${sections.newline}${sections.newline}").trimEnd()
+    val updatedActive = appendMemoryFacts(cleanedActive, incoming)
+    val historyAddition = superseded.joinToString(sections.newline) { old ->
+        "- [已更新 $date] $old（原因：$reason）"
+    }
+    val updatedHistory = appendHistoryEntries(sections.history, historyAddition, sections.newline)
+    return MemorySupersedeResult(rejoinMemorySections(updatedActive, updatedHistory, sections.newline), superseded)
+}
+
+/**
+ * R3.6 / CR-017 (2A): Manual correction from the Memory Management card.
+ * Moves the matching active line(s) into "## 已更新 / 历史记录" and writes [newFact] into the active section.
+ */
+internal fun correctMemoryFact(
+    before: String,
+    oldText: String,
+    newFact: String,
+    date: String,
+    reason: String = "用户手工纠正",
+): String {
+    val cleanNew = newFact.trim()
+    require(cleanNew.isNotEmpty()) { "纠正后的新内容不能为空" }
+    val sections = splitMemorySections(before)
+    val (remainingActive, moved) = removeMatchingActiveLines(sections.active, oldText, sections.newline)
+    val updatedActive = appendMemoryFacts(remainingActive, cleanNew)
+    val movedText = if (moved.isNotEmpty()) moved else listOf(oldText.trim().lines().firstOrNull { it.isNotBlank() }.orEmpty()).filter { it.isNotBlank() }
+    val historyAddition = movedText.joinToString(sections.newline) { old ->
+        "- [已更新 $date] $old（原因：$reason）"
+    }
+    val updatedHistory = if (historyAddition.isNotBlank()) appendHistoryEntries(sections.history, historyAddition, sections.newline) else sections.history
+    return rejoinMemorySections(updatedActive, updatedHistory, sections.newline)
+}
+
+/**
+ * R3.6 / CR-017 (2A): Mark an active fact as expired/superseded without deleting its history trail.
+ */
+internal fun archiveMemoryFact(
+    before: String,
+    oldText: String,
+    date: String,
+    reason: String = "用户标记已过期",
+): String {
+    val sections = splitMemorySections(before)
+    val (remainingActive, moved) = removeMatchingActiveLines(sections.active, oldText, sections.newline)
+    val movedText = if (moved.isNotEmpty()) moved else listOf(oldText.trim().lines().firstOrNull { it.isNotBlank() }.orEmpty()).filter { it.isNotBlank() }
+    val historyAddition = movedText.joinToString(sections.newline) { old ->
+        "- [已过期 $date] $old（原因：$reason）"
+    }
+    val updatedHistory = if (historyAddition.isNotBlank()) appendHistoryEntries(sections.history, historyAddition, sections.newline) else sections.history
+    return rejoinMemorySections(remainingActive, updatedHistory, sections.newline)
+}
+
+private data class MemorySections(val active: String, val history: String, val newline: String)
+
+private fun splitMemorySections(content: String): MemorySections {
+    val newline = if (content.contains("\r\n")) "\r\n" else "\n"
+    val headingRegex = Regex("(?m)^##\\s*已更新\\s*/\\s*历史记录[ \\t]*\\r?$")
+    val match = headingRegex.find(content) ?: return MemorySections(content, "", newline)
+    val start = match.range.first
+    val afterHeading = content.substring(match.range.last + 1)
+    val nextHeading = Regex("(?m)^#{1,2}\\s+").find(afterHeading)
+    return if (nextHeading == null) {
+        MemorySections(content.substring(0, start), content.substring(start), newline)
+    } else {
+        val histEnd = match.range.last + 1 + nextHeading.range.first
+        val activeCombined = content.substring(0, start).trimEnd() + newline + newline + content.substring(histEnd).trimStart()
+        MemorySections(activeCombined, content.substring(start, histEnd), newline)
+    }
+}
+
+private fun appendHistoryEntries(existingHistory: String, entries: String, newline: String): String {
+    if (entries.isBlank()) return existingHistory
+    val trimmed = existingHistory.trimEnd()
+    return if (trimmed.isEmpty()) {
+        "$MEMORY_HISTORY_HEADING$newline$newline$entries$newline"
+    } else {
+        "$trimmed$newline$entries$newline"
+    }
+}
+
+private fun rejoinMemorySections(active: String, history: String, newline: String): String {
+    val h = history.trim()
+    if (h.isEmpty()) return active
+    val a = active.trimEnd()
+    return if (a.isEmpty()) "$h$newline" else "$a$newline$newline$h$newline"
+}
+
+private fun removeMatchingActiveLines(active: String, target: String, newline: String): Pair<String, List<String>> {
+    val targetKeys = target.lines()
+        .map { it.trim() }
+        .filter { it.isNotBlank() && !it.startsWith("#") }
+        .map { normalizeComparableFact(it) }
+        .filter { it.isNotBlank() }
+        .toSet()
+    if (targetKeys.isEmpty()) return active to emptyList()
+    val kept = mutableListOf<String>()
+    val moved = mutableListOf<String>()
+    active.replace("\r\n", "\n").lines().forEach { line ->
+        val trimmed = line.trim()
+        val key = normalizeComparableFact(trimmed)
+        if (trimmed.isNotEmpty() && !trimmed.startsWith("#") && key in targetKeys) {
+            moved += trimmed.removePrefix("- ").removePrefix("* ").removePrefix("+ ").trim()
+        } else {
+            kept += line
+        }
+    }
+    val rebuilt = kept.joinToString(newline).replace(Regex("(?:\r?\n){3,}"), "$newline$newline").trimEnd()
+    return (if (rebuilt.isEmpty()) "" else rebuilt + newline) to moved
+}
+
+private fun normalizeComparableFact(raw: String): String =
+    raw.trim()
+        .removePrefix("- ").removePrefix("* ").removePrefix("+ ").trim()
+        .replace(Regex("^(用户|本人|我)[ \\t]*"), "")
+        .trimEnd('.', '。', '!', '！')
+
+private data class FactSignature(
+    val polarity: Int, // +1 positive, -1 negative, 0 attribute-value
+    val group: String, // "pref", "consume", "use", "live", "work", "job", "name", "birthday"
+    val target: String,
+)
+
+private fun extractIncomingFactSignatures(incoming: String): List<FactSignature> =
+    incoming.replace("\r\n", "\n").lines()
+        .flatMap { it.split(Regex("[，,；;]")) }
+        .mapNotNull { parseFactSignature(it) }
+
+private fun parseFactSignature(rawLine: String): FactSignature? {
+    val base = rawLine.trim()
+        .removePrefix("- ").removePrefix("* ").removePrefix("+ ").trim()
+        .replace(Regex("^(?:用户|本人|我)[ \\t]*"), "")
+        .replace(Regex("^(?:现在|目前|已经|以后|最近|重新|又|改回|其实|本来)[ \\t]*"), "")
+        .trimEnd('.', '。', '!', '！', '了')
+    if (base.length < 2 || base.length > 80) return null
+    val withoutReason = base.replace(Regex("^(?:戒糖|戒酒|戒咖啡|减脂|减肥|过敏)了?[，,\\s]*"), "").trim()
+    val clean = if (withoutReason.length >= 3) withoutReason else base
+    val negPref = Regex("^(?:不喜欢吃|不喜欢喝|不喜欢|不爱吃|不爱喝|不爱|讨厌|不偏好|不再喜欢吃|不再喜欢喝|不再喜欢|不再吃|不再喝|已经不吃|已经不喝|不吃|不喝|戒掉|戒了|戒)(.+)$").matchEntire(clean)
+    if (negPref != null) {
+        val target = normalizeTarget(negPref.groupValues[1])
+        if (target.length >= 2) return FactSignature(-1, "pref", target)
+    }
+    val posPref = Regex("^(?:最喜欢吃|最喜欢喝|更喜欢吃|更喜欢喝|喜欢吃|喜欢喝|爱吃|爱喝|恢复吃|恢复喝|开始吃|开始喝|最喜欢|更喜欢|喜欢|偏好|爱)(.+)$").matchEntire(clean)
+    if (posPref != null) {
+        val target = normalizeTarget(posPref.groupValues[1])
+        if (target.length >= 2) return FactSignature(1, "pref", target)
+    }
+    val negUse = Regex("^(?:不使用|不用|不再使用|不再用|不习惯用|不习惯)(.+)$").matchEntire(clean)
+    if (negUse != null) {
+        val target = normalizeTarget(negUse.groupValues[1])
+        if (target.length >= 2) return FactSignature(-1, "use", target)
+    }
+    val posUse = Regex("^(?:习惯用|习惯使用|习惯|常用|使用)(.+)$").matchEntire(clean)
+    if (posUse != null) {
+        val target = normalizeTarget(posUse.groupValues[1])
+        if (target.length >= 2) return FactSignature(1, "use", target)
+    }
+    val live = Regex("^(?:居住在|住在|定居在|搬到|搬去了)(.+)$").matchEntire(clean)
+    if (live != null) {
+        val target = normalizeTarget(live.groupValues[1])
+        if (target.length >= 2) return FactSignature(0, "live", target)
+    }
+    val work = Regex("^(?:工作于|就职于|在(.{2,20})工作)(.*)$").matchEntire(clean)
+    if (work != null) {
+        val target = normalizeTarget(work.groupValues[1].ifBlank { work.groupValues[2] })
+        if (target.length >= 2) return FactSignature(0, "work", target)
+    }
+    val job = Regex("^(?:职业是|是一名|是一位)(.+)$").matchEntire(clean)
+    if (job != null) {
+        val target = normalizeTarget(job.groupValues[1])
+        if (target.length >= 2) return FactSignature(0, "job", target)
+    }
+    return null
+}
+
+private fun normalizeTarget(raw: String): String =
+    raw.trim()
+        .removePrefix("吃").removePrefix("喝").removePrefix("用")
+        .trimEnd('了', '的', '呢', '吧', '呀', '。', '！', '!', '.')
+        .trim()
+
+private fun factsConflict(active: FactSignature, incoming: FactSignature): Boolean {
+    if (active.group != incoming.group) return false
+    return when (active.group) {
+        "pref", "use" -> active.polarity != 0 && incoming.polarity != 0 &&
+            active.polarity != incoming.polarity &&
+            (active.target == incoming.target ||
+                (minOf(active.target.length, incoming.target.length) >= 2 &&
+                    (active.target.contains(incoming.target) || incoming.target.contains(active.target))))
+        "live", "work", "job" -> active.target != incoming.target
+        else -> false
+    }
+}
+

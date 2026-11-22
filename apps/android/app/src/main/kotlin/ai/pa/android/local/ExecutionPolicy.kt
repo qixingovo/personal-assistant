@@ -53,7 +53,8 @@ internal object ExecutionPolicy {
     }
 
     fun memoryReply(receipts: List<String>): String = when {
-        receipts.any { it.startsWith("记忆已保存：") } -> "这条内容已写入资料，可在今日页撤销。"
+        receipts.any { it.startsWith("记忆已更新：") } -> "已更新你的资料，旧记录已移入「已更新 / 历史记录」，不再作为当前事实。"
+        receipts.any { it.startsWith("记忆已保存：") } -> "这条内容已写入资料，可在资料 → 记忆管理查看或撤销。"
         receipts.any { it.startsWith("记忆待确认：") } -> "这条内容先放在待确认中，确认后才会写入资料。"
         receipts.any { it.startsWith("资料已包含") } -> "资料里已有这条内容，这次没有重复追加。"
         else -> "你想让我记住哪条具体信息？"
