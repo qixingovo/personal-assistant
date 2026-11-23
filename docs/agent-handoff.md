@@ -30,9 +30,9 @@
 
 - 项目目录：`C:\Users\Lenovo\Desktop\personal agent`。
 - 当前分支：`fix/task-continuation-reliability`。
-- 已核对 HEAD：`a05b28a`（已推送至 `origin/fix/task-continuation-reliability`，保存 `0.5.24` G1 检查点与 `CR-017` 立项）。
-- 最新普通版：0.5.28，versionCode 34，包名 `ai.pa.android.cowork`（R3 / G3 已通过用户真机验收；在 0.5.27 方案 A 记忆管理基础上移除资料页卡片冗余文件大小，并将今日页「早晚报 · 内容偏好」改为默认收起、点击展开）。
-- 当前工作区有 `0.5.25`～`0.5.28` 未提交源码/测试/文档改动与 `trials/` 新建日志/APK 产物，尚未提交到 Git。
+- 已核对 HEAD：`5608b0b`（已推送至 `origin/fix/task-continuation-reliability`，保存 `0.5.28` G3 检查点与 `CR-018` R4 立项；`main` 未动）。
+- 最新普通版：0.5.36，versionCode 42，包名 `ai.pa.android.cowork`（包含应用外系统悬浮提醒卡片 `SYSTEM_ALERT_WINDOW`、`VIBRATE` 权限、`AlarmManager.setAlarmClock` 准点唤醒、待办横幅渠道直达与 5 秒切桌面测试；模拟器 5 类 14 项回归与桌面外部弹窗实拍通过，**真机 G4 已于 2026-11-23 由用户口头确认通过**）。
+- 当前工作区有 `0.5.29`～`0.5.36` 未提交源码/测试/文档改动与 `trials/` 新建日志/APK 产物，尚未提交到 Git。
 - 用户尚未要求 commit 或 push。保留当前改动，避免 reset、clean 或用旧版本覆盖。
 - 优先在同一个目录、同一个分支接手。新 worktree 默认不会携带这里的未提交修改和未跟踪文件。
 - APK 和运行证据位于 `trials`，部分受忽略规则排除。分支存在不等于这些产物已随 Git 保存。
@@ -54,7 +54,7 @@
 
 ## 当前定位与下一步
 
-当前主阶段转入 **R4（待办、系统提醒与周期执行）**。最新记录为 LOG-084：2026-11-22 用户口头确认 R3 全部 4 项真机通过（**G3 通过**），`0.5.28`（`versionCode 34`）补齐两项界面微调（去文件大小、早晚报默认收起）；下一步可先备份 `R3 / 0.5.28` 检查点并启动 R4 需求澄清（R2 继续暂停待服务器备案完成）。
+当前主阶段 **R4（待办、系统提醒与周期执行）已完成**。最新记录为 LOG-094：2026-11-23 用户口头确认 `0.5.36` 本轮真机功能测试全部成功，**G4 验收通过**；主路线已升级至 `1.38`。下一步先在用户明确要求后提交 0.5.36 / G4 Git 检查点，再按 Q0 澄清 R5 图片、文件理解与真实工具范围；未开始 R5 实现，R2 继续暂停待服务器备案完成。
 
 ### 用户已经验证的部分
 
@@ -100,17 +100,17 @@
 - `CloudTransportDiagnosticsTest.kt`：付款要求、请求限制、服务不可用和正文超时。
 - `DeepSeekPolicyTest.kt`：厂商参数只作用于已限定的官方来源和模型。
 
-最近组合运行：Android 17 高屏模拟器（`Medium_Phone_API_37.0`，1080×2400 / 420dpi，`emulator-5556`）通过 30 类 175 项 UI 与基线组合回归（[0.5.25 回归输出](../trials/r86-ui-0525.txt)，145.284s）、`OfflineAssistantTest#testLocalStoreSelfTest`（`OK (1 test)`，23.724s）、[6 项任务继续合成测试](../trials/r86-task-continuation-0525.txt)（34.742s，端口 9919 合成服务）及[6 项记忆纠错合成测试](../trials/r3-memory-correction-0525.txt)（56.728s，端口 9920 合成服务），共 188 项全部通过。这是模拟器与合成数据/合成模型结果，不覆盖真机实测与真实模型 G3 验收，也不覆盖独立恢复验收包。
+最近组合运行：Android 17 高屏模拟器（`Medium_Phone_API_37.0`，1080×2400 / 420dpi，`emulator-5556`）通过 32 类 184 项 UI 与 R4/基线组合回归（[0.5.29 回归输出](../trials/r86-ui-0529.txt)，118.896s）、`OfflineAssistantTest#testLocalStoreSelfTest`（`OK (1 test)`，7.784s）、[6 项任务继续合成测试](../trials/r86-task-continuation-0529.txt)（28.959s，端口 9919 合成服务）及[6 项记忆纠错合成测试](../trials/r3-memory-correction-0529.txt)（49.337s，端口 9920 合成服务），共 197 项全部通过。这是模拟器与合成数据/合成模型结果，不覆盖真机 G4 验收（含系统通知、息屏唤醒与国产机后台策略），也不覆盖独立恢复验收包。
 
 相关说明：[R1 验收](r1-acceptance.md)、[任务继续可靠性](r1-task-reliability.md)、[0.5.21 独立验收报告](r86-independent-acceptance.md)、[对话 UI 重设计交接说明](dialog-ui-redesign-handoff.md)、[实机验证交接说明](real-device-verification-handoff.md)。其中早期版本与统计保留为历史，不当作最新完成状态。
 
-最新[普通版 APK](../trials/personal-assistant-0.5.28-debug.apk)（23,840,608 字节）SHA-256：
+最新[普通版 APK](../trials/personal-assistant-0.5.36-debug.apk)（24,004,860 字节）SHA-256：
 
 ```text
-842EDDDECC544B937F9D3E4D7DD96227C2482C5E001468E4BFDF32608403B717
+ACD275CC2A9F4F92E32B4806CE946599EA2FB8EBA33A02DB4C5FC9A6A3184F4B
 ```
 
-包名 `ai.pa.android.cowork`，versionCode 34。覆盖安装，保留用户数据。遇到签名冲突先核对签名，避免卸载丢数据。
+包名 `ai.pa.android.cowork`，versionCode 42，真机 G4 已通过。后续安装仍优先覆盖并保留用户数据；遇到签名冲突先核对签名，避免卸载丢数据。
 
 ## 备份与恢复的暂停安排
 
@@ -181,7 +181,47 @@ ai.pa.android.cowork.test/ai.pa.android.local.R1TestRunner
 
 ### 交回记录
 
-2026-11-22 完成 `0.5.24` 检查点备份（`a05b28a`）并实施 CR-017 / R3（1A / 2A / 3A，`LOG-081`），交付 `0.5.25`（`versionCode 31`），待真机覆盖安装完成 **G3 验收**。
+2026-11-23 用户口头确认 `0.5.36` 本轮真机功能测试全部成功，**R4 / G4 验收通过并完成收口**；主路线升级至 `1.38`，新增 `LOG-094`。
+
+1. **确认范围与证据边界**：覆盖应用外悬浮提醒、待办通知与快捷操作、后台/锁屏/重启恢复、定时任务、早晚报及安静时段。本次为用户口头确认，未附逐项截图、设备日志或新的自动测试输出；未修改应用源码、未重新构建 APK、未代用户复测。
+2. **Git 与产物**：分支仍为 `fix/task-continuation-reliability`，HEAD 仍为 `5608b0b`；保留原有 `0.5.29`～`0.5.36` 未提交源码、测试、文档及 `trials/` 产物，本轮仅新增文档状态修改，未 commit / push。最新 APK 仍为 `trials/personal-assistant-0.5.36-debug.apk`，SHA-256 `ACD275CC2A9F4F92E32B4806CE946599EA2FB8EBA33A02DB4C5FC9A6A3184F4B`。
+3. **下一步**：建议经用户明确要求后提交 0.5.36 / G4 Git 检查点，再按 Q0 澄清 R5 图片、文件理解与真实工具范围；未开始 R5 实现。R2 云备份及恢复追加开发继续暂停，待服务器备案完成后重启。
+
+---
+
+#### 历史交回记录（0.5.29～0.5.36，2026-11-22）
+
+2026-11-22 完成 `0.5.28`（G3 通过）GitHub 检查点备份（`5608b0b`）并实施 CR-018 / R4（1A / 2A 含早晚报总开关 / 3A，`LOG-086`），交付 `0.5.29`（`versionCode 35`），后续迭代至 `0.5.36`；其真机 G4 结果见上方 2026-11-23 记录。
+
+1. **Git 与工作区状态**：
+   - 分支：`fix/task-continuation-reliability`，HEAD：`5608b0b`（已推送 `origin/fix/task-continuation-reliability`，`main` 未动）；`0.5.29` 源码、测试、文档与 `trials/` 产物留在工作区未提交。
+   - `0.5.29` 本轮新增/修改文件：
+     - `apps/android/app/build.gradle.kts`（升至 `versionCode = 35`, `versionName = "0.5.29"`）
+     - `apps/android/app/src/main/AndroidManifest.xml`（增加 `POST_NOTIFICATIONS`、`RECEIVE_BOOT_COMPLETED`、`SCHEDULE_EXACT_ALARM`，`MainActivity` 设 `singleTop`，注册 3 个广播接收器）
+     - `apps/android/app/src/main/kotlin/ai/pa/android/local/ReminderEngine.kt`（新增：待办到期/提前量/延后解析、定时任务与早晚报下一次触发推算、安静时段顺延、按分钟 `dedupKey`）
+     - `apps/android/app/src/main/kotlin/ai/pa/android/local/ReminderSettings.kt`（新增：`reminder_settings` 偏好存储，含早晚报总开关/自动执行开关、安静时段、待办延后、200 条去重环与 40 条触发日志）
+     - `apps/android/app/src/main/kotlin/ai/pa/android/local/LocalReminderScheduler.kt`（新增：`AlarmManager` 与 `NotificationManagerCompat` 协调器、真实权限与电池优化检查、测试通知、待办「完成 / 延后 15 分钟」通知、定时/早晚报深链通知）
+     - `apps/android/app/src/main/kotlin/ai/pa/android/local/ReminderReceivers.kt`（新增：`ReminderAlarmReceiver`、`ReminderActionReceiver`、`ReminderBootReceiver`）
+     - `apps/android/app/src/main/kotlin/ai/pa/android/MainActivity.kt`、`StateValidator.kt`、`LocalStore.kt`、`ChatEventPresentation.kt`、`LocalRuntime.kt`、`LocalViewModel.kt`、`BriefingPreferenceSummary.kt`、`BriefingPreferences.kt`、`SettingsHome.kt`、`LocalApp.kt`
+     - `apps/android/app/src/androidTest/kotlin/ai/pa/android/local/ReminderEngineTest.kt`（新增 4 项）、`ReminderScheduleStoreTest.kt`（新增 3 项）、`SchedulePlanTest.kt`、`UiVisualCaptureTest.kt`
+     - `docs/project-roadmap.md`（升至 `1.30` 并追加 `LOG-086`）、`docs/agent-handoff.md`、`docs/real-device-verification-handoff.md`
+
+2. **0.5.29 构建、测试与产物（Android 17 `Medium_Phone_API_37.0`，1080×2400 / 420dpi，`emulator-5556`）**：
+   - 32 类 184 项 UI 与 R4/基线组合回归：`OK (184 tests)`（118.896s），原始日志：[trials/r86-ui-0529.txt](../trials/r86-ui-0529.txt)。
+   - `OfflineAssistantTest#testLocalStoreSelfTest`：`OK (1 test)`（7.784s）。
+   - 6 项任务继续合成测试（9919 端口 `r1-task-fixture.py`）：`OK (6 tests)`（28.959s），原始日志：[trials/r86-task-continuation-0529.txt](../trials/r86-task-continuation-0529.txt)。
+   - 6 项记忆纠错合成测试（9920 端口 `r1-memory-fixture.py`）：`OK (6 tests)`（49.337s），原始日志：[trials/r3-memory-correction-0529.txt](../trials/r3-memory-correction-0529.txt)。
+   - APK 路径：`trials/personal-assistant-0.5.29-debug.apk`（`24,958,134` 字节，SHA-256 `5FDF834872BDA822C891006D2F5410D14F9BFD18956F9216FB52113337204F1F`）。
+
+3. **后台进程与未决事项**：
+   - 9919 与 9920 合成服务及临时模拟器 `emulator-5556` 均已关闭，无残留后台服务。
+   - **未完成 / 待验证**：真机覆盖安装 `0.5.29` 完成 R4 / G4 实测（权限与测试通知、待办到期通知与快捷操作、定时任务本地提醒 vs 可选自动执行、早晚报功能独立总开关、安静时段顺延）；R2 继续暂停待服务器备案完成。
+
+---
+
+#### 历史交回记录（0.5.25～0.5.28，2026-11-22）
+
+2026-11-22 完成 `0.5.24` 检查点备份（`a05b28a`）并实施 CR-017 / R3（1A / 2A / 3A，`LOG-081`），交付 `0.5.25`（`versionCode 31`），经 `0.5.26`/`0.5.27`/`0.5.28` 迭代后通过真机 **G3 验收**并提交备份 `5608b0b`。
 
 1. **Git 与工作区状态**：
    - 分支：`fix/task-continuation-reliability`，HEAD：`a05b28a`（已推送 `origin/fix/task-continuation-reliability`）；`0.5.25` 源码、测试、文档与 `trials/` 产物留在工作区未提交。

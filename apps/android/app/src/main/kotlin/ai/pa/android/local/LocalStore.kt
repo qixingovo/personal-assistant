@@ -160,14 +160,16 @@ class LocalStore private constructor(private val root: File, private val isolate
         } }
     }
 
-    /** Persists a scheduled-task draft locally; automatic trigger/notification lands in R4. */
+    /** Persists a scheduled task locally; chat-created schedules start as draft until enabled. */
     fun createSchedule(
         title: String, schedule: String, prompt: String, domain: String,
-        source: String = "user", operationId: String = ""
+        source: String = "user", operationId: String = "",
+        status: String = "draft", autoExecute: Boolean = false,
     ): String = synchronized(lock) {
         require(title.isNotBlank() && schedule.isNotBlank() && prompt.isNotBlank()) { "Schedule title, cadence, and prompt are required" }
         require(!title.contains('\n') && !title.contains('\r') && !schedule.contains('\n') && !schedule.contains('\r')) { "Schedule title and cadence must be single line" }
         require(domain in contextDomains) { "Invalid schedule domain: $domain" }
+        require(status in setOf("draft", "active", "paused")) { "Invalid schedule status: $status" }
         val state = settleTransaction()
         val existingList = state["schedules"] as? JsonArray ?: JsonArray(emptyList())
         if (source.isNotEmpty() && operationId.isNotEmpty()) {
@@ -181,12 +183,69 @@ class LocalStore private constructor(private val root: File, private val isolate
         val id = newId()
         val entry = buildJsonObject {
             put("id", id); put("title", title); put("schedule", schedule); put("prompt", prompt)
-            put("domain", domain); put("status", "draft"); put("source", source); put("operation_id", operationId)
+            put("domain", domain); put("status", status); put("source", source); put("operation_id", operationId)
+            put("auto_execute", if (autoExecute) "true" else "false")
             put("input_title", title); put("input_schedule", schedule); put("input_prompt", prompt); put("input_domain", domain)
             put("created_at", now())
         }
         writeState(state.with("schedules", JsonArray(existingList + entry)))
         id
+    }
+
+    fun updateSchedule(
+        id: String,
+        status: String? = null,
+        autoExecute: Boolean? = null,
+        schedule: String? = null,
+        prompt: String? = null,
+    ): Unit = synchronized(lock) {
+        if (status != null) require(status in setOf("draft", "active", "paused")) { "Invalid schedule status: $status" }
+        if (schedule != null) require(schedule.isNotBlank() && !schedule.contains('\n') && !schedule.contains('\r')) { "Schedule cadence must be single line" }
+        if (prompt != null) require(prompt.isNotBlank()) { "Schedule prompt is required" }
+        changeState { state ->
+            val current = state["schedules"] as? JsonArray ?: throw StoreException("NOT_FOUND", "Schedule not found: $id")
+            var found = false
+            val updated = current.map { item ->
+                val obj = item.jsonObject
+                if (obj.text("id") != id) item else {
+                    found = true
+                    var next = obj
+                    if (status != null) next = next.with("status", JsonPrimitive(status))
+                    if (autoExecute != null) next = next.with("auto_execute", JsonPrimitive(if (autoExecute) "true" else "false"))
+                    if (schedule != null) next = next.with("schedule", JsonPrimitive(schedule.trim()))
+                    if (prompt != null) next = next.with("prompt", JsonPrimitive(prompt.trim()))
+                    next
+                }
+            }
+            if (!found) throw StoreException("NOT_FOUND", "Schedule not found: $id")
+            state.with("schedules", JsonArray(updated))
+        }
+    }
+
+    fun recordScheduleTrigger(
+        id: String,
+        triggeredAt: String,
+        outcome: String,
+        resultPreview: String = "",
+    ): Unit = synchronized(lock) {
+        changeState { state ->
+            val current = state["schedules"] as? JsonArray ?: return@changeState state
+            var found = false
+            val updated = current.map { item ->
+                val obj = item.jsonObject
+                if (obj.text("id") != id) item else {
+                    found = true
+                    var next = obj
+                        .with("last_triggered_at", JsonPrimitive(triggeredAt.take(64)))
+                        .with("last_outcome", JsonPrimitive(outcome.take(200)))
+                    if (resultPreview.isNotBlank()) {
+                        next = next.with("last_result_preview", JsonPrimitive(resultPreview.take(400)))
+                    }
+                    next
+                }
+            }
+            if (!found) state else state.with("schedules", JsonArray(updated))
+        }
     }
 
     fun deleteSchedule(id: String): Unit = synchronized(lock) {

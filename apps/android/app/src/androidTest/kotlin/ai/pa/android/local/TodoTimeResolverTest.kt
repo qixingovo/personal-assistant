@@ -26,6 +26,30 @@ class TodoTimeResolverTest : InstrumentationTestCase() {
         assertEquals("2030-01-01", TodoTimeResolver.resolve("2030-01-01", fixedNow))
         assertEquals("2026-11-25 18:45", TodoTimeResolver.resolve("2026/11/25 18:45", fixedNow))
         assertEquals("2026-11-22 09:30", TodoTimeResolver.resolve("tomorrow 9:30am", fixedNow))
+        // Relative countdown durations (0.5.30)
+        assertEquals("2026-11-21 10:02", TodoTimeResolver.resolve("两分钟后", fixedNow))
+        assertEquals("2026-11-21 10:02", TodoTimeResolver.resolve("2分钟后", fixedNow))
+        assertEquals("2026-11-21 10:15", TodoTimeResolver.resolve("十五分钟后", fixedNow))
+        assertEquals("2026-11-21 10:30", TodoTimeResolver.resolve("半小时后", fixedNow))
+        assertEquals("2026-11-21 11:30", TodoTimeResolver.resolve("1个半小时后", fixedNow))
+        assertEquals("2026-11-21 11:30", TodoTimeResolver.resolve("1小时30分钟后", fixedNow))
+        assertEquals("2026-11-24 09:00", TodoTimeResolver.resolve("三天后上午9点", fixedNow))
+        assertEquals("2026-11-21 10:05", TodoTimeResolver.resolve("in 5 minutes", fixedNow))
+        assertEquals("2026-11-21 10:32", TodoTimeResolver.resolve("32分钟之后", fixedNow))
+        assertEquals("32分钟之后", TodoTimeResolver.extractRelativeDurationSpan("32分钟之后要打cold forces，记得提醒我。"))
+        assertEquals("两分钟后", TodoTimeResolver.extractRelativeDurationSpan("帮我在两分钟后提醒喝水"))
+        assertEquals("一分钟后", TodoTimeResolver.extractTimeSpan("一分钟后提醒我回寝室", fixedNow))
+        assertEquals("一个小时之后", TodoTimeResolver.extractTimeSpan("一个小时之后记得提醒我买牙杯牙刷毛巾", fixedNow))
+        assertEquals("明天上午9点", TodoTimeResolver.extractTimeSpan("明天上午9点提醒我开会", fixedNow))
+        assertEquals("今晚8点半", TodoTimeResolver.extractTimeSpan("提醒我今晚8点半吃药", fixedNow))
+        assertEquals("三天后上午9点", TodoTimeResolver.extractTimeSpan("三天后上午9点提醒我体检", fixedNow))
+        assertTrue(TodoTimeResolver.isRelativeDuration("两分钟后"))
+        assertTrue(TodoTimeResolver.isRelativeDuration("半小时后"))
+        assertFalse(TodoTimeResolver.isRelativeDuration("明天上午 9 点"))
+        assertEquals(
+            "2026-11-21 10:00（星期六，时区：Asia/Shanghai UTC+08:00）",
+            TodoTimeResolver.formatDeviceTimeContext(fixedNow),
+        )
     }
 
     fun testVagueAndInvalidTimesNeverGuess() {

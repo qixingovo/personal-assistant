@@ -4,15 +4,15 @@
 
 | 项目 | 当前值 |
 |---|---|
-| 路线版本 | 1.29 |
+| 路线版本 | 1.38 |
 | 建立日期 | 2026-11-17，上海时区 |
-| 当前产品基线 | 安卓个人助理 0.5.28（versionCode 34）真机测试包，R3 核心链路（记忆管理方案 A、矛盾偏好替换入历史区且不再注入、跨领域召回与归档不召回）已通过用户真机验收（G3 通过），并补齐资料页去文件大小与今日页早晚报默认收起微调 |
-| 当前阶段 | R4：待办、系统提醒与周期执行（G3 已通过，CR-018 已确认：1A / 2A 含早晚报开关 / 3A；R2 继续暂停待服务器备案完成） |
-| 当前工作项 | R4 启动实施中（CR-018 / LOG-085）：已完成 `0.5.28`（G3 通过）GitHub 检查点备份与 R4 需求确认，开始实施本地系统通知、快捷操作与重启恢复、定时任务/早晚报可开关提醒及可选自动执行、安静时段与提醒去重 |
-| 最近通过的关口 | G3：可追溯记忆与个人资料库验收通过（2026-11-22 用户口头确认 0.5.26/0.5.27 真机第 1～4 项及方案 A 记忆管理全部通过，未附截图/日志；叠加 0.5.27 模拟器 177+1+6 项与 0.5.28 模拟器 14 项 UI 回归） |
-| 下一关口 | G4：待办、系统提醒与周期执行验收（R2 按 CR-014/CR-016 继续暂停，待服务器备案完成后补齐） |
+| 当前产品基线 | 安卓个人助理 0.5.36（versionCode 42）真机验收版，包含应用外系统级悬浮提醒弹窗（`SYSTEM_ALERT_WINDOW` / `TYPE_APPLICATION_OVERLAY`）、`VIBRATE` 权限、`AlarmManager.setAlarmClock` 准点唤醒、待办横幅渠道直达与「5秒后测试（切桌面）」 |
+| 当前阶段 | R4：待办、系统提醒与周期执行已完成（CR-018：1A / 2A 含早晚报开关 / 3A；2026-11-23 用户口头确认真机 G4 通过）；R2 继续暂停待服务器备案完成 |
+| 当前工作项 | R4-0.5.36 收口（LOG-094）：真机 G4 验收通过，主路线与交接文档已同步；下一步先保留 0.5.36 检查点，再按 Q0 逐项澄清 R5 图片、文件理解与真实工具范围，尚未开始 R5 实现 |
+| 最近通过的关口 | G4：待办、系统提醒与周期执行真机验收通过（2026-11-23 用户口头确认 0.5.36 本轮所列测试全部成功，未附逐项截图/日志；覆盖应用外悬浮提醒、待办通知与快捷操作、后台/锁屏/重启恢复、定时任务、早晚报及安静时段） |
+| 下一关口 | G5：图片、文件理解与真实工具验收；进入实施前先澄清格式、附件来源、视觉模型与工具优先级（R2 按 CR-014/CR-016 继续暂停） |
 | 当前外部依赖 | 云服务器备案（R2 云备份依赖，用户备案完成后通知重启） |
-| 真机验证 | 2026-11-22 用户口头确认 R3 全部 4 项真机验证通过（G3 通过）；0.5.28 两项界面微调已通过模拟器 14 项 UI 回归；R4 真机 G4 验收待实施后进行 |
+| 真机验证 | G1、G3、G4 已通过；G4 为 2026-11-23 用户口头确认，未附逐项截图/日志；G2/R2 保持暂停，不把模拟器结果或文档同步表述为新增自动测试 |
 | 需求关口 | Q0 常设；RQ-04～RQ-06（1A/2A/3B）、CR-016、CR-017（R3：1A/2A/3A）与 CR-018（R4：1A/2A 含早晚报开关/3A）已确认 |
 | 执行约束 | 每次推进、恢复工作或改变路线，先回到本文定位 |
 
@@ -164,8 +164,8 @@ Q0 是贯穿全程的常设关口，不替代 R0～R9。
 | R0 | 本地优先骨架与安卓基础交付 | 无 | 基础交付完成，范围已限定 |
 | R1 | 真实模型闭环与可靠性 | R0、Q0 对应需求明确 | 已通过 G1（0.5.24 真机用户口头确认 + 模拟器 175 项回归） |
 | R2 | 数据恢复与长期保存 | R1 风险检查；服务器备案完成（CR-014 / CR-016） | 暂停跳过（保留本地备份与只读预览，待备案后补齐） |
-| R3 | 可追溯的记忆与个人资料库 | G1（R2 按 CR-016 暂跳） | **当前阶段**（启动前 Q0 澄清） |
-| R4 | 待办、系统提醒与周期执行 | R3 来源机制（R2 按 CR-016 暂跳） | 待开始 |
+| R3 | 可追溯的记忆与个人资料库 | G1（R2 按 CR-016 暂跳） | 已通过 G3（0.5.26～0.5.28，已备份 `5608b0b`） |
+| R4 | 待办、系统提醒与周期执行 | R3 来源机制（R2 按 CR-016 暂跳） | **当前阶段**（0.5.29 已交付，待真机 G4 验收） |
 | R5 | 图片、文件理解与真实工具 | G1 | 待开始 |
 | R6 | 专业任务与可选电脑工作台 | G1，复用 R3/R5 成果 | 待开始 |
 | R7 | 日历、手机信号与微信连接 | G3、G4，逐连接器推进 | 待开始 |
@@ -478,6 +478,8 @@ Markdown 仍是可见事实来源，索引可重建。
 | CR-014 | 1.13 | 保留现有本地备份，暂停本轮追加开发和真机验收；备案完成后再接入云备份 | 用户明确要求备案成功后放云服务器，目前先保持现状 |
 | CR-015 | 1.14 | 交接另一 agent 优先做 R8.6 原生前端美化；沿用 Today 布局方向、五底栏与业务语义，R1 未决验收保留 | 用户要求把前端美化任务加入原交接提示词；具体色板与组件方案由接手方提出 |
 | CR-016 | 1.21 | 调整推进顺序为 `R1 → R3 → R4…`，跳过暂停 R2（待用户通知服务器备案完成后重启，保留本地备份）；确认工作任务采用更高输出上限、待办同时保存原文与推算绝对日期（3B）、以及在 R4 通知之前先支持主对话直接创建定时任务记录并展示时钟角标（4B） | 用户明确回复“跳过r2，后续备案完成了我和你说，先记下，1A，2增加上限/太长的设为工作任务有额外上限，3哪个合适就选哪个，4B” |
+| CR-017 | 1.25 | 确认 R3 方案：资料页首区统一「记忆管理」入口与三栏边界透明化（1A）、矛盾记忆移入底部历史区且严格排除模型注入（2A）、本地零费用可解释检索与主对话受控跨领域召回（3A） | 用户明确回复“先备份再做 R3：1A 2A 3A”及方案 A 确认 |
+| CR-018 | 1.29 | 确认 R4 方案：待办到期本地系统通知/完成与延后 15 分钟快捷按钮/重启与时区恢复（1A）、定时任务与早晚报到点本地提醒 + **早晚报独立总开关** + 可选自动调用模型执行（2A）、安静时段自动顺延与按分钟去重（3A） | 用户明确回复“提交github，1A2A(早晚报功能可以选择开关)3A” |
 
 CR-003 影响：更新 RQ-04～RQ-06 及 G1 验收行为。
 R1 先处理三合一输入、状态和写入一致性，R3 补全记忆生命周期，R4 完成通知执行。
@@ -1153,6 +1155,121 @@ CR-002 影响：增加需求关口，保留 R0～R9 编号与顺序。
 - **当前定位**：按用户明确指示先提交并推送 `0.5.28`（G3 通过）检查点至 GitHub，并登记 `CR-018`（1A / 2A 含早晚报开关 / 3A）正式启动 **R4：待办、系统提醒与周期执行**。
 - **备份范围**：在分支 `fix/task-continuation-reliability` 提交 `0.5.25`～`0.5.28` 全部源码、测试、文档与回归日志（`trials/r86-ui-0525.txt`、`trials/r86-task-continuation-0525.txt`、`trials/r3-memory-correction-0525.txt`、`trials/r86-ui-0527.txt`），推送至 `origin/fix/task-continuation-reliability`（保持 `main` 不变；排除凭据、本地配置与二进制 APK）。
 - **下一步**：实施 R4（`0.5.29`）——待办截止/提前量提醒计算与去重、Android 本地通知通道与快捷操作（完成/延后 15 分钟）、重启恢复、定时任务启用/暂停与可选自动执行、早晚报功能总开关与分时段触发、安静时段配置与权限/省电状态透明提示。
+
+### LOG-086：R4（CR-018：1A / 2A 含早晚报开关 / 3A）实施完成，交付 0.5.29 待真机 G4 验收
+
+- **当前定位**：路线升级为 `1.30`；已完成 `0.5.28`（G3 通过）GitHub 检查点备份（commit `5608b0b`，已推送 `origin/fix/task-continuation-reliability`，`main` 未动），并交付 R4 测试包 `0.5.29`（`versionCode = 35`，未提交 Git），等待真机 **G4 验收**。
+- **核心改动（CR-018）**：
+  1. **1A 待办到期本地系统通知、快捷操作与重启恢复**：新增 [ReminderEngine.kt](../apps/android/app/src/main/kotlin/ai/pa/android/local/ReminderEngine.kt)、[ReminderSettings.kt](../apps/android/app/src/main/kotlin/ai/pa/android/local/ReminderSettings.kt)、[LocalReminderScheduler.kt](../apps/android/app/src/main/kotlin/ai/pa/android/local/LocalReminderScheduler.kt)、[ReminderReceivers.kt](../apps/android/app/src/main/kotlin/ai/pa/android/local/ReminderReceivers.kt)，接入 `AlarmManager` + `NotificationManagerCompat` 提醒；通知支持「完成」与「延后 15 分钟」快捷按钮、点击直达对应页面（`MainActivity` `singleTop` + `onNewIntent` 深链）、以及重启/更新/时区与系统时间变更自动重排（`BOOT_COMPLETED` / `MY_PACKAGE_REPLACED` / `TIME_SET` / `TIMEZONE_CHANGED`）。设置页与今日页诚实展示通知权限、精确闹钟与电池优化状态并提供系统设置直达与「发送测试通知」。
+  2. **2A 定时任务 + 早晚报独立总开关 + 可选自动调用模型**：扩展 [StateValidator.kt](../apps/android/app/src/main/kotlin/ai/pa/android/local/StateValidator.kt) 与 [LocalStore.kt](../apps/android/app/src/main/kotlin/ai/pa/android/local/LocalStore.kt) 支持定时任务状态（`draft`/`active`/`paused`）、`auto_execute` 与触发记录；工作页「定时」支持单条开启/暂停本地提醒及显式勾选「到点自动调用模型执行」（默认关闭，零额度消耗；开启后到点在后台生成结果并写入工作任务）；[BriefingPreferenceSummary.kt](../apps/android/app/src/main/kotlin/ai/pa/android/local/BriefingPreferenceSummary.kt)（保持默认收起）与 [SettingsHome.kt](../apps/android/app/src/main/kotlin/ai/pa/android/local/SettingsHome.kt) 提供 **「开启早晚报功能」独立总开关**（默认关闭）及可选自动生成简报开关。
+  3. **3A 安静时段与按分钟去重**：支持开关及起止时间（默认 `23:00–07:00`，支持跨午夜与同日区间），安静时段内的周期/定时/早晚报提醒自动顺延至安静时段结束触发；200 条按分钟 `dedupKey` 环状缓冲避免重复弹窗，并留存最近 40 条触发/执行记录供核查。
+- **构建与模拟器全量回归（Android 17 `Medium_Phone_API_37.0` / `emulator-5556`，测后已关闭临时模拟器及合成服务）**：
+  - 离线构建（JDK 17 / Gradle 8.14.3，`--offline`）：`:app:assembleDebug` 与 `:app:assembleDebugAndroidTest` 通过。
+  - 32 类 UI 与 R4/基线组合回归（含新增 `ReminderEngineTest` 4 项、`ReminderScheduleStoreTest` 3 项，更新 `SchedulePlanTest` 与 `UiVisualCaptureTest`；并将「通知、早晚报与安静时段」置于「数据与隐私」下方保持 `BackupPreviewUiTest` 首屏可见）：`OK (184 tests)`（118.896s），原始日志：[trials/r86-ui-0529.txt](../trials/r86-ui-0529.txt)。
+  - `OfflineAssistantTest#testLocalStoreSelfTest`：`OK (1 test)`（7.784s）。
+  - 6 项任务继续合成测试（9919 端口 `r1-task-fixture.py`）：`OK (6 tests)`（28.959s），原始日志：[trials/r86-task-continuation-0529.txt](../trials/r86-task-continuation-0529.txt)。
+  - 6 项记忆纠错合成测试（9920 端口 `r1-memory-fixture.py`）：`OK (6 tests)`（49.337s），原始日志：[trials/r3-memory-correction-0529.txt](../trials/r3-memory-correction-0529.txt)。
+  - 模拟器总计 **197/197 全部通过**（不含独立恢复验收包）。
+- **交付产物**：[0.5.29 普通版 APK](../trials/personal-assistant-0.5.29-debug.apk)，包名 `ai.pa.android.cowork`，`versionName = 0.5.29`，`versionCode = 35`，文件大小 `24,958,134` 字节，SHA-256 `5FDF834872BDA822C891006D2F5410D14F9BFD18956F9216FB52113337204F1F`（覆盖安装保留数据；未提交 Git）。
+- **验证边界与下一步**：离线构建与模拟器 197 项回归已通过，**真机 G4 验收尚未通过**；下一步请用户覆盖安装 `0.5.29`，按 [real-device-verification-handoff.md](real-device-verification-handoff.md) 第 4.9 节逐项核验权限/测试通知、待办到期通知与快捷操作、定时任务提醒与可选自动执行、早晚报总开关及安静时段顺延（国产机注意开启自启动与关闭电池优化）。
+
+### LOG-087：修复 0.5.29 真机截图暴露的 4 项问题，交付 0.5.30 继续 G4 验收
+
+- **当前定位**：路线升级为 `1.31`；用户真机实测 `0.5.29` 发回两张截图（主对话「两分钟后提醒我喝水，记为待办」与今日页），暴露 4 项缺陷，已全部根治并交付 `0.5.30`（`versionCode = 36`），待真机覆盖安装继续 **G4 验收**。
+- **问题与修复**：
+  1. **相对倒计时无法推算与排期**：[TodoTimeResolver.kt](../apps/android/app/src/main/kotlin/ai/pa/android/local/TodoTimeResolver.kt) 补全中文/数字/英文相对倒计时解析（`两分钟后`、`2分钟后`、`十五分钟后`、`半小时后`、`1个半小时后`、`1小时30分钟后`、`三天后上午9点`、`in 5 minutes` 等）并提供 `isRelativeDuration`；[LocalRuntime.kt](../apps/android/app/src/main/kotlin/ai/pa/android/local/LocalRuntime.kt) 对倒计时类待办直接按推算时间排程本地提醒且不再反问「你希望提前多久提醒？」；[ReminderEngine.kt](../apps/android/app/src/main/kotlin/ai/pa/android/local/ReminderEngine.kt) 与 [LocalReminderScheduler.kt](../apps/android/app/src/main/kotlin/ai/pa/android/local/LocalReminderScheduler.kt) 对旧版遗留无 `due_at` 的倒计时待办按 `created_at` 锚定，避免每次同步无限向后顺延。
+  2. **主对话回复被截断成半句（`好，这条待办`）**：[ExecutionPolicy.kt](../apps/android/app/src/main/kotlin/ai/pa/android/local/ExecutionPolicy.kt) 修正 `replyContent` 在句中命中「已帮你/已记下」等声称词时的截断规则——仅保留到上一完整句末，不再残留未闭合半句；并新增 `todoReply`，当模型回复全为声称语时给出自然、完整且真实的本地回复。
+  3. **今日页早晚报状态徽标被挤压成 `• ...`**：[BriefingPreferenceSummary.kt](../apps/android/app/src/main/kotlin/ai/pa/android/local/BriefingPreferenceSummary.kt) 将 `已关闭 / 已开启` 徽标移至标题下方独立状态行（与副标题同行），标题行仅保留标题 + `展开 ⌄` + `编辑`，大字号与窄屏下不再挤压截断。
+  4. **待办建立/完成时间展示原始 UTC ISO 微秒串**：[LocalApp.kt](../apps/android/app/src/main/kotlin/ai/pa/android/local/LocalApp.kt) 新增 `formatLocalDisplayTimestamp`，将 `2026-11-22T06:46:33.129641Z` 按手机本地时区格式化为 `2026-11-22 14:46`。
+- **构建与模拟器回归（Android 17 `Medium_Phone_API_37.0` / `emulator-5556`，测后已关闭）**：
+  - 离线构建（JDK 17 / Gradle 8.14.3，`--offline`）：`:app:assembleDebug` 与 `:app:assembleDebugAndroidTest` 通过。
+  - 10 类 39 项回归（`TodoTimeResolverTest`、`ExecutionPolicyTest`、`ReminderEngineTest`、`ReminderScheduleStoreTest`、`SchedulePlanTest`、`BriefingPreferencesTest`、`ChatEventPresentationTest`、`TodaySearchTest`、`BackupPreviewUiTest`、`UiVisualCaptureTest`，新增相对倒计时、半句截断与旧倒计时锚定用例）：`OK (39 tests)`（85.129s），日志：[trials/r86-ui-0530.txt](../trials/r86-ui-0530.txt)。
+- **交付产物**：[0.5.30 普通版 APK](../trials/personal-assistant-0.5.30-debug.apk)，包名 `ai.pa.android.cowork`，`versionName = 0.5.30`，`versionCode = 36`，文件大小 `23,955,644` 字节，SHA-256 `400AE520F9B288DA861A40229BC66B863615CAD459895BC79C98B0FB672D880C`（覆盖安装保留数据；未提交 Git）。
+- **验证边界与下一步**：模拟器 39 项回归通过，**真机 G4 验收尚未通过**；下一步请用户覆盖安装 `0.5.30`，重新测试「两分钟后提醒我喝水，记为待办」、今日页早晚报徽标与时间展示，并继续完成其余 G4 项。
+
+### LOG-088：向大模型上下文全链路注入手机实时本地时间，交付 0.5.31
+
+- **当前定位**：路线升级为 `1.32`；按用户明确确认，将手机实时本地日期、时间、星期与时区注入全部云端模型调用上下文，交付 `0.5.31`（`versionCode = 37`），待真机覆盖安装继续 **G4 验收**。
+- **核心改动**：
+  1. [TodoTimeResolver.kt](../apps/android/app/src/main/kotlin/ai/pa/android/local/TodoTimeResolver.kt) 新增 `formatDeviceTimeContext`，按本机时钟与时区输出标准格式（例如 `2026-11-22 15:14（星期日，时区：Asia/Shanghai UTC+08:00）`）。
+  2. [LocalRuntime.kt](../apps/android/app/src/main/kotlin/ai/pa/android/local/LocalRuntime.kt) 向主对话与独立云端任务系统提示词注入 `当前手机本地时间`，并在主系统说明中允许模型直接据此回答时间问题与规划日程（同时保持 `todos[].due` 保留用户原文由本地运行时精确推算）。
+  3. [ReminderReceivers.kt](../apps/android/app/src/main/kotlin/ai/pa/android/local/ReminderReceivers.kt) 向定时任务后台自动执行与早晚报自动生成系统提示词同样注入 `当前手机本地时间`。
+- **构建与模拟器回归（Android 17 `Medium_Phone_API_37.0` / `emulator-5556`，测后已关闭模拟器与合成服务）**：
+  - 离线构建（JDK 17 / Gradle 8.14.3，`--offline`）：`:app:assembleDebug` 与 `:app:assembleDebugAndroidTest` 通过。
+  - 8 类 36 项回归（`TodoTimeResolverTest`、`MainChatProtocolTest`、`ReminderEngineTest`、`ReminderScheduleStoreTest`、`ExecutionPolicyTest`、`LongTaskOutputTest`、`TaskContinuationTest` 6 项、`MemoryCorrectionTest` 6 项）：`OK (36 tests)`（96.205s），日志：[trials/r86-time-context-0531.txt](../trials/r86-time-context-0531.txt)。
+- **交付产物**：[0.5.31 普通版 APK](../trials/personal-assistant-0.5.31-debug.apk)，包名 `ai.pa.android.cowork`，`versionName = 0.5.31`，`versionCode = 37`，文件大小 `23,955,644` 字节，SHA-256 `FCFCA81F1D168CC06D5F132388DCF13F3D23C70B8225EABF83656E29C1453BF7`（覆盖安装保留数据；未提交 Git）。
+- **验证边界与下一步**：模拟器与合成回归 36 项通过，**真机 G4 验收尚未通过**；下一步请用户覆盖安装 `0.5.31`，验证主对话询问实时时间（「现在几点、今天星期几」）以及 R4 / G4 各项通知与开关行为。
+
+### LOG-089：修复语音纠错待办误拒、倒计时原话提取与「已记为待办」声称矛盾，交付 0.5.32
+
+- **当前定位**：路线升级为 `1.33`；用户真机测试「32分钟之后要打cold forces，记得提醒我。」暴露 3 项边界缺陷（模型将 `cold forces` 纠偏为 `打 Codeforces` 被严格子串校验拒存、模型输出 `32分钟后` 与原文 `32分钟之后` 一字之差可能丢时间、模型回复含 `已记为待办` 未被剥离导致与 `待办未保存` 自相矛盾），已全部根治并交付 `0.5.32`（`versionCode = 38`）。
+- **核心改动**：
+  1. [ExecutionPolicy.kt](../apps/android/app/src/main/kotlin/ai/pa/android/local/ExecutionPolicy.kt)：`todoGrounded` 改为大小写不敏感 + 英文词元编辑距离容错（覆盖 `cold forces` → `Codeforces` 等语音/拼写纠偏）+ 中文核心词重叠校验，同时继续严格拦截无关/捏造待办与口味偏好；`replyContent` 补充拦截 `已记为 / 已加入 / 已添加 / 已创建 / 已建好`；`todoReply` 补齐 `待办未保存` 诚实兜底。
+  2. [TodoTimeResolver.kt](../apps/android/app/src/main/kotlin/ai/pa/android/local/TodoTimeResolver.kt) & [LocalRuntime.kt](../apps/android/app/src/main/kotlin/ai/pa/android/local/LocalRuntime.kt)：放宽相对倒计时前缀边界（支持「帮我在两分钟后…」），新增 `extractRelativeDurationSpan(source)`，当模型对时间原文有轻微改写（如 `32分钟后` vs `32分钟之后`）时直接回溯提取用户原句中的准确时间原文，不再丢提醒时间。
+- **构建与模拟器回归（Android 17 `Medium_Phone_API_37.0` / `emulator-5556`，测后已关闭）**：
+  - 离线构建（JDK 17 / Gradle 8.14.3，`--offline`）：`:app:assembleDebug` 与 `:app:assembleDebugAndroidTest` 通过。
+  - 6 类 25 项回归（`ExecutionPolicyTest`、`TodoTimeResolverTest`、`ReminderEngineTest`、`ReminderScheduleStoreTest`、`SchedulePlanTest`、`ChatEventPresentationTest`，新增 `打 Codeforces` / `参加周会` / `打篮球` 反例 / `32分钟之后` 与 `已记为待办` 用例）：`OK (25 tests)`（12.78s），日志：[trials/r86-grounding-0532.txt](../trials/r86-grounding-0532.txt)。
+- **交付产物**：[0.5.32 普通版 APK](../trials/personal-assistant-0.5.32-debug.apk)，包名 `ai.pa.android.cowork`，`versionName = 0.5.32`，`versionCode = 38`，文件大小 `23,955,648` 字节，SHA-256 `C6193CA35695FFA27E6EF9387895969591DFCC8EDE76B753E2120823AFC57C61`（覆盖安装保留数据；未提交 Git）。
+- **验证边界与下一步**：模拟器 25 项回归通过，**真机 G4 验收尚未通过**；下一步请用户覆盖安装 `0.5.32` 继续完成 G4 验收。
+
+### LOG-090：修复「记住提醒我」误触发记忆提示与跨轮待办追记，交付 0.5.33
+
+- **当前定位**：路线升级为 `1.34`；用户真机测试两张截图暴露 3 项对话意图边界问题（「10分钟之后有一场比赛，记住等一下提醒我」虽已保存待办却额外弹出 `[▤] 本次尚未保存记忆`、「记录这场等会提醒我」被当成模糊记忆请求并丢失上一轮事件与时间上下文、陈述性事件句未带提醒词时提示过于生硬），已全部修复并交付 `0.5.33`（`versionCode = 39`）。
+- **核心改动**：
+  1. [MemoryIntent.kt](../apps/android/app/src/main/kotlin/ai/pa/android/local/MemoryIntent.kt) & [LocalRuntime.kt](../apps/android/app/src/main/kotlin/ai/pa/android/local/LocalRuntime.kt)：新增 `isPureTodoOrReminderRequest`，当用户说「记住等一下提醒我」「记录这场等会提醒我」等纯待办/提醒意图（且无个人资料/偏好事实）时，不再误触发「本次尚未保存记忆」空回执或「你想让我记住哪条具体信息？」回复。
+  2. [ExecutionPolicy.kt](../apps/android/app/src/main/kotlin/ai/pa/android/local/ExecutionPolicy.kt) & [LocalRuntime.kt](../apps/android/app/src/main/kotlin/ai/pa/android/local/LocalRuntime.kt)：新增 `isTodoFollowupReference`，当用户先陈述「10分钟之后 cold forces 有比赛。」、下一句追记「记录这场等会提醒我。」时，待办校验与时间提取自动回溯紧邻的用户原句，并在 `MAIN_SYSTEM` 补充跨轮追记待办指引；同时将缺少明确记录词时的回复优化为更自然的引导提示。
+- **构建与模拟器回归（Android 17 `Medium_Phone_API_37.0` / `emulator-5556`，测后已关闭）**：
+  - 离线构建（JDK 17 / Gradle 8.14.3，`--offline`）：`:app:assembleDebug` 与 `:app:assembleDebugAndroidTest` 通过。
+  - 7 类 29 项回归（`MemoryIntentTest`、`ExecutionPolicyTest`、`TodoTimeResolverTest`、`ReminderEngineTest`、`ReminderScheduleStoreTest`、`SchedulePlanTest`、`ChatEventPresentationTest`，新增纯提醒去记忆干扰与跨轮追记单测）：`OK (29 tests)`（13.76s），日志：[trials/r86-intent-0533.txt](../trials/r86-intent-0533.txt)。
+- **交付产物**：[0.5.33 普通版 APK](../trials/personal-assistant-0.5.33-debug.apk)，包名 `ai.pa.android.cowork`，`versionName = 0.5.33`，`versionCode = 39`，文件大小 `23,955,644` 字节，SHA-256 `F477A206AB857E335051C388582B4A2FCDC8F185329B0072A9936B4C2AF20D04`（覆盖安装保留数据；未提交 Git）。
+- **验证边界与下一步**：模拟器 29 项回归通过，**真机 G4 验收尚未通过**；下一步请用户覆盖安装 `0.5.33` 继续完成 G4 验收。
+
+### LOG-091：优化今日待办已完成置底恢复与前台悬浮提醒气泡，交付 0.5.34
+
+- **当前定位**：路线升级为 `1.35`；用户真机反馈 2 项体验问题（① 勾选完成今日待办时直接消失太突兀，且应保留在今日待办最下方方便误点恢复；② 待办到截止时间时只有后台消息，没有前台气泡通知），已全部修复并交付 `0.5.34`（`versionCode = 40`）。
+- **核心改动**：
+  1. [LocalApp.kt](../apps/android/app/src/main/kotlin/ai/pa/android/local/LocalApp.kt) & [LocalViewModel.kt](../apps/android/app/src/main/kotlin/ai/pa/android/local/LocalViewModel.kt)：今日页「今日待办」不再直接过滤隐藏已完成项，改为「未完成在上、已完成在下」稳定排序并配合 `Modifier.animateItem()` 弹簧平滑移动；已完成卡片以柔和底色 + 删除线标题 + 勾选状态展示，并附「已完成 · 取消勾选可恢复」提示，随时可反选恢复为未完成。
+  2. [LocalReminderScheduler.kt](../apps/android/app/src/main/kotlin/ai/pa/android/local/LocalReminderScheduler.kt)、[ReminderReceivers.kt](../apps/android/app/src/main/kotlin/ai/pa/android/local/ReminderReceivers.kt)、[LocalApp.kt](../apps/android/app/src/main/kotlin/ai/pa/android/local/LocalApp.kt) & [SettingsHome.kt](../apps/android/app/src/main/kotlin/ai/pa/android/local/SettingsHome.kt)：
+     - 新增进程内 `InAppReminderBus` 与根部顶层 `InAppReminderBubble` 悬浮提醒气泡：待办、定时任务、早晚报或测试通知触发时，即使应用正处于前台（或被系统 ROM 折叠后台横幅），也会在屏幕顶部滑出带「完成 / 延后15分 / 查看 / 关闭」快捷按钮的前台悬浮气泡，并自动刷新当前界面；通知栏快捷操作与待办勾选同步关闭对应气泡。
+     - 将系统通知通道升级为 `pa_todo_reminders_v2` / `pa_scheduled_reminders_v2`（同时清理旧通道避免系统缓存低优先级），全部采用 `IMPORTANCE_HIGH` + 默认提示音 + 震动 + `VISIBILITY_PUBLIC` + `PRIORITY_HIGH` + `DEFAULT_ALL`；设置页补充「横幅/通知设置 ›」直达入口与 ROM 横幅权限提示。
+- **构建与模拟器回归（Android 17 `Medium_Phone_API_37.0` / `emulator-5556`，测后已关闭）**：
+  - 离线构建（JDK 17 / Gradle 8.14.3，`--offline`）：`:app:assembleDebug` 与 `:app:assembleDebugAndroidTest` 通过。
+  - 7 类 21 项回归（`ReminderScheduleStoreTest`、`ReminderEngineTest`、`TodoIndexTest`、`TodoTimeResolverTest`、`TodaySearchTest`、`PageHeaderNavigationTest`、`UiVisualCaptureTest`，新增 `InAppReminderBus` + v2 `IMPORTANCE_HIGH` 通道测试，以及今日页已完成待办置底与前台悬浮提醒气泡渲染/关闭 UI 断言）：`OK (21 tests)`（85.59s），日志：[trials/r86-todo-bubble-0534.txt](../trials/r86-todo-bubble-0534.txt)，截图：[trials/ui-0534-foreground-bubble.png](../trials/ui-0534-foreground-bubble.png)、[trials/ui-0534-today.png](../trials/ui-0534-today.png)。
+- **交付产物**：[0.5.34 普通版 APK](../trials/personal-assistant-0.5.34-debug.apk)，包名 `ai.pa.android.cowork`，`versionName = 0.5.34`，`versionCode = 40`，文件大小 `23,972,028` 字节，SHA-256 `A3108782C235147BF8C1D95F95A5E760EA58B58F587DBA74110519034C1494A3`（覆盖安装保留数据；未提交 Git）。
+- **验证边界与下一步**：模拟器 21 项回归通过，**真机 G4 验收尚未通过**；下一步请用户覆盖安装 `0.5.34` 继续完成 G4 验收（如后台横幅仍被荣耀/国产 ROM 折叠，可在应用「设置 → 横幅/通知设置」中勾选「横幅通知 / 悬浮通知」）。
+
+### LOG-092：新增明确提醒语句本地待办兜底，修复偶发「我在听」丢待办，交付 0.5.35
+
+- **当前定位**：路线升级为 `1.36`；用户补发 `0.5.33` 真机截图，显示发送「一分钟后提醒我回寝室」时首次回复「我在听，你可以接着说。」且未保存待办，重发相同句子才保存成功。根因为云端模型偶发仅在 `reply` 中写「已帮你记下」而将 `todos` 留空，本地安全策略过滤未核实宣称后因无本地待办兜底而跌入通用会话兜底句，现已修复并合并 `0.5.34` 改动交付 `0.5.35`（`versionCode = 41`）。
+- **核心改动**：
+  1. [TodoTimeResolver.kt](../apps/android/app/src/main/kotlin/ai/pa/android/local/TodoTimeResolver.kt)：新增 `extractTimeSpan`，从用户原句提取可被 `resolve` 确定性解析的原样时间片段（相对倒计时、明确日期、相对日期+时刻）。
+  2. [ExecutionPolicy.kt](../apps/android/app/src/main/kotlin/ai/pa/android/local/ExecutionPolicy.kt) & [LocalRuntime.kt](../apps/android/app/src/main/kotlin/ai/pa/android/local/LocalRuntime.kt)：参照记忆的 `directFact` 本地保底机制，新增 `ExecutionPolicy.extractDirectTodo`——当用户发出明确的一次性提醒/记待办指令（如「一分钟后提醒我回寝室」「明天上午9点提醒我开会」）且模型漏填 `todos` 时，本地直接提取标题与原样时间并完成落盘与闹钟排程；严格排除否定句、周期定时、疑问/取消句、偏好记忆与无具体事项的纯指代句。
+- **构建与模拟器回归（Android 17 `Medium_Phone_API_37.0` / `emulator-5556`，测后已关闭）**：
+  - 离线构建（JDK 17 / Gradle 8.14.3，`--offline`）：`:app:assembleDebug` 与 `:app:assembleDebugAndroidTest` 通过。
+  - 8 类 32 项回归（`ExecutionPolicyTest`、`TodoTimeResolverTest`、`MemoryIntentTest`、`ReminderEngineTest`、`ReminderScheduleStoreTest`、`SchedulePlanTest`、`ChatEventPresentationTest`、`TodoIndexTest`，新增 `extractTimeSpan` 与 `extractDirectTodo` 正反例）：`OK (32 tests)`（19.55s），日志：[trials/r86-direct-todo-0535.txt](../trials/r86-direct-todo-0535.txt)。
+- **交付产物**：[0.5.35 普通版 APK](../trials/personal-assistant-0.5.35-debug.apk)，包名 `ai.pa.android.cowork`，`versionName = 0.5.35`，`versionCode = 41`，文件大小 `25,020,656` 字节，SHA-256 `27440F9DC063BD6F698073134D656A4A98247CEA70609C5DFFCC81A764D0C31B`（已包含 `0.5.34` 全部改动；覆盖安装保留数据；未提交 Git）。
+- **验证边界与下一步**：模拟器 32 项回归通过，**真机 G4 验收尚未通过**；下一步请用户直接覆盖安装 `0.5.35` 一并验证今日待办置底恢复、前台悬浮提醒气泡与明确提醒语句稳定保存。
+
+### LOG-094：0.5.36 真机 G4 验收通过，R4 完成
+
+- **当前定位**：路线升级为 `1.38`；2026-11-23 用户明确反馈上一轮列出的真机功能测试全部成功，据此将 `0.5.36`（`versionCode = 42`）的 **G4 真机验收标记为通过**，R4（CR-018：1A / 2A 含早晚报开关 / 3A）完成收口。
+- **本次确认范围**：应用外系统级悬浮提醒及桌面/其他 App 顶部展示，待办到期通知与「完成 / 延后15分钟」快捷操作，后台、锁屏及重启恢复，定时任务本地提醒、早晚报独立开关、安静时段顺延与提醒去重；按用户反馈，本轮所列测试均成功。
+- **证据边界**：本条依据用户口头确认登记，未附逐项真机截图、设备日志或新的自动测试输出；本轮仅同步文档，没有修改应用源码、重新构建 APK 或代用户复测。既有模拟器证据仍以 LOG-093 为准，不与真机结果混写。
+- **交付基线**：继续使用 [0.5.36 普通版 APK](../trials/personal-assistant-0.5.36-debug.apk)，包名 `ai.pa.android.cowork`，SHA-256 `ACD275CC2A9F4F92E32B4806CE946599EA2FB8EBA33A02DB4C5FC9A6A3184F4B`；未产生新版本或新安装包。
+- **下一步**：R4 已收口。建议先在用户明确要求后提交 0.5.36 / G4 Git 检查点，再按 Q0 澄清 R5 的附件来源、优先格式、视觉模型与真实工具范围；未获确认前不开始 R5 实现。R2 云备份及恢复追加开发继续暂停，待服务器备案完成后重启。
+
+### LOG-093：支持应用外系统级悬浮提醒弹窗与荣耀/国产 ROM 横幅通道直达，交付 0.5.36
+
+- **当前定位**：路线升级为 `1.37`；用户反馈 `0.5.35` 顶部悬浮卡片仅在 App 内部弹出、退到桌面/其他应用后收不到（根因为：一是 `InAppReminderBubble` 仅绘制在 `MainActivity` 内部；二是 Manifest 缺少 `VIBRATE` 权限导致静音/震动模式下系统横幅被抑制；三是荣耀 MagicOS 等国产 ROM 默认关闭新装应用的「横幅通知」渠道开关且会延迟普通后台闹钟），现已全面补齐并交付 `0.5.36`（`versionCode = 42`）。
+- **核心改动**：
+  1. [SystemOverlayReminderBubble.kt](../apps/android/app/src/main/kotlin/ai/pa/android/local/SystemOverlayReminderBubble.kt) & [AndroidManifest.xml](../apps/android/app/src/main/AndroidManifest.xml)：新增 `SYSTEM_ALERT_WINDOW` 与 `VIBRATE` 权限，构建原生 `WindowManager`（`TYPE_APPLICATION_OVERLAY`）应用外悬浮提醒卡片，样式与功能与应用内卡片保持一致（支持直接点击「完成 / 延后15分 / 查看待办 / 关闭」，30 秒无人操作自动收起且保留系统通知）。
+  2. [MainActivity.kt](../apps/android/app/src/main/kotlin/ai/pa/android/MainActivity.kt)、[LocalReminderScheduler.kt](../apps/android/app/src/main/kotlin/ai/pa/android/local/LocalReminderScheduler.kt) & [ReminderReceivers.kt](../apps/android/app/src/main/kotlin/ai/pa/android/local/ReminderReceivers.kt)：精准区分前后台状态（前台显示应用内气泡，后台在已授予悬浮窗时弹出应用外悬浮卡片，同时发出带声音与震动的 `IMPORTANCE_HIGH` 系统横幅通知）；待办闹钟优先采用 `AlarmManager.setAlarmClock` 避免 Doze 与厂商后台限流；新增 `openOverlaySettings`、`openTodoChannelSettings`（直达「待办到期提醒」渠道页开横幅通知）与 5 秒延迟后台测试闹钟 `scheduleDelayedTestNotification`。
+  3. [SettingsHome.kt](../apps/android/app/src/main/kotlin/ai/pa/android/local/SettingsHome.kt)、[LocalApp.kt](../apps/android/app/src/main/kotlin/ai/pa/android/local/LocalApp.kt) & [LocalViewModel.kt](../apps/android/app/src/main/kotlin/ai/pa/android/local/LocalViewModel.kt)：设置页真实展示「应用外悬浮弹窗（悬浮窗）」开关状态，新增一键「开启应用外悬浮弹窗 ›」「待办横幅渠道设置 ›」与「5秒后测试（切桌面） ›」；今日页在已有排程提醒且未开启悬浮窗时展示轻量提示条。
+- **构建与模拟器回归（Android 17 `Medium_Phone_API_37.0` / `emulator-5556`，测后已关闭）**：
+  - 离线构建（JDK 17 / Gradle 8.14.3，`--offline`）：`:app:assembleDebug` 与 `:app:assembleDebugAndroidTest` 通过。
+  - 5 类 14 项回归（`ReminderScheduleStoreTest`、`ReminderEngineTest`、`ExecutionPolicyTest`、`TodoTimeResolverTest`、`UiVisualCaptureTest`）：`OK (14 tests)`（77.56s）；并在模拟器返回系统桌面后实测触发 `ACTION_FIRE_TEST_REMINDER` 验证 `SystemOverlayReminderBubble` 浮于桌面顶部，日志：[trials/r86-outside-overlay-0536.txt](../trials/r86-outside-overlay-0536.txt)，桌面实拍：[trials/ui-0536-outside-overlay.png](../trials/ui-0536-outside-overlay.png)。
+- **交付产物**：[0.5.36 普通版 APK](../trials/personal-assistant-0.5.36-debug.apk)，包名 `ai.pa.android.cowork`，`versionName = 0.5.36`，`versionCode = 42`，文件大小 `24,004,860` 字节，SHA-256 `ACD275CC2A9F4F92E32B4806CE946599EA2FB8EBA33A02DB4C5FC9A6A3184F4B`（覆盖安装保留数据；未提交 Git）。
+- **验证边界与下一步**：模拟器回归与桌面外部弹窗实拍通过，**真机 G4 验收尚未通过**；请覆盖安装 `0.5.36`，在应用「设置 → 通知、早晚报与安静时段」点一次「开启应用外悬浮弹窗 ›」（或在「待办横幅渠道设置 ›」打开横幅通知），再点「5秒后测试（切桌面） ›」切回荣耀桌面验证外部弹窗。
 
 ### LOG-074：发放实机验证安装包
 

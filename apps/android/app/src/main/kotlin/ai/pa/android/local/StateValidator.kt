@@ -92,8 +92,11 @@ internal object StateValidator {
                 require(scheduleIds.add(schedule.text("id")) && schedule.text("id").isNotBlank())
                 require(schedule.text("title").isNotBlank() && schedule.text("schedule").isNotBlank() && schedule.text("prompt").isNotBlank())
                 require(schedule.text("domain") in contextDomains && schedule.text("status") in scheduleStatuses)
-                for (key in listOf("input_title", "input_schedule", "input_prompt", "input_domain")) {
+                for (key in listOf("input_title", "input_schedule", "input_prompt", "input_domain", "auto_execute", "last_triggered_at", "last_outcome", "last_result_preview")) {
                     if (schedule[key] != null) requireString(schedule, key)
+                }
+                if (schedule["auto_execute"] != null) {
+                    require(schedule.text("auto_execute") in setOf("true", "false"))
                 }
                 if (schedule.text("source").isNotEmpty() && schedule.text("operation_id").isNotEmpty()) {
                     require(scheduleOperations.add(schedule.text("source") to schedule.text("operation_id"))) { "Duplicate schedule operation" }
@@ -127,7 +130,7 @@ internal object StateValidator {
     private val taskKinds = setOf("general", "coding", "research")
     private val contextDomains = setOf("learning", "life", "projects")
     private val taskStatuses = setOf("draft", "queued", "running", "completed", "failed", "interrupted", "waiting_computer", "cancelled")
-    private val scheduleStatuses = setOf("draft", "paused")
+    private val scheduleStatuses = setOf("draft", "active", "paused")
     private val chatStatuses = setOf("idle", "running", "queued", "failed", "interrupted")
     private val eventTypes = setOf("user", "reply", "state", "tool_start", "tool_end", "error")
 }

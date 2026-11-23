@@ -5,9 +5,15 @@ internal object MemoryIntent {
     private val request = Regex("记住|记下|记一下|记录|保存|计入.{0,4}资料|记入.{0,4}资料|存入.{0,4}资料|remember", RegexOption.IGNORE_CASE)
     private val veto = Regex("不要|别记|先别|不必|不用|别保存|别记录|猜测|假设|例如|举例|测试数据|他说|她说|小说|故事|台词|引用|如果")
     private val reference = Regex("^(?:(?:请|帮我|麻烦|你|把|将|再|也)*)?(?:(?:这(?:个|条|些)?|刚才(?:的)?|上面(?:的)?)?(?:记住|记下|记一下|记录(?:下|一下)?|保存(?:下|一下)?)(?:(?:这(?:个|条|些)?|刚才(?:的)?|上面(?:的)?)|(?:到|进|入|在)?(?:个人)?资料)?|(?:计入|记入|存入)(?:个人)?资料)$")
+    private val todoReminderSignal = Regex("提醒|待办|todo|remind", RegexOption.IGNORE_CASE)
+    private val personalFactSignal = Regex("个人资料|资料库|长期记忆|喜欢|爱吃|爱喝|偏好|习惯|戒糖|不吃|不喝|讨厌|口味|名字|住在|居住|工作")
     data class Authority(val evidence: String, val antecedent: String? = null)
 
     fun requested(message: String): Boolean = request.containsMatchIn(message) && !veto.containsMatchIn(message)
+
+    /** True when words like "记住/记录" are clearly requesting a reminder/todo (e.g. "记住等一下提醒我"), not a personal fact memory. */
+    fun isPureTodoOrReminderRequest(message: String): Boolean =
+        todoReminderSignal.containsMatchIn(message) && !personalFactSignal.containsMatchIn(message)
     fun resolve(message: String, priorUsers: List<String>): Authority {
         if (!requested(message)) return Authority(message)
         val clean = message.replace(Regex("[\\s，。！？!?,；;：:]"), "")

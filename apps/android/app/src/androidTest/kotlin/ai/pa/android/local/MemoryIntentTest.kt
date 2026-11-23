@@ -31,6 +31,11 @@ class MemoryIntentTest : InstrumentationTestCase() {
         assertFalse(MemoryIntent.grounded("记住我喜欢喝奶茶，帮我写个短故事主角喜欢吃榴莲", "喜欢吃榴莲"))
         assertEquals("已更新你的资料，旧记录已移入「已更新 / 历史记录」，不再作为当前事实。",
             ExecutionPolicy.memoryReply(listOf("记忆已更新：profile.md（旧记录已移入「已更新 / 历史记录」，不再作为当前事实）。")))
+        // Pure reminder/todo phrases with "记住/记录" must NOT trigger empty-memory warnings (0.5.33)
+        assertTrue(MemoryIntent.isPureTodoOrReminderRequest("10分钟之后有一场比赛，记住等一下提醒我。"))
+        assertTrue(MemoryIntent.isPureTodoOrReminderRequest("记录这场等会提醒我。"))
+        assertFalse(MemoryIntent.isPureTodoOrReminderRequest("帮我记录我喜欢吃抹茶蛋糕，帮我记录我明天9点要上课"))
+        assertFalse(MemoryIntent.isPureTodoOrReminderRequest("记住我喜欢喝奶茶"))
     }
     fun testFalseSuccessPhrasesUseActualReceipts() {
         for (reply in listOf("好，记下了：你喜欢喝奶茶。", "记住了。", "好，把“喜欢喝奶茶”计入个人资料。", "已帮你记下：口味。")) {

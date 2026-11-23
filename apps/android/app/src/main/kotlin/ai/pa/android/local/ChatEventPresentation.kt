@@ -83,6 +83,7 @@ internal fun chatNotice(content: String, tasks: List<JsonObject>): ChatNotice {
         }
         content.startsWith("已在手机创建") -> {
             if (content.contains("定时")) {
+                val badge = if (content.contains("尚未接通")) "草稿 · 待接通" else "草稿 · 待开启"
                 val structuredSingle = Regex("^已在手机创建定时任务[：:]「([^」]+)」\\s*\\n([\\s\\S]+)$").find(content)
                 if (structuredSingle != null) {
                     val scheduleTitle = structuredSingle.groupValues[1].trim()
@@ -91,7 +92,7 @@ internal fun chatNotice(content: String, tasks: List<JsonObject>): ChatNotice {
                         title = "已创建定时任务",
                         detail = detailBody,
                         kind = ChatNoticeKind.SCHEDULE,
-                        statusBadge = "草稿 · 待接通",
+                        statusBadge = badge,
                         displayTitle = scheduleTitle,
                     )
                 } else {
@@ -101,7 +102,7 @@ internal fun chatNotice(content: String, tasks: List<JsonObject>): ChatNotice {
                             title = "已创建定时任务",
                             detail = structuredMulti.groupValues[2].trim(),
                             kind = ChatNoticeKind.SCHEDULE,
-                            statusBadge = "草稿 · 待接通",
+                            statusBadge = badge,
                             displayTitle = "已记录 ${structuredMulti.groupValues[1]} 个定时任务",
                         )
                     } else {
@@ -109,7 +110,7 @@ internal fun chatNotice(content: String, tasks: List<JsonObject>): ChatNotice {
                             title = "已创建定时任务",
                             detail = content,
                             kind = ChatNoticeKind.SCHEDULE,
-                            statusBadge = "草稿 · 待接通",
+                            statusBadge = badge,
                         )
                     }
                 }

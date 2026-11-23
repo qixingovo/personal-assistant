@@ -117,9 +117,9 @@ class SchedulePlanTest : InstrumentationTestCase() {
                 assertEquals(listOf(ChatBadgeCategory.SCHEDULE), replyItem.attachedGroups.map { it.category })
                 val notice = replyItem.attachedGroups.single().operations.single().notice
                 assertEquals("每日 Python 复习", notice.displayTitle)
-                assertEquals("草稿 · 待接通", notice.statusBadge)
+                assertEquals("草稿 · 待开启", notice.statusBadge)
                 assertTrue(notice.detail.contains("每天上午 9:00"))
-                assertTrue(notice.detail.contains("尚未接通"))
+                assertTrue(notice.detail.contains("工作 → 定时"))
 
                 // Backup archive accepts state containing schedules cleanly.
                 val zipBytes = ByteArrayOutputStream().also {

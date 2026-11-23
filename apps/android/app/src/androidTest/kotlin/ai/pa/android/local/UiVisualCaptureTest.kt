@@ -492,15 +492,59 @@ class UiVisualCaptureTest : InstrumentationTestCase() {
             waitForText("早晚报 · 内容偏好")
             waitForText("展开 ⌄")
             assertNull("Briefing preference details must start collapsed", node(freshRoot(), "早间简报"))
+            // 0.5.34: Completed todos remain visible at the bottom of 今日待办 so accidental taps can be undone.
+            waitForText("明天 9:00 Python 第一周练习")
+            waitForText("整理学习环境清单")
+            waitForText("已完成 · 取消勾选可恢复")
+            val pendingTop = boundsOf("明天 9:00 Python 第一周练习").top
+            val doneTop = boundsOf("整理学习环境清单").top
+            assertTrue(
+                "Completed todo must be sorted below pending todo on Today (pendingTop=$pendingTop, doneTop=$doneTop)",
+                doneTop > pendingTop,
+            )
+            // 0.5.34: Foreground reminder bubble appears above content when a reminder fires in-app.
+            InAppReminderBus.emit(
+                InAppReminderAlert(
+                    id = "TODO:ui-test:1",
+                    kind = ReminderKind.TODO,
+                    itemId = doneTodoId,
+                    title = "待办提醒 · 明天 9:00 Python 第一周练习",
+                    body = "截止：2026-11-22 09:00",
+                    navTarget = ReminderNavTarget(tab = 1),
+                    notificationId = 50099,
+                ),
+            )
+            waitForText("待办到期提醒")
+            waitForText("待办提醒 · 明天 9:00 Python 第一周练习")
+            Thread.sleep(250)
+            capture("ui-0534-foreground-bubble.png")
+            click("关闭")
+            repeat(20) {
+                if (node(freshRoot(), "待办到期提醒") != null) {
+                    instrumentation.waitForIdleSync()
+                    Thread.sleep(80)
+                }
+            }
+            assertNull("Foreground reminder bubble must dismiss cleanly", node(freshRoot(), "待办到期提醒"))
+
             click("早晚报 · 内容偏好")
+            waitForText("开启早晚报功能")
             waitForText("早间简报")
             waitForText("收起 ⌃")
             Thread.sleep(250)
-            capture("ui-0528-today-briefing-expanded.png")
+            capture("ui-0529-today-briefing-expanded.png")
             click("早晚报 · 内容偏好")
             waitForText("展开 ⌄")
             Thread.sleep(250)
             capture("ui-0523-today.png")
+
+            // Verify Work -> Schedules R4 live panel (2A: active toggle + opt-in auto-execute switch)
+            instrumentation.runOnMainSync { model.tab = 2; model.selectedTask = null }
+            waitForText("定时")
+            click("定时")
+            waitForText("本地定时提醒已接通")
+            Thread.sleep(250)
+            capture("ui-0529-work-schedules.png")
 
             instrumentation.runOnMainSync { model.tab = 3; model.closeFile() }
             waitForText("记忆管理")

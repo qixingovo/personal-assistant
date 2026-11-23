@@ -10,11 +10,120 @@ internal object ExecutionPolicy {
     fun todoAllowed(source: String): Boolean =
         !Regex("不要(?:记录|提醒|添加)|别(?:记录|提醒|添加)|只是举例|测试数据").containsMatchIn(source) &&
             Regex("待办|提醒|记得|记一下|记下|记录|安排|todo|remind me|add .*task", RegexOption.IGNORE_CASE).containsMatchIn(source)
-    fun todoGrounded(title: String, source: String): Boolean {
-        val target = compact(title.replace(Regex("我|要"), ""))
-        return target.isNotBlank() && compact(source.replace(Regex("我|要"), "")).contains(target) &&
-            !Regex("喜欢|口味|偏好|爱吃").containsMatchIn(title)
+
+    /** True when the user's message is a short follow-up referring to a just-mentioned event (e.g. "记录这场等会提醒我", "提醒我"). */
+    fun isTodoFollowupReference(source: String): Boolean =
+        todoAllowed(source) &&
+            Regex("这场|这个|这条|这件事|那场|那个|刚才|上面|等会|等一下|记下来|记录下|记为待办|记成待办|提醒我").containsMatchIn(source)
+
+    /**
+     * Deterministic safety net when the user gives an explicit, unambiguous one-off reminder/todo
+     * command (e.g. "一分钟后提醒我回寝室", "明天上午9点提醒我开会") and the cloud model omits `todos`
+     * in its JSON plan. Never triggers on questions, negations, schedules, or vague pronouns.
+     */
+    fun extractDirectTodo(source: String): ChatPlanCodec.TodoSpec? {
+        val trimmed = source.trim()
+        if (trimmed.isEmpty() || !todoAllowed(trimmed) || scheduleAllowed(trimmed) || shortOnly(trimmed)) return null
+        if (Regex("喜欢|口味|偏好|爱吃").containsMatchIn(trimmed)) return null
+        if (Regex("取消|删除|去掉|不用(?:再)?提醒|有什么|有哪些|几个|几条|看看|查看|列出|帮我查|怎么|如何|能不能|可以吗|吗[？?]?$|呢[？?]?$|[？?]$").containsMatchIn(trimmed)) return null
+        val hasExplicitVerb = Regex("提醒我|记得提醒|记(?:个|一条|一下|下|为|成)?待办|添加待办|加个待办|remind\\s+me", RegexOption.IGNORE_CASE).containsMatchIn(trimmed)
+        if (!hasExplicitVerb) return null
+
+        val due = TodoTimeResolver.extractTimeSpan(trimmed)
+        var rest = trimmed
+        if (due.isNotEmpty()) {
+            val idx = rest.indexOf(due)
+            if (idx >= 0) rest = rest.removeRange(idx, idx + due.length)
+        }
+        val leadReminder = reminderText(rest)
+        if (leadReminder.isNotEmpty()) {
+            rest = rest.replace(leadReminder, " ")
+        }
+        rest = rest
+            .replace(
+                Regex("(?:请|麻烦|可以|帮我|帮忙|记得|别忘了|一定要|一定|准时|到时|到时候|等会|等一下|等下|一会|一会儿|再|就)*(?:提醒一下我|提醒我|提醒|记(?:个|一条|一下|下|为|成)?待办|添加待办|加个待办|记下来|记录一下|记录下|记录|记一下|记下|记住)"),
+                " ",
+            )
+            .replace(Regex("[，,。！!：:;；、\\s]+"), " ")
+            .trim()
+            .replace(Regex("^(?:去|要|一下|的)+"), "")
+            .replace(Regex("(?:一下|吧|啊|呀|哦|呢)$"), "")
+            .trim()
+
+        if (rest.length < 2 || rest.length > 80) return null
+        if (Regex("^(?:这个|那个|这条|那条|这场|那场|这件事|那件事|事|事情|任务|待办|提醒|它|一下|我|你)$").matches(rest)) return null
+        if (!todoGrounded(rest, trimmed)) return null
+        return ChatPlanCodec.TodoSpec(title = rest, due = due)
     }
+    fun todoGrounded(title: String, source: String): Boolean {
+        if (Regex("喜欢|口味|偏好|爱吃").containsMatchIn(title)) return false
+        val target = compact(title.replace(Regex("我|要"), "")).lowercase()
+        val src = compact(source.replace(Regex("我|要"), "")).lowercase()
+        if (target.isBlank()) return false
+        if (src.contains(target)) return true
+
+        // Allow minor voice-dictation / spelling / light rephrasing corrections (e.g. "cold forces" -> "Codeforces",
+        // "开周会" -> "参加周会") while still rejecting unrelated or fabricated todo titles.
+        val asciiTokens = Regex("[a-z0-9]{2,}").findAll(target).map { it.value }.toList()
+        val srcAsciiCompact = Regex("[a-z0-9]+").findAll(src).joinToString("") { it.value }
+        val srcAsciiRuns = Regex("[a-z0-9]+").findAll(source.lowercase()).map { it.value }.toList()
+        val asciiMatched = asciiTokens.count { token ->
+            srcAsciiCompact.contains(token) ||
+                srcAsciiRuns.any { run -> asciiFuzzyMatch(token, run) } ||
+                asciiWindowFuzzyMatch(token, srcAsciiCompact)
+        }
+
+        val filler = setOf('我', '要', '去', '的', '了', '一', '个', '下', '记', '得', '提', '醒', '待', '办', '帮')
+        val cjkChars = target.filter { it in '\u4e00'..'\u9fff' && it !in filler }.toSet()
+        val cjkMatched = cjkChars.count { it in src }
+
+        val hasAscii = asciiTokens.isNotEmpty()
+        val hasCjk = cjkChars.isNotEmpty()
+        return when {
+            hasAscii && hasCjk -> asciiMatched == asciiTokens.size && cjkMatched * 2 >= cjkChars.size
+            hasAscii -> asciiMatched == asciiTokens.size
+            hasCjk -> (cjkChars.size >= 2 && cjkMatched >= 2 && cjkMatched * 2 >= cjkChars.size) || (cjkChars.size == 1 && cjkMatched == 1)
+            else -> false
+        }
+    }
+
+    private fun asciiFuzzyMatch(a: String, b: String): Boolean {
+        if (a == b) return true
+        val maxLen = maxOf(a.length, b.length)
+        if (maxLen < 4) return false
+        val dist = levenshtein(a, b)
+        return dist <= maxOf(2, maxLen / 3) && (maxLen - dist) * 100 / maxLen >= 65
+    }
+
+    private fun asciiWindowFuzzyMatch(token: String, haystack: String): Boolean {
+        if (token.length < 4 || haystack.length < 4) return false
+        if (haystack.contains(token)) return true
+        val minW = (token.length - 2).coerceAtLeast(3)
+        val maxW = (token.length + 2).coerceAtMost(haystack.length)
+        for (len in minW..maxW) {
+            for (start in 0..haystack.length - len) {
+                if (asciiFuzzyMatch(token, haystack.substring(start, start + len))) return true
+            }
+        }
+        return false
+    }
+
+    private fun levenshtein(a: String, b: String): Int {
+        if (a.isEmpty()) return b.length
+        if (b.isEmpty()) return a.length
+        var prev = IntArray(b.length + 1) { it }
+        var curr = IntArray(b.length + 1)
+        for (i in 1..a.length) {
+            curr[0] = i
+            for (j in 1..b.length) {
+                val cost = if (a[i - 1] == b[j - 1]) 0 else 1
+                curr[j] = minOf(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost)
+            }
+            val tmp = prev; prev = curr; curr = tmp
+        }
+        return prev[b.length]
+    }
+
     fun timeEvidence(due: String, source: String): String {
         if(due.isBlank()) return ""
         val normalized = due.filterNot { it.isWhitespace() }
@@ -35,9 +144,16 @@ internal object ExecutionPolicy {
     fun shortOnly(source: String): Boolean = Regex("短故事|小故事|笑话|两句话").containsMatchIn(source) &&
         !Regex("复杂|详细|长篇|调研|研究|代码|编程|并行|独立任务|项目|分析报告").containsMatchIn(source)
     fun replyContent(reply: String): String {
-        // Legacy model replies often pre-announce writes. Keep narrative before the first claim.
-        val marker = Regex("(?:另外[，,]?\\s*)?(?:我已|已帮你|已为你|已经帮你|已记下|已记录|已保存|已列入|已设置|已整理)|(?:^|[。！!\\n])\\s*(?:(?:好(?:的)?|行|嗯|明白|收到)[，,。！!：:\\s]*)?(?:(?:我)?(?:已经|已)?(?:记下(?:了)?|记录(?:好|了)|保存(?:好|了)|记住(?:了)|计入|记入)(?:[：:，,。！!\\s]|个人资料|资料|$)|把[\\s\\S]{0,160}(?:计入|记入|保存到)(?:个人)?资料)").find(reply)
-        return (if(marker == null) reply else reply.substring(0,marker.range.first)).trim().trimEnd('—','-','；',';','，',',')
+        // Legacy model replies often pre-announce writes. Keep narrative before the first claim,
+        // without leaving a broken mid-sentence fragment like "好，这条待办".
+        val marker = Regex("(?:另外[，,]?\\s*)?(?:我已|已帮你|已为你|已经帮你|已记下|已记为|已记录|已保存|已加入|已添加|已创建|已建好|已列入|已设置|已整理)|(?:^|[。！!\\n])\\s*(?:(?:好(?:的)?|行|嗯|明白|收到)[，,。！!：:\\s]*)?(?:(?:我)?(?:已经|已)?(?:记下(?:了)?|记为|记录(?:好|了)|保存(?:好|了)|记住(?:了)|计入|记入)(?:[：:，,。！!\\s]|个人资料|资料|待办|$)|把[\\s\\S]{0,160}(?:计入|记入|保存到)(?:个人)?资料)").find(reply)
+        if (marker == null) return reply.trim()
+        val rawBefore = reply.substring(0, marker.range.first).trim().trimEnd('—', '-', '；', ';', '，', ',', '：', ':').trim()
+        if (rawBefore.isEmpty()) return ""
+        val sentenceEnders = setOf('。', '！', '!', '？', '?', '…', '"', '”', '」', '）', ')')
+        if (rawBefore.last() in sentenceEnders) return rawBefore
+        val lastBoundary = rawBefore.lastIndexOfAny(charArrayOf('。', '！', '!', '？', '?', '\n'))
+        return if (lastBoundary >= 0) rawBefore.substring(0, lastBoundary + 1).trim() else ""
     }
 
     /** Local text fallback only; acknowledgement is not persistence or an inferred fact. */
@@ -58,5 +174,19 @@ internal object ExecutionPolicy {
         receipts.any { it.startsWith("记忆待确认：") } -> "这条内容先放在待确认中，确认后才会写入资料。"
         receipts.any { it.startsWith("资料已包含") } -> "资料里已有这条内容，这次没有重复追加。"
         else -> "你想让我记住哪条具体信息？"
+    }
+
+    fun todoReply(receipts: List<String>): String = when {
+        receipts.any { it.contains("已安排本地提醒") || it.contains("已按截止时间安排本地提醒") } ->
+            "已记下待办并安排本地提醒，详情可点右下角查看。"
+        receipts.any { it.contains("系统通知权限未开启") } ->
+            "已记下待办，但系统通知权限未开启，可在今日页或设置中开启。"
+        receipts.any { it.startsWith("待办已保存：") } ->
+            "已记下待办，可在今日页查看或补充提醒时间。"
+        receipts.any { it.startsWith("待办未保存：缺少明确记录请求") } ->
+            "如需记为待办并开启提醒，直接回复「提醒我」或「记为待办」即可。"
+        receipts.any { it.startsWith("待办未保存：") } ->
+            "这条待办尚未保存，详情可点右下角查看。"
+        else -> "本次处理结果已更新，详情见下方。"
     }
 }

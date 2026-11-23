@@ -1,5 +1,6 @@
 package ai.pa.android
 
+import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -29,9 +30,11 @@ class MainActivity : ComponentActivity() {
 
     private lateinit var tokenStore: TokenStore
     private lateinit var client: PaClient
+    private val pendingNav = mutableStateOf<ai.pa.android.local.ReminderNavTarget?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        pendingNav.value = ai.pa.android.local.LocalReminderScheduler.extractNavTarget(intent)
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.light(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.light(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT),
@@ -39,8 +42,27 @@ class MainActivity : ComponentActivity() {
         window.isNavigationBarContrastEnforced = false
         setContent {
             if(ai.pa.android.local.restoreAcceptanceEnabled(this)) ai.pa.android.local.RestoreStartup()
-            else ai.pa.android.local.LocalApp()
+            else ai.pa.android.local.LocalApp(
+                navTarget = pendingNav.value,
+                onNavConsumed = { pendingNav.value = null },
+            )
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        ai.pa.android.local.InAppReminderBus.setAppForeground(true)
+    }
+
+    override fun onPause() {
+        ai.pa.android.local.InAppReminderBus.setAppForeground(false)
+        super.onPause()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        ai.pa.android.local.LocalReminderScheduler.extractNavTarget(intent)?.let { pendingNav.value = it }
     }
 }
 

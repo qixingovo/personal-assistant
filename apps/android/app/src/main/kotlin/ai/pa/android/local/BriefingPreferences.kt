@@ -212,9 +212,9 @@ internal fun BriefingPreferencesSheet(onDismiss: () -> Unit, onSaved: () -> Unit
             }
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text("记录通知意向", style = MaterialTheme.typography.titleMedium)
+                    Text("开启该时段提醒", style = MaterialTheme.typography.titleMedium)
                     Text(
-                        "仅记录你的选择，不申请系统通知权限。",
+                        "勾选并填写时间后，当早晚报功能总开关与系统通知权限开启时按时提醒。",
                         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
@@ -227,16 +227,16 @@ internal fun BriefingPreferencesSheet(onDismiss: () -> Unit, onSaved: () -> Unit
                 value = draft.time,
                 onValueChange = { updateDraft(draft.copy(time = it)) },
                 modifier = Modifier.fillMaxWidth(),
-                label = { Text("期望时间（可留空）") },
+                label = { Text("提醒时间（可留空）") },
                 placeholder = { Text("HH:mm") },
-                supportingText = { Text("使用 24 小时制，00:00 至 23:59；留空则不设置时间。") },
+                supportingText = { Text("使用 24 小时制，00:00 至 23:59；留空则不安排该时段提醒。") },
                 isError = !validBriefingTime(draft.time),
                 singleLine = true,
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii),
                 shape = RoundedCornerShape(16.dp),
             )
             Text(
-                "当前仅保存偏好和通知意向，自动生成与系统通知尚未接通",
+                "默认仅发送本地提醒（不消耗模型额度）；早晚报总开关、可选自动生成与安静时段可在今日页展开卡片或「设置 → 通知与提醒」调整。",
                 modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp))
                     .background(MaterialTheme.colorScheme.secondaryContainer).padding(14.dp),
                 style = MaterialTheme.typography.bodySmall,

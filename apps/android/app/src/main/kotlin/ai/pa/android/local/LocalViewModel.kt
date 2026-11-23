@@ -63,6 +63,9 @@ internal class LocalViewModel @JvmOverloads constructor(app: Application, val ru
     var configured by mutableStateOf(false); private set
     var diagnosing by mutableStateOf(false); private set
     var modelDiagnostic by mutableStateOf(""); private set
+    var reminderSummary by mutableStateOf(ReminderSyncSummary()); private set
+    var reminderLogs by mutableStateOf<List<ReminderLogEntry>>(emptyList()); private set
+    var reminderMessage by mutableStateOf<String?>(null)
 
     fun diagnoseModel(jsonObject: Boolean) {
         if (busy || diagnosing) return
@@ -117,6 +120,14 @@ internal class LocalViewModel @JvmOverloads constructor(app: Application, val ru
                 }
                 val cfg = withContext(Dispatchers.IO) { settings.view() }
                 configured = cfg.configured; modelEndpoint = cfg.endpoint; modelName = cfg.model
+                val appCtx = getApplication<Application>()
+                val synced = withContext(Dispatchers.IO) {
+                    val summary = LocalReminderScheduler.syncAll(appCtx, store)
+                    val logs = ReminderSettings(appCtx).recentLogs(12)
+                    summary to logs
+                }
+                reminderSummary = synced.first
+                reminderLogs = synced.second
             } catch(e: Exception) { error = e.message ?: "读取本地数据失败" }
             finally { refreshing = false }
         }
@@ -149,19 +160,94 @@ internal class LocalViewModel @JvmOverloads constructor(app: Application, val ru
         require(title.isNotBlank() && prompt.isNotBlank()) { "请填写标题和需求" }
         store.createTask(title.trim(), prompt.trim(), kind, domain)
     }
-    fun createSchedule(title: String, schedule: String, prompt: String, domain: String) = action {
+    fun createSchedule(
+        title: String,
+        schedule: String,
+        prompt: String,
+        domain: String,
+        active: Boolean = true,
+        autoExecute: Boolean = false,
+    ) = action {
         require(title.isNotBlank() && schedule.isNotBlank()) { "请填写标题和执行周期" }
-        store.createSchedule(title.trim(), schedule.trim(), prompt.trim().ifBlank { title.trim() }, domain)
+        store.createSchedule(
+            title = title.trim(),
+            schedule = schedule.trim(),
+            prompt = prompt.trim().ifBlank { title.trim() },
+            domain = domain,
+            status = if (active) "active" else "draft",
+            autoExecute = autoExecute,
+        )
+        LocalReminderScheduler.syncAll(getApplication(), store)
     }
-    fun deleteSchedule(id: String) = action { store.deleteSchedule(id) }
+    fun setScheduleActive(id: String, active: Boolean) = action {
+        store.updateSchedule(id, status = if (active) "active" else "paused")
+        LocalReminderScheduler.syncAll(getApplication(), store)
+    }
+    fun setScheduleAutoExecute(id: String, autoExecute: Boolean) = action {
+        store.updateSchedule(id, autoExecute = autoExecute)
+        LocalReminderScheduler.syncAll(getApplication(), store)
+    }
+    fun deleteSchedule(id: String) = action {
+        store.deleteSchedule(id)
+        LocalReminderScheduler.syncAll(getApplication(), store)
+    }
     fun addTodo(title: String, due: String, dueAt: String = TodoTimeResolver.resolve(due.trim())) = action {
         require(title.isNotBlank()) { "请填写待办内容" }
         store.addTodo(title.trim(), due.trim(), dueAt = dueAt.trim())
+        LocalReminderScheduler.syncAll(getApplication(), store)
     }
     fun updateTodoDue(id: String, due: String, dueAt: String) = action {
         store.updateTodoDue(id, due.trim(), dueAt.trim())
+        ReminderSettings(getApplication()).clearTodoSnooze(id)
+        LocalReminderScheduler.syncAll(getApplication(), store)
     }
-    fun todoDone(id: String, done: Boolean) = action { store.setTodoDone(id, done) }
+    fun todoDone(id: String, done: Boolean) = action {
+        store.setTodoDone(id, done)
+        if (done) {
+            ReminderSettings(getApplication()).clearTodoSnooze(id)
+            InAppReminderBus.dismissForItem(ReminderKind.TODO, id)
+            SystemOverlayReminderBubble.dismissForItem(ReminderKind.TODO, id)
+        }
+        LocalReminderScheduler.syncAll(getApplication(), store)
+    }
+    fun snoozeTodo(id: String, minutes: Int = 15) = action {
+        val until = System.currentTimeMillis() + minutes * 60_000L
+        ReminderSettings(getApplication()).setTodoSnoozeMillis(id, until)
+        ReminderSettings(getApplication()).appendLog("待办", id, "已延后 $minutes 分钟")
+        InAppReminderBus.dismissForItem(ReminderKind.TODO, id)
+        SystemOverlayReminderBubble.dismissForItem(ReminderKind.TODO, id)
+        LocalReminderScheduler.syncAll(getApplication(), store)
+    }
+    fun saveReminderConfig(config: ReminderConfig) = action {
+        ReminderSettings(getApplication()).save(config)
+        LocalReminderScheduler.syncAll(getApplication(), store)
+        withContext(Dispatchers.Main) { reminderMessage = "提醒与安静时段设置已保存" }
+    }
+    fun setBriefingEnabled(enabled: Boolean) = action {
+        ReminderSettings(getApplication()).setBriefingEnabled(enabled)
+        LocalReminderScheduler.syncAll(getApplication(), store)
+    }
+    fun setBriefingAutoExecute(autoExecute: Boolean) = action {
+        ReminderSettings(getApplication()).setBriefingAutoExecute(autoExecute)
+        LocalReminderScheduler.syncAll(getApplication(), store)
+    }
+    fun syncReminders() = action {
+        LocalReminderScheduler.syncAll(getApplication(), store)
+    }
+    fun sendTestNotification() = action {
+        val result = LocalReminderScheduler.sendTestNotification(getApplication())
+        withContext(Dispatchers.Main) {
+            result.onSuccess { reminderMessage = it }
+                .onFailure { error = it.message ?: "测试通知发送失败" }
+        }
+    }
+    fun scheduleDelayedTestNotification() = action {
+        val result = LocalReminderScheduler.scheduleDelayedTestNotification(getApplication(), 5)
+        withContext(Dispatchers.Main) {
+            result.onSuccess { reminderMessage = it }
+                .onFailure { error = it.message ?: "安排后台测试失败" }
+        }
+    }
     fun proposal(id: String, accept: Boolean) = action { store.resolveProposal(id, accept) }
     fun undoMemory(id: String) = action { store.undoMemory(id); store.appendChat("state", "已撤销最近一次记忆改动；目标文档已恢复到改动前版本。") }
     fun correctMemory(id: String, newFact: String) = action {
@@ -182,7 +268,12 @@ internal class LocalViewModel @JvmOverloads constructor(app: Application, val ru
         store.expireMemoryLine(path, oldText)
         store.appendChat("state", "记忆已停用；旧记录已移入「已更新 / 历史记录」，不再作为当前事实。")
     }
-    fun setReminder(id: String, text: String) = action { require(text.isNotBlank()) { "请填写提醒时间" }; store.updateTodoReminder(id, text.trim()) }
+    fun setReminder(id: String, text: String) = action {
+        require(text.isNotBlank()) { "请填写提醒时间" }
+        store.updateTodoReminder(id, text.trim())
+        ReminderSettings(getApplication()).clearTodoSnooze(id)
+        LocalReminderScheduler.syncAll(getApplication(), store)
+    }
     fun openFile(name: String) = action {
         val file = store.readFile(name)
         withContext(Dispatchers.Main) { path = name; content = file.str("content"); original = content; revision = file.str("revision"); lastSaved = ""; editingFile = false }

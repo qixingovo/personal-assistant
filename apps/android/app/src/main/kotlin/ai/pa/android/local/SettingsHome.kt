@@ -2,32 +2,63 @@ package ai.pa.android.local
 
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.provider.Settings
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
-import androidx.compose.runtime.Composable
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
 /** Only working actions and accurate capability status, not a simulated subscription screen. */
 @Composable
-internal fun SettingsHome(m: LocalViewModel, back: () -> Unit, model: () -> Unit, export: () -> Unit, previewBackup: () -> Unit) {
+internal fun SettingsHome(
+    m: LocalViewModel,
+    back: () -> Unit,
+    model: () -> Unit,
+    export: () -> Unit,
+    previewBackup: () -> Unit,
+    onRequestNotificationPermission: () -> Unit = {},
+) {
     val context = LocalContext.current
     val version = runCatching { context.packageManager.getPackageInfo(context.packageName, 0).versionName }.getOrNull().orEmpty()
+    val summary = m.reminderSummary
+    val sys = summary.systemStatus
+    val cfg = summary.config
+    var quietStart by rememberSaveable(cfg.quietHours.start) { mutableStateOf(cfg.quietHours.start) }
+    var quietEnd by rememberSaveable(cfg.quietHours.end) { mutableStateOf(cfg.quietHours.end) }
+    var quietError by remember { mutableStateOf<String?>(null) }
+
     BackHandler(onBack = back)
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             TextButton(onClick = back, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)) { Text("‹ 返回") }
             Text("设置", fontSize = 22.sp, fontWeight = FontWeight.SemiBold, color = TodayPalette.Ink, modifier = Modifier.padding(start = 6.dp))
+        }
+        m.reminderMessage?.let { msg ->
+            Surface(
+                color = TodayPalette.Success.container,
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(1.dp, TodayPalette.Success.border),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text(msg, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, color = TodayPalette.Success.text)
+                    TextButton(onClick = { m.reminderMessage = null }) { Text("知道了") }
+                }
+            }
         }
         SettingsSection("模型服务") {
             Text("当前模型：${m.modelName.ifBlank { "尚未配置" }}", style = MaterialTheme.typography.bodyMedium, color = TodayPalette.Ink)
@@ -39,21 +70,187 @@ internal fun SettingsHome(m: LocalViewModel, back: () -> Unit, model: () -> Unit
             TextButton(onClick = previewBackup, contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp)) { Text("校验并预览备份（只读） ›") }
             Text("个人资料、记忆、待办和聊天保存在手机应用存储中，可离线查看和编辑。", style = MaterialTheme.typography.bodyMedium, color = TodayPalette.Ink)
             Text("调用模型时会发送当前聊天上下文，以及相关领域资料摘要；独立任务使用自己的上下文。", style = MaterialTheme.typography.bodySmall, color = TodayPalette.InkSecondary)
-            Text("API Key 在手机通过 Android Keystore 加密保存。备份包含活动 Markdown 与助理状态、版本清单和校验值，排除凭据、偏好及归档原文。", style = MaterialTheme.typography.bodySmall, color = TodayPalette.InkSecondary)
+            Text("API Key 在手机通过 Android KeyStore 加密保存。备份包含活动 Markdown 与助理状态、版本清单和校验值，排除凭据、偏好及归档原文。", style = MaterialTheme.typography.bodySmall, color = TodayPalette.InkSecondary)
             Text(if(restoreAcceptanceEnabled(context)) "恢复验收版：预览后可确认恢复到空白应用。已有个人数据时停止。" else "当前只校验与预览，不覆盖资料；实际恢复尚未开放。", style = MaterialTheme.typography.bodySmall, color = TodayPalette.Muted)
         }
+        SettingsSection("通知、早晚报与安静时段") {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Text("系统通知权限", style = MaterialTheme.typography.bodyMedium, color = TodayPalette.Ink)
+                StatusBadge(
+                    if (sys.notificationsEnabled) "已开启" else "未开启",
+                    if (sys.notificationsEnabled) TodayPalette.Success else TodayPalette.Danger,
+                )
+            }
+            if (!sys.notificationsEnabled) {
+                Text("未开启通知权限时，待办到期、定时任务与早晚报均不会弹出系统提醒。", style = MaterialTheme.typography.bodySmall, color = TodayPalette.Danger.text)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TextButton(onClick = onRequestNotificationPermission, contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp)) { Text("开启通知权限 ›") }
+                    TextButton(onClick = {
+                        if (!LocalReminderScheduler.openNotificationSettings(context)) m.error = "打开系统通知设置失败"
+                    }, contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp)) { Text("前往系统通知设置 ›") }
+                }
+            } else {
+                Text(
+                    "当前已排程本地提醒 ${summary.scheduledCount} 条（重启或改时区后自动重排）。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = TodayPalette.InkSecondary,
+                )
+            }
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Text("精确闹钟", style = MaterialTheme.typography.bodySmall, color = TodayPalette.InkSecondary)
+                StatusBadge(
+                    if (sys.exactAlarmsAllowed) "准点触发" else "系统省电近似触发",
+                    if (sys.exactAlarmsAllowed) TodayPalette.Success else TodayPalette.Warning,
+                )
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !sys.exactAlarmsAllowed) {
+                TextButton(onClick = {
+                    if (!LocalReminderScheduler.openExactAlarmSettings(context)) m.error = "打开精确闹钟设置失败"
+                }, contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp)) { Text("允许精确闹钟权限 ›") }
+            }
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Text("应用外悬浮弹窗（悬浮窗）", style = MaterialTheme.typography.bodySmall, color = TodayPalette.InkSecondary)
+                StatusBadge(
+                    if (sys.overlayAllowed) "已开启" else "未开启",
+                    if (sys.overlayAllowed) TodayPalette.Success else TodayPalette.Warning,
+                )
+            }
+            if (!sys.overlayAllowed) {
+                Text(
+                    "开启「悬浮窗」后，即使退到桌面或在其他 App 中，待办到点也会在屏幕顶部弹出同样的提醒卡片；也可在「待办横幅渠道设置」里打开系统横幅通知。",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = TodayPalette.Warning.text,
+                )
+            }
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Text("后台电池优化", style = MaterialTheme.typography.bodySmall, color = TodayPalette.InkSecondary)
+                StatusBadge(
+                    if (sys.ignoringBatteryOptimizations) "已无限制" else "受省电策略限制",
+                    if (sys.ignoringBatteryOptimizations) TodayPalette.Success else TodayPalette.Neutral,
+                )
+            }
+            Text(
+                "荣耀 / 华为 / 小米等系统默认会关闭新装应用的「横幅通知」并限制后台自启；建议同时开启上方「悬浮窗」、在「待办横幅渠道设置」里勾选横幅通知，并将电池优化设为「无限制」。",
+                style = MaterialTheme.typography.labelSmall,
+                color = TodayPalette.Muted,
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                TextButton(onClick = {
+                    if (!LocalReminderScheduler.openOverlaySettings(context)) m.error = "打开悬浮窗设置失败"
+                }, contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp)) {
+                    Text(if (sys.overlayAllowed) "悬浮窗设置 ›" else "开启应用外悬浮弹窗 ›")
+                }
+                TextButton(onClick = {
+                    if (!LocalReminderScheduler.openTodoChannelSettings(context)) m.error = "打开待办通知渠道设置失败"
+                }, contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp)) { Text("待办横幅渠道设置 ›") }
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                TextButton(onClick = { m.sendTestNotification() }, enabled = !m.busy, contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp)) { Text("立即测试 ›") }
+                TextButton(onClick = { m.scheduleDelayedTestNotification() }, enabled = !m.busy, contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp)) { Text("5秒后测试（切桌面） ›") }
+                TextButton(onClick = {
+                    if (!LocalReminderScheduler.openBatterySettings(context)) m.error = "打开电池优化设置失败"
+                }, contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp)) { Text("电池优化 ›") }
+            }
+            HorizontalDivider(color = TodayPalette.BorderSoft)
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text("早晚报功能总开关", style = MaterialTheme.typography.bodyMedium, color = TodayPalette.Ink)
+                    Text(
+                        if (cfg.briefingEnabled) "已开启：按早/晚简报时间发送本地提醒" else "已关闭：不会触发任何早晚报提醒或模型调用",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TodayPalette.InkSecondary,
+                    )
+                }
+                Switch(checked = cfg.briefingEnabled, onCheckedChange = { m.setBriefingEnabled(it) })
+            }
+            if (cfg.briefingEnabled) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text("早晚报到点自动调用模型", style = MaterialTheme.typography.bodySmall, color = TodayPalette.Ink)
+                        Text(
+                            if (cfg.briefingAutoExecute) "已开启：到点消耗模型额度生成简报" else "默认关闭：仅发本地提醒，零模型额度消耗",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (cfg.briefingAutoExecute) TodayPalette.Warning.text else TodayPalette.Muted,
+                        )
+                    }
+                    Switch(checked = cfg.briefingAutoExecute, onCheckedChange = { m.setBriefingAutoExecute(it) })
+                }
+            }
+            HorizontalDivider(color = TodayPalette.BorderSoft)
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text("安静时段（免打扰）", style = MaterialTheme.typography.bodyMedium, color = TodayPalette.Ink)
+                    Text(
+                        "安静时段内，定时任务与早晚报自动顺延到结束时间再提醒；手动设置的待办到期提醒不受影响。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TodayPalette.InkSecondary,
+                    )
+                }
+                Switch(
+                    checked = cfg.quietHours.enabled,
+                    onCheckedChange = { nextEnabled ->
+                        quietError = null
+                        m.saveReminderConfig(cfg.copy(quietHours = cfg.quietHours.copy(enabled = nextEnabled)))
+                    },
+                )
+            }
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                OutlinedTextField(
+                    value = quietStart,
+                    onValueChange = { quietStart = it; quietError = null },
+                    label = { Text("开始 HH:mm") },
+                    singleLine = true,
+                    isError = !ReminderEngine.isValidTimeHm(quietStart),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii),
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(12.dp),
+                )
+                OutlinedTextField(
+                    value = quietEnd,
+                    onValueChange = { quietEnd = it; quietError = null },
+                    label = { Text("结束 HH:mm") },
+                    singleLine = true,
+                    isError = !ReminderEngine.isValidTimeHm(quietEnd),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii),
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(12.dp),
+                )
+            }
+            quietError?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = TodayPalette.Danger.text) }
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                TextButton(onClick = {
+                    runCatching { context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}"))) }
+                        .onFailure { m.error = "打开系统应用设置失败，请从手机系统设置进入" }
+                }, contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp)) { Text("系统应用详情 ›") }
+                TextButton(
+                    onClick = {
+                        if (!ReminderEngine.isValidTimeHm(quietStart) || !ReminderEngine.isValidTimeHm(quietEnd)) {
+                            quietError = "请输入有效的 24 小时制时间（如 23:00 和 07:00）"
+                        } else {
+                            quietError = null
+                            m.saveReminderConfig(cfg.copy(quietHours = QuietHoursConfig(cfg.quietHours.enabled, quietStart.trim(), quietEnd.trim())))
+                        }
+                    },
+                    enabled = !m.busy,
+                ) { Text("保存安静时段") }
+            }
+            if (m.reminderLogs.isNotEmpty()) {
+                HorizontalDivider(color = TodayPalette.BorderSoft)
+                Text("最近提醒与执行记录", style = MaterialTheme.typography.labelLarge, color = TodayPalette.InkSecondary)
+                m.reminderLogs.take(5).forEach { entry ->
+                    Text(
+                        "${entry.timestamp} · [${entry.kind}] ${entry.title} — ${entry.outcome}" +
+                            if (entry.detail.isNotBlank()) "（${entry.detail.take(60)}）" else "",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = TodayPalette.Muted,
+                    )
+                }
+            }
+        }
         SettingsSection("能力与连接") {
-            Text("已具备：云端文字对话、本地记忆与待办、独立文本任务。", style = MaterialTheme.typography.bodyMedium, color = TodayPalette.Ink)
+            Text("已具备：云端文字对话、本地记忆与待办、独立文本任务、本地到期提醒、定时任务与早晚报（可选自动执行）与安静时段。", style = MaterialTheme.typography.bodyMedium, color = TodayPalette.Ink)
             Text("电脑执行端：可选配置，任务页可手动发送及读取结果；连接状态以实际请求结果为准。手机不执行 Shell。", style = MaterialTheme.typography.bodySmall, color = TodayPalette.InkSecondary)
             Text("应用连接、微信通道、技能管理、图片与文件理解：尚未接入。", style = MaterialTheme.typography.bodySmall, color = TodayPalette.Muted)
-        }
-        SettingsSection("通知与后台") {
-            Text("系统提醒与定时执行尚未接入。填写提醒要求只保存记录。", style = MaterialTheme.typography.bodyMedium, color = TodayPalette.Ink)
-            Text("当前没有常驻后台服务，系统可能终止运行；已中断任务需显式重试。", style = MaterialTheme.typography.bodySmall, color = TodayPalette.InkSecondary)
-            TextButton(onClick = {
-                runCatching { context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}"))) }
-                    .onFailure { m.error = "打开系统应用设置失败，请从手机系统设置进入" }
-            }, contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp)) { Text("打开系统应用设置 ›") }
         }
         SettingsSection("关于个人助理") {
             Text("版本 $version · 手机本地优先", style = MaterialTheme.typography.bodyMedium, color = TodayPalette.Ink)

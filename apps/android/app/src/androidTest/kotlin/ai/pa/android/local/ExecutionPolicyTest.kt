@@ -18,6 +18,11 @@ class ExecutionPolicyTest : InstrumentationTestCase() {
         assertFalse(ExecutionPolicy.explicitMemory("他说记住我喜欢蛋糕", "喜欢蛋糕"))
         assertTrue(ExecutionPolicy.todoAllowed("帮我记录明天9点上课"))
         assertTrue(ExecutionPolicy.todoGrounded("明天 9 点上课", "帮我记录我明天9点要上课"))
+        assertTrue(ExecutionPolicy.todoGrounded("打 Codeforces", "32分钟之后要打cold forces，记得提醒我。"))
+        assertTrue(ExecutionPolicy.todoGrounded("Codeforces 比赛", "记录这场等会提醒我。\n10分钟之后cold forces有比赛。"))
+        assertTrue(ExecutionPolicy.isTodoFollowupReference("记录这场等会提醒我。"))
+        assertTrue(ExecutionPolicy.todoGrounded("参加周会", "明天上午10点开周会，提醒我"))
+        assertFalse(ExecutionPolicy.todoGrounded("打篮球", "32分钟之后要打cold forces，记得提醒我。"))
         assertFalse(ExecutionPolicy.todoGrounded("给老师打电话", "帮我记录我明天9点要上课"))
         assertFalse(ExecutionPolicy.todoGrounded("喜欢抹茶蛋糕", "帮我记录我喜欢抹茶蛋糕"))
         assertFalse(ExecutionPolicy.todoAllowed("不要记录明天9点上课"))
@@ -27,5 +32,26 @@ class ExecutionPolicyTest : InstrumentationTestCase() {
         assertTrue(ExecutionPolicy.shortOnly("讲一个小故事，记住我爱蛋糕"))
         assertFalse(ExecutionPolicy.shortOnly("并行处理一个项目以及一个小故事"))
         assertEquals("故事结尾。", ExecutionPolicy.replyContent("故事结尾。—— 已帮你记下：口味。"))
+        assertEquals("", ExecutionPolicy.replyContent("好，这条待办已帮你记下，两分钟后提醒你喝水。"))
+        assertEquals("", ExecutionPolicy.replyContent("好，32 分钟后打 Codeforces，已记为待办，提醒是否生效以本地执行回执为准。"))
+        assertEquals("明天记得多喝水。", ExecutionPolicy.replyContent("明天记得多喝水。这条待办已帮你记下。"))
+
+        // 0.5.35: Deterministic direct-todo fallback when model omits `todos` on explicit reminder requests.
+        assertEquals(ChatPlanCodec.TodoSpec("回寝室", "一分钟后"), ExecutionPolicy.extractDirectTodo("一分钟后提醒我回寝室"))
+        assertEquals(ChatPlanCodec.TodoSpec("买牙杯牙刷毛巾", "一个小时之后"), ExecutionPolicy.extractDirectTodo("一个小时之后记得提醒我买牙杯牙刷毛巾"))
+        assertEquals(ChatPlanCodec.TodoSpec("开会", "明天上午9点"), ExecutionPolicy.extractDirectTodo("明天上午9点提醒我开会"))
+        assertEquals(ChatPlanCodec.TodoSpec("回寝室", "一分钟后"), ExecutionPolicy.extractDirectTodo("提醒我一分钟后回寝室"))
+        assertEquals(ChatPlanCodec.TodoSpec("开组会", "明天下午3点"), ExecutionPolicy.extractDirectTodo("明天下午3点开组会，提前15分钟提醒我"))
+        assertEquals(ChatPlanCodec.TodoSpec("给老师发邮件", ""), ExecutionPolicy.extractDirectTodo("提醒我给老师发邮件"))
+        assertEquals(ChatPlanCodec.TodoSpec("交周报", "明天9点"), ExecutionPolicy.extractDirectTodo("帮我记个待办：明天9点交周报"))
+
+        // Negative guards: never create todos for negations, schedules, questions, memory facts, or bare pronouns.
+        assertNull(ExecutionPolicy.extractDirectTodo("不要提醒我回寝室"))
+        assertNull(ExecutionPolicy.extractDirectTodo("每天早上9点提醒我喝水"))
+        assertNull(ExecutionPolicy.extractDirectTodo("我有哪些待办？"))
+        assertNull(ExecutionPolicy.extractDirectTodo("取消回寝室提醒"))
+        assertNull(ExecutionPolicy.extractDirectTodo("记录这场等会提醒我。"))
+        assertNull(ExecutionPolicy.extractDirectTodo("帮我记住我喜欢吃抹茶蛋糕"))
+        assertNull(ExecutionPolicy.extractDirectTodo("记得提醒我"))
     }
 }
