@@ -1279,6 +1279,7 @@ CR-002 影响：增加需求关口，保留 R0～R9 编号与顺序。
 - **实际界面与启动**：0.7.5 设置页实际点击“检查更新”显示“当前已是最新版本”；最终交付 APK 重新安装并冷启动成功，MainActivity 为 top resumed，见 [cr025-ui-status.txt](../trials/cr025-ui-status.txt)、[cr025-launch.txt](../trials/cr025-launch.txt)。
 - **交付产物**：[0.7.5 普通 debug APK](../trials/personal-assistant-0.7.5-debug.apk)，`versionCode = 50`，大小 `33,455,828` 字节，SHA-256 `18E368A090F9031A3D5D32A367A8C271EAAA0BD015F98E3F0DBC3510F17D594D`；v2 签名校验通过。
 - **验收边界**：以上为模拟器、公开测试 APK 和自有服务器证据，尚未用户真机验收。当前服务器与安装版同为 0.7.5，因此“发现新版本→下载→覆盖安装”的完整 UI 需在下一发布版复测；本轮已分别验证新版本清单解析、真实下载和系统安装页。CR-021 之后的真机 G5 项目仍未完成，云备份保持暂停。
+- **版本管理**：CR-021～CR-025 功能检查点 `4c391c3bed589f417e2bf4c76de917ba93b89cb9` 已提交并推送现有私有分支 `fix/task-continuation-reliability`；`main` 与仓库可见性未改。
 
 ### LOG-101：CR-024 输入区左滑快捷气泡与待发消息状态
 
