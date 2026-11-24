@@ -104,6 +104,7 @@ class BackupArchiveTest : InstrumentationTestCase() {
         try {
             val store = LocalStore(context)
             store.saveFile("life/diary/2026-11-17/fixture.md", "# diary\nSynthetic diary", null)
+            store.saveFile("awards/fixture.md", "# award\nSynthetic award", null)
             store.addTodo("synthetic todo", "", "backup", "one", "pending_time")
             store.appendChat("user", "synthetic chat")
             File(root, "private-key.txt").writeText("credential sentinel")
@@ -112,6 +113,7 @@ class BackupArchiveTest : InstrumentationTestCase() {
             val raw = archive(store.exportFiles())
             val p = BackupArchive.preview(ByteArrayInputStream(raw))
             assertEquals(1, p.diaryDocuments); assertEquals(1, p.events)
+            assertTrue(unpack(raw).any { it.first == "personal/awards/fixture.md" })
             assertFalse(unpack(raw).any { it.first.contains("private-key") || it.first.contains("assistant-archive") })
             assertEquals(before, store.exportFiles().associate { it.first to it.second.toList() })
         } finally {

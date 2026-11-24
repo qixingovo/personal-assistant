@@ -552,6 +552,39 @@ class UiVisualCaptureTest : InstrumentationTestCase() {
             Thread.sleep(350)
             capture("ui-0525-library.png")
 
+            click("待办")
+            waitForText("待办目录与事项导航")
+            click("待办目录与事项导航")
+            waitForText("待办 Wiki 索引")
+            waitForText("当前待办（")
+            waitForText("添加日期")
+            waitForText("截止日期")
+            waitForText("完成日期")
+            assertNull("Wiki source must be collapsed by default", node(freshRoot(), "Markdown 内容"))
+            clickExactText("完成日期")
+            waitForText("整理学习环境清单")
+            Thread.sleep(250)
+            capture("ui-061-todo-wiki.png")
+            for (step in 0 until 30) {
+                if(node(freshRoot(), "查看 Wiki Markdown 与手写区") != null) break
+                scrollForward(freshRoot())
+                instrumentation.waitForIdleSync()
+                Thread.sleep(100)
+            }
+            click("查看 Wiki Markdown 与手写区")
+            for (step in 0 until 20) {
+                if(node(freshRoot(), "保存手写区") != null) break
+                scrollForward(freshRoot())
+                instrumentation.waitForIdleSync()
+                Thread.sleep(100)
+            }
+            waitForText("保存手写区")
+            capture("ui-061-todo-source.png")
+            click("‹ 资料")
+            waitForText("待办目录与事项导航")
+            click("‹ 资料")
+            waitForText("个人资料")
+
             // CR-017 (1A + Plan A): Open unified Memory Management hub from Library and verify 3-tab structure & boundary notice.
             click("记忆管理")
             waitForText("当前生效 (")
@@ -697,6 +730,26 @@ class UiVisualCaptureTest : InstrumentationTestCase() {
         val list = mutableListOf<AccessibilityNodeInfo>()
         allNodes(root, value, list)
         return list.size
+    }
+
+    private fun clickExactText(value: String) {
+        repeat(30) {
+            val matches = mutableListOf<AccessibilityNodeInfo>()
+            allNodes(freshRoot(), value, matches)
+            var target = matches.firstOrNull {
+                it.text?.toString() == value || it.contentDescription?.toString() == value
+            }
+            while (target != null && !target.isClickable) target = target.parent
+            if (target != null) {
+                assertTrue("Failed exact click on $value", target.performAction(AccessibilityNodeInfo.ACTION_CLICK))
+                instrumentation.waitForIdleSync()
+                return
+            }
+            scrollForward(freshRoot())
+            instrumentation.waitForIdleSync()
+            Thread.sleep(100)
+        }
+        fail("No exact clickable text: $value")
     }
 
     private fun clickLast(value: String) {

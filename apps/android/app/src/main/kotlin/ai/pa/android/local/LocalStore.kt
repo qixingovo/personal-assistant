@@ -74,9 +74,9 @@ class LocalStore private constructor(private val root: File, private val isolate
         ))
     }
 
-    fun appendChat(type: String, content: String, operationId: String = ""): Unit = synchronized(lock) {
+    fun appendChat(type: String, content: String, operationId: String = "", attachments: JsonArray = JsonArray(emptyList())): Unit = synchronized(lock) {
         requireEventType(type)
-        changeState { state -> state.with("events", appendEvent(state.array("events"), type, content, operationId)) }
+        changeState { state -> state.with("events", appendEvent(state.array("events"), type, content, operationId, attachments)) }
     }
 
     /** Payload is an opaque immutable runtime plan; it may contain personal data, never credentials. */
@@ -1113,48 +1113,47 @@ class LocalStore private constructor(private val root: File, private val isolate
 
     private fun todoIndexBlock(todos: List<JsonObject>): String = buildString {
         append(TODO_INDEX_START).append('\n')
-        append("# 待办目录\n\n")
-        append("本目录保存待办 Markdown 原文。本索引从原文重建，可在管理块外记录个人笔记。\n\n")
-        append("## active 目录\n\n")
-        append("`active/` 保存当前管理的事项原文。`pending` 和 `done` 均可留在此处；完成事项后保留原文件。\n")
-        append("归档后，事项退出当前目录索引。目录名 `active` 表示当前管理，并非仅指未完成。\n\n")
-        append("## 字段说明\n\n")
-        append("- `due`：事项时间或截止时间，保留用户原话；空值表示尚未指定。\n")
-        append("- `source`：事项来源，用于追溯输入。\n")
-        append("- `operation_id`：来源内的操作标识，用于重试去重。\n")
-        append("- `reminder_status`：提醒准备状态。`pending_time` 表示待补充提醒时间；`not_scheduled` 表示尚未调度；空值表示未记录提醒状态。\n")
-        append("- `reminder_text`：用户提出的提醒要求原文，与事项时间分开保存。\n\n")
-        append("当前仅保存提醒要求，系统通知尚未生效。保存事项或填写提醒时间均不代表已设置通知。\n")
-        for ((status, heading) in listOf("pending" to "未完成", "done" to "已完成")) {
-            append("\n## ").append(heading).append('\n').append('\n')
-            val group = todos.filter { it.text("status") == status }
-            if (group.isEmpty()) append("暂无事项。\n")
-            for (todo in group) {
-                val path = todo.text("path")
-                // Never reconstruct a path from id/title: arbitrary validated filenames are valid.
-                require(path.startsWith("todo/active/") && committedExists(resolvePath(path))) { "Invalid todo index target" }
-                val relative = path.removePrefix("todo/")
-                val reminder = when (todo.text("reminder_status")) {
-                    "pending_time" -> "待补充提醒时间"
-                    "not_scheduled" -> "尚未调度通知"
-                    "" -> "未记录提醒状态"
-                    else -> "未知状态：${todo.text("reminder_status")}"
-                }
-                append("- [").append(indexText(todo.text("title"))).append("](<")
-                    .append(indexLink(relative)).append(">)；时间：")
-                    .append(indexText(todo.text("due").ifBlank { "未指定" }))
-                val resolvedAt = todo.text("due_at")
-                if (resolvedAt.isNotBlank() && resolvedAt != todo.text("due")) {
-                    append("（推算：").append(indexText(resolvedAt)).append("）")
-                }
-                append("；提醒：").append(indexText(reminder))
-                if (todo.text("reminder_text").isNotBlank()) {
-                    append("；提醒要求：").append(indexText(todo.text("reminder_text")))
-                }
+        append("# 待办 Wiki 索引\n\n")
+        append("本索引从待办原文自动重建；管理块外的个人笔记保持不变。Wiki 链接只指向原文，不复制事项正文。\n\n")
+        append("## 当前待办\n\n")
+        append("仅显示全部未完成与今日完成；昨日及更早的完成事项仍可在「按完成日期」中检索。\n\n")
+        val current = TodoDates.currentTodos(todos)
+        if(current.isEmpty()) append("暂无当前事项。\n")
+        current.forEach { appendWikiTodo(it, detailed = true) }
+        for ((kind, heading) in listOf(
+            TodoDates.Kind.CREATED to "按添加日期",
+            TodoDates.Kind.DUE to "按截止日期",
+            TodoDates.Kind.COMPLETED to "按完成日期",
+        )) {
+            append("\n## ").append(heading).append("\n\n")
+            val groups = TodoDates.grouped(todos, kind)
+            if(groups.isEmpty()) append("暂无事项。\n")
+            val dates = groups.keys.sortedWith(
+                compareByDescending<String> { Regex("^\\d{4}-\\d{2}-\\d{2}$").matches(it) }.thenByDescending { it }
+            )
+            for (date in dates) {
+                append("### ").append(date).append("\n\n")
+                groups.getValue(date).forEach { appendWikiTodo(it, detailed = false) }
                 append('\n')
             }
         }
         append(TODO_INDEX_END)
+    }
+
+    private fun StringBuilder.appendWikiTodo(todo: JsonObject, detailed: Boolean) {
+        val path = todo.text("path")
+        require(path.startsWith("todo/active/") && committedExists(resolvePath(path))) { "Invalid todo index target" }
+        val relative = path.removePrefix("todo/")
+        append("- [[").append(indexLink(relative)).append('|').append(indexText(todo.text("title"))).append("]]")
+        val done = todo.text("status") == "done"
+        append("；状态：").append(if(done && TodoDates.isCurrent(todo)) "今日完成" else if(done) "已完成" else "未完成")
+        if(detailed) {
+            append("；截止：").append(indexText(todo.text("due").ifBlank { todo.text("due_at") }.ifBlank { "未指定" }))
+            val reminder = todo.text("reminder_text")
+            if(reminder.isNotBlank()) append("；提醒：").append(indexText(reminder))
+            else if(todo.text("reminder_status") == "pending_time") append("；提醒：待补充提前量或时间")
+        }
+        append('\n')
     }
 
     /** Entities neutralize Markdown/HTML punctuation; all line/control separators stay on one line. */
@@ -1318,10 +1317,11 @@ class LocalStore private constructor(private val root: File, private val isolate
         }
     }
 
-    private fun appendEvent(events: JsonArray, type: String, content: String, operationId: String): JsonArray {
+    private fun appendEvent(events: JsonArray, type: String, content: String, operationId: String, attachments: JsonArray = JsonArray(emptyList())): JsonArray {
         if (operationId.isNotEmpty()) {
             events.map { it.jsonObject }.singleOrNull { it.text("operation_id") == operationId }?.let {
-                if (it.text("type") != type || it.text("content") != content) {
+                if (it.text("type") != type || it.text("content") != content ||
+                    (it["attachments"] as? JsonArray ?: JsonArray(emptyList())) != attachments) {
                     throw StoreException("OPERATION_CONFLICT", "Event operation id already has different input")
                 }
                 return events
@@ -1329,6 +1329,7 @@ class LocalStore private constructor(private val root: File, private val isolate
         }
         val event = buildJsonObject {
             put("id", newId()); put("type", type); put("content", content); put("created_at", now()); put("operation_id", operationId)
+            if(attachments.isNotEmpty()) put("attachments", attachments)
         }
         return JsonArray(events + event)
     }
@@ -1355,7 +1356,7 @@ class LocalStore private constructor(private val root: File, private val isolate
         private const val MAX_DOCUMENT_BYTES = 256 * 1024
         private const val MAX_STATE_BYTES = 32 * 1024 * 1024
         private val locks = ConcurrentHashMap<String, Any>()
-        private val personalDomains = setOf("learning", "life", "projects", "todo", "journal", "inbox")
+        private val personalDomains = setOf("learning", "life", "projects", "todo", "journal", "inbox", "awards")
         private val contextDomains = setOf("learning", "life", "projects")
         private val taskKinds = setOf("general", "coding", "research")
         private val taskStatuses = setOf("draft", "queued", "running", "completed", "failed", "interrupted", "waiting_computer", "cancelled")
@@ -1735,8 +1736,9 @@ class LocalStore private constructor(private val root: File, private val isolate
                 rawIndex(LEGACY_TODO_INDEX)
                 indexStore = LocalStore(indexRoot)
                 verify("todo index exact legacy template migrates on init") {
-                    indexContent().startsWith(TODO_INDEX_START) && indexContent().contains("# 待办目录") &&
-                        !indexContent().contains("This directory") && indexContent().contains("系统通知尚未生效")
+                    indexContent().startsWith(TODO_INDEX_START) && indexContent().contains("# 待办 Wiki 索引") &&
+                        !indexContent().contains("This directory") && indexContent().contains("## 按添加日期") &&
+                        indexContent().contains("## 按截止日期") && indexContent().contains("## 按完成日期")
                 }
                 val customNotes = "# 我的目录\r\n\r\n保留笔记  \r\nThis directory stores your own Markdown documents."
                 rawIndex(customNotes)
@@ -1750,8 +1752,8 @@ class LocalStore private constructor(private val root: File, private val isolate
                 verify("todo index add refreshes on index read and preserves outside bytes") {
                     val content = indexContent()
                     content.startsWith(prefixNotes + TODO_INDEX_START) && content.endsWith(TODO_INDEX_END + suffixNotes) &&
-                        content.contains("[索引事项](<active/$indexTodo.md>)") && content.contains("时间：明天9点") &&
-                        content.contains("待补充提醒时间")
+                        content.contains("[[active/$indexTodo.md|索引事项]]") && content.contains("截止：明天9点") &&
+                        content.contains("待补充提前量或时间")
                 }
                 val indexFile = indexStore.resolvePath(TODO_INDEX_PATH)
                 val stableBytes = indexStore.readMarkdownBytes(TODO_INDEX_PATH)
@@ -1775,18 +1777,20 @@ class LocalStore private constructor(private val root: File, private val isolate
                 verify("todo index completion groups without moving original") {
                     indexStore.listFiles()
                     val content = indexStore.readDocument(TODO_INDEX_PATH).text("content")
-                    !content.substringBefore("## 已完成").contains("修改事项") &&
-                        content.substringAfter("## 已完成").contains("修改事项") && indexStore.resolvePath(indexTodoPath).isFile
+                    content.substringAfter("## 按完成日期").contains("修改事项") &&
+                        content.substringAfter("## 当前待办").substringBefore("## 按添加日期").contains("今日完成") &&
+                        indexStore.resolvePath(indexTodoPath).isFile
                 }
                 indexStore.setTodoDone(indexTodo, false)
                 verify("todo index undo completion refreshes on export") {
                     val exported = indexStore.decodeUtf8(indexStore.exportFiles().single { it.first == "personal/$TODO_INDEX_PATH" }.second)
-                    exported.substringBefore("## 已完成").contains("修改事项") && !exported.substringAfter("## 已完成").contains("修改事项")
+                    exported.substringAfter("## 当前待办").substringBefore("## 按添加日期").contains("修改事项") &&
+                        !exported.substringAfter("## 按完成日期").contains("修改事项")
                 }
                 indexStore.updateTodoReminder(indexTodo, "提前10分钟")
                 indexStore = LocalStore(indexRoot)
                 verify("todo index reminder and restart reflect original requirements") {
-                    indexContent().contains("尚未调度通知；提醒要求：提前10分钟")
+                    indexContent().contains("提醒：提前10分钟")
                 }
                 val safePath = "todo/active/my task(笔记)#1.md"
                 val escapedTitle = "[标题](javascript:alert(1))\n# 假分组\r\n<script>& `代码`"
@@ -1806,15 +1810,15 @@ class LocalStore private constructor(private val root: File, private val isolate
                     indexStore.listFiles()
                     indexStore.readDocument(TODO_INDEX_PATH).text("content").contains("外部修订时间")
                 }
-                rawIndex(indexContent().replace("# 待办目录", "# 外部修改生成块"))
+                rawIndex(indexContent().replace("# 待办 Wiki 索引", "# 外部修改生成块"))
                 verify("todo index rebuild discards externally edited generated content") {
-                    indexStore.rebuildTodoIndex().text("content").contains("# 待办目录") && !indexContent().contains("外部修改生成块")
+                    indexStore.rebuildTodoIndex().text("content").contains("# 待办 Wiki 索引") && !indexContent().contains("外部修改生成块")
                 }
                 val savedIndex = indexStore.readFile(TODO_INDEX_PATH)
-                val editedIndex = savedIndex.text("content").replace("# 待办目录", "# 用户篡改生成内容") + "用户新增笔记\r\n"
+                val editedIndex = savedIndex.text("content").replace("# 待办 Wiki 索引", "# 用户篡改生成内容") + "用户新增笔记\r\n"
                 val indexSaved = indexStore.saveFile(TODO_INDEX_PATH, editedIndex, savedIndex.text("revision"))
                 verify("todo index save CAS preserves notes but restores generated facts") {
-                    indexSaved.text("content").contains("# 待办目录") && !indexSaved.text("content").contains("用户篡改生成内容") &&
+                    indexSaved.text("content").contains("# 待办 Wiki 索引") && !indexSaved.text("content").contains("用户篡改生成内容") &&
                         indexSaved.text("content").endsWith(suffixNotes + "用户新增笔记\r\n") &&
                         conflict { indexStore.saveFile(TODO_INDEX_PATH, "覆盖旧版本", savedIndex.text("revision")) } &&
                         conflict { indexStore.saveFile(TODO_INDEX_PATH, "create-only", null) }
@@ -1871,7 +1875,7 @@ class LocalStore private constructor(private val root: File, private val isolate
                 indexStore.saveFile("learning/index.md", "INDEX_NOT_A_MODEL_FACT", contextIndex.text("revision"))
                 verify("todo index and domain navigation excluded from model facts") {
                     !indexStore.contextFor("learning").contains("INDEX_NOT_A_MODEL_FACT") &&
-                        listOf("learning", "life", "projects").none { indexStore.contextFor(it).contains("待办目录") }
+                        listOf("learning", "life", "projects").none { indexStore.contextFor(it).contains("待办 Wiki 索引") || indexStore.contextFor(it).contains("按完成日期") }
                 }
                 locks.remove(indexRoot.canonicalPath)
                 // Corrupt only the isolated fixture; ensure errors never silently reset state.

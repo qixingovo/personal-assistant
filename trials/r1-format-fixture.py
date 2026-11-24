@@ -16,7 +16,8 @@ FIXTURE_SECRET = "fixture-secret-must-not-leak"
 MODELS = frozenset({"json-contract", "plain", "missing", "truncated",
                     "reasoning-only", "blank-json", "empty-reasoning",
                     "unsupported", "content-filter", "diag-contract", "aborted",
-                    "insufficient-system-resource", "main-contract"})
+                    "insufficient-system-resource", "main-contract",
+                    "attachment-text", "attachment-vision"})
 REPLY = "我是你的手机个人助理"
 DIAGNOSTIC_TEXT_SYSTEM = "This is a connectivity test. Reply only with OK."
 DIAGNOSTIC_JSON_SYSTEM = (
@@ -124,6 +125,58 @@ def main_contract(body):
     return True
 
 
+def attachment_contract(body, vision):
+    """Validate current-turn read-only attachment requests without retaining content."""
+    if "response_format" in body:
+        return False
+    messages = body.get("messages")
+    if not isinstance(messages, list) or len(messages) != 2:
+        return False
+    if messages[0].get("role") != "system" or "附件只读问答模块" not in messages[0].get("content", ""):
+        return False
+    last = messages[1]
+    if last.get("role") != "user":
+        return False
+    content = last.get("content")
+    if vision:
+        if not isinstance(content, list) or len(content) < 2:
+            return False
+        text_part = content[0]
+        image_parts = content[1:]
+        if text_part.get("type") != "text":
+            return False
+        valid_images = all(part.get("type") == "image_url" and
+                           part.get("image_url", {}).get("url", "").startswith("data:image/jpeg;base64,")
+                           for part in image_parts)
+        if "Synthetic document body" in text_part.get("text", ""):
+            return len(image_parts) == 1 and valid_images
+        if "分析这六张图片" in text_part.get("text", ""):
+            return len(image_parts) == 6 and valid_images
+        return False
+    return (isinstance(content, str) and "Synthetic document body" in content and
+            "行" in content and "总结" in content)
+
+
+def attachment_rejection_metadata(body):
+    """Structure-only diagnostics; never emits text, image data, URLs or credentials."""
+    messages = body.get("messages") if isinstance(body.get("messages"), list) else []
+    roles = [message.get("role") if isinstance(message, dict) else "invalid" for message in messages]
+    kinds = [type(message.get("content")).__name__ if isinstance(message, dict) else "invalid" for message in messages]
+    system = messages[0].get("content", "") if messages and isinstance(messages[0], dict) else ""
+    last = messages[-1].get("content") if messages and isinstance(messages[-1], dict) else None
+    text = last if isinstance(last, str) else ""
+    if isinstance(last, list) and last and isinstance(last[0], dict):
+        text = last[0].get("text", "")
+    return {
+        "keys": sorted(body.keys()), "message_count": len(messages), "roles": roles,
+        "content_kinds": kinds, "text_length": len(text),
+        "system_marker": isinstance(system, str) and "附件只读问答模块" in system,
+        "prompt_header": "附件问答" in text, "asset_name": "document.txt" in text,
+        "document_marker": "Synthetic document body" in text,
+        "line_marker": "行" in text, "query_marker": "总结" in text,
+    }
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -182,6 +235,14 @@ class Handler(BaseHTTPRequestHandler):
         if model == "diag-contract" and not diagnostic_contract(body):
             self.send_json(400, {"error": "invalid diagnostic contract: " + FIXTURE_SECRET})
             return
+        if model == "attachment-text" and not attachment_contract(body, False):
+            print("attachment text rejected: " + json.dumps(attachment_rejection_metadata(body)), flush=True)
+            self.send_json(400, {"error": "invalid document attachment contract: " + FIXTURE_SECRET})
+            return
+        if model == "attachment-vision" and not attachment_contract(body, True):
+            print("attachment vision rejected: " + json.dumps(attachment_rejection_metadata(body)), flush=True)
+            self.send_json(400, {"error": "invalid vision attachment contract: " + FIXTURE_SECRET})
+            return
         if model == "unsupported":
             self.send_json(400, {"error": {
                 "message": "response_format json_object unsupported: " + FIXTURE_SECRET,
@@ -194,6 +255,8 @@ class Handler(BaseHTTPRequestHandler):
         if model == "diag-contract":
             content = (json.dumps({"reply": "OK", "tasks": [], "memory": [], "todos": []})
                        if fmt == "json_object" else "OK")
+        elif model in {"attachment-text", "attachment-vision"}:
+            content = "附件合成回复【document.txt，第 1–2 行】"
         elif model == "plain" or (model == "json-contract" and fmt != "json_object"):
             content = REPLY
         elif model == "missing":

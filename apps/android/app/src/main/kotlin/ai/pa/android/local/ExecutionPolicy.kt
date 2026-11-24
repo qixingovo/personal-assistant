@@ -14,7 +14,50 @@ internal object ExecutionPolicy {
     /** True when the user's message is a short follow-up referring to a just-mentioned event (e.g. "记录这场等会提醒我", "提醒我"). */
     fun isTodoFollowupReference(source: String): Boolean =
         todoAllowed(source) &&
-            Regex("这场|这个|这条|这件事|那场|那个|刚才|上面|等会|等一下|记下来|记录下|记为待办|记成待办|提醒我").containsMatchIn(source)
+            (Regex("这场|这个|这条|这件事|那场|那个|刚才|上面|等会|等一下|记下来|记录下|记为待办|记成待办|提醒我").containsMatchIn(source) ||
+                isBareTodoConfirmation(source))
+
+    fun isBareTodoConfirmation(source: String): Boolean =
+        source.trim().trimEnd('。', '！', '!', ' ', '\t') in setOf("记下", "记一下", "记下来", "记录下", "记录", "记录一下", "记录下来", "记为待办", "记成待办")
+
+    /** Full-turn, colloquial answer to "how early should I remind?"; never used on arbitrary prose. */
+    fun normalizeReminderFollowup(source: String): String? {
+        val text = source.trim()
+        if (Regex("^(?:(?:当天|当时|到时|准时)(?:提醒)?|准时提醒)(?:吧)?[。！!]?$").matches(text)) return "准时提醒"
+        val match = Regex("^(?:提前\\s*)?(\\d+|[零一二三四五六七八九十两]+|半)\\s*个?\\s*(分钟|分|小时|钟头|天|日)(?:\\s*(?:吧|就行|就可以|即可))?[。！!]?$").matchEntire(text)
+            ?: return null
+        val rawNumber = match.groupValues[1]
+        val unit = match.groupValues[2]
+        val normalized = if (rawNumber == "半" && unit in setOf("小时", "钟头")) {
+            "提前30分钟"
+        } else {
+            val number = parseReminderNumber(rawNumber) ?: return null
+            val normalizedUnit = when(unit) {
+                "分" -> "分钟"
+                "钟头" -> "小时"
+                "日" -> "天"
+                else -> unit
+            }
+            "提前$number$normalizedUnit"
+        }
+        return normalized.takeIf { ReminderEngine.parseLeadMinutes(it) != null }
+    }
+
+    private fun parseReminderNumber(raw: String): Int? {
+        raw.toIntOrNull()?.let { return it }
+        val digits = mapOf('零' to 0, '一' to 1, '二' to 2, '两' to 2, '三' to 3, '四' to 4,
+            '五' to 5, '六' to 6, '七' to 7, '八' to 8, '九' to 9)
+        if (raw.length == 1) return digits[raw[0]]
+        if (raw == "十") return 10
+        if ('十' in raw && raw.length <= 3) {
+            val before = raw.substringBefore('十')
+            val after = raw.substringAfter('十')
+            val tens = if (before.isEmpty()) 1 else digits[before.singleOrNull()] ?: return null
+            val ones = if (after.isEmpty()) 0 else digits[after.singleOrNull()] ?: return null
+            return tens * 10 + ones
+        }
+        return null
+    }
 
     /**
      * Deterministic safety net when the user gives an explicit, unambiguous one-off reminder/todo

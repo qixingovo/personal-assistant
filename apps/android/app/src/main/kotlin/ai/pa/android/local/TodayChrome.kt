@@ -11,6 +11,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -38,6 +39,7 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.HorizontalDivider
@@ -50,7 +52,9 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -63,6 +67,7 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -70,8 +75,11 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Popup
+import androidx.compose.ui.window.PopupProperties
 import kotlin.math.cos
 import kotlin.math.sin
 
@@ -193,6 +201,38 @@ private fun TodayAvatar() {
     }
 }
 
+@Composable
+private fun ComposerQuickActionsPopup(onDismiss: () -> Unit, onSelect: (ComposerMode) -> Unit) {
+    val offsetY = with(LocalDensity.current) { (-64).dp.roundToPx() }
+    Popup(
+        offset = IntOffset(0, offsetY),
+        onDismissRequest = onDismiss,
+        properties = PopupProperties(focusable = true),
+    ) {
+        Surface(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp),
+            shape = RoundedCornerShape(22.dp),
+            color = TodayPalette.CardPure,
+            border = BorderStroke(1.dp, TodayPalette.BorderSubtle),
+            shadowElevation = 8.dp,
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                listOf(ComposerMode.TODO, ComposerMode.PROFILE, ComposerMode.AWARDS, ComposerMode.WORD).forEach { mode ->
+                    TextButton(
+                        onClick = { onSelect(mode) },
+                        contentPadding = PaddingValues(horizontal = 2.dp, vertical = 4.dp),
+                        modifier = Modifier.weight(1f).heightIn(min = 44.dp)
+                            .semantics { contentDescription = "设为${mode.label}状态" },
+                    ) { Text(mode.label, color = TodayPalette.Primary, fontSize = 12.sp, maxLines = 1, softWrap = false) }
+                }
+                IconButton(onClick = onDismiss, modifier = Modifier.size(40.dp).semantics { contentDescription = "关闭快捷功能" }) {
+                    Text("×", color = TodayPalette.Muted, fontSize = 22.sp)
+                }
+            }
+        }
+    }
+}
+
 /** One surface for composer and navigation; only the navigation-bar inset is applied here. */
 @Composable
 internal fun TodayDock(
@@ -203,9 +243,17 @@ internal fun TodayDock(
     onSend: () -> Unit,
     sendEnabled: Boolean,
     showComposer: Boolean,
+    attachments: List<AttachmentAsset> = emptyList(),
+    onAddAttachments: () -> Unit = {},
+    onOpenAttachment: (AttachmentAsset) -> Unit = {},
+    onRemoveAttachment: (String) -> Unit = {},
+    actionsEnabled: Boolean = true,
+    composerMode: ComposerMode = ComposerMode.CHAT,
+    onComposerModeChange: (ComposerMode) -> Unit = {},
 ) {
     val imeOpen = WindowInsets.ime.getBottom(LocalDensity.current) > 0
     val compactTabs = imeOpen && showComposer
+    var quickActionsOpen by remember(showComposer) { mutableStateOf(false) }
     Surface(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(topStart = if (compactTabs) 18.dp else 24.dp, topEnd = if (compactTabs) 18.dp else 24.dp),
@@ -214,52 +262,99 @@ internal fun TodayDock(
     ) {
         Column(Modifier.navigationBarsPadding().padding(top = if (showComposer) 6.dp else 4.dp, bottom = 2.dp)) {
             if (showComposer) {
+                Box(Modifier.fillMaxWidth()) {
                 Surface(
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp),
                     shape = RoundedCornerShape(22.dp),
                     color = Color(0xFFF3F7FB),
                     border = BorderStroke(1.dp, TodayPalette.BorderInput),
                 ) {
-                    Row(
-                        modifier = Modifier.padding(start = 14.dp, end = 2.dp, top = 2.dp, bottom = 2.dp),
-                        verticalAlignment = Alignment.Bottom,
-                    ) {
-                        BasicTextField(
-                            value = input,
-                            onValueChange = onInput,
-                            modifier = Modifier.weight(1f).heightIn(min = 40.dp)
-                                .semantics { contentDescription = "消息输入" },
-                            textStyle = MaterialTheme.typography.bodyLarge.copy(color = TodayPalette.Ink),
-                            cursorBrush = SolidColor(TodayPalette.Primary),
-                            maxLines = 4,
-                            decorationBox = { innerTextField ->
-                                Box(Modifier.padding(vertical = 8.dp), contentAlignment = Alignment.CenterStart) {
-                                    if (input.isEmpty()) Text("发消息…", color = TodayPalette.Muted, style = MaterialTheme.typography.bodyLarge)
-                                    innerTextField()
-                                }
-                            },
-                        )
-                        Spacer(Modifier.width(4.dp))
-                        IconButton(
-                            onClick = onSend,
-                            enabled = sendEnabled,
-                            modifier = Modifier.size(48.dp),
-                        ) {
-                            Box(
-                                modifier = Modifier.size(36.dp)
-                                    .clip(CircleShape)
-                                    .background(if (sendEnabled) TodayPalette.Primary else Color(0xFFDFE6EE)),
-                                contentAlignment = Alignment.Center,
+                    Column(modifier = Modifier.padding(start = 4.dp, end = 2.dp, top = 4.dp, bottom = 2.dp)) {
+                        if(composerMode != ComposerMode.CHAT) {
+                            Row(
+                                Modifier.fillMaxWidth().padding(start = 8.dp, end = 8.dp, bottom = 2.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
-                                Icon(
-                                    Icons.AutoMirrored.Filled.Send,
-                                    contentDescription = "发送消息",
-                                    tint = if (sendEnabled) Color.White else Color(0xFF93A1B0),
-                                    modifier = Modifier.size(18.dp),
-                                )
+                                Surface(
+                                    color = TodayPalette.PrimaryContainer,
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier.clip(RoundedCornerShape(12.dp)).clickable { onComposerModeChange(ComposerMode.CHAT) }
+                                        .semantics { contentDescription = "取消${composerMode.label}状态" },
+                                ) { Text("${composerMode.label}  ×", Modifier.padding(horizontal = 10.dp, vertical = 4.dp), color = TodayPalette.Primary, style = MaterialTheme.typography.labelLarge) }
+                                Text(composerMode.hint, color = TodayPalette.Muted, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                        }
+                        if(attachments.isNotEmpty()) {
+                            AttachmentStrip(
+                                assets = attachments,
+                                onOpen = onOpenAttachment,
+                                onRemove = if(actionsEnabled) onRemoveAttachment else null,
+                                modifier = Modifier.padding(start = 4.dp, end = 4.dp, bottom = 4.dp),
+                            )
+                        }
+                        Row(verticalAlignment = Alignment.Bottom) {
+                            IconButton(
+                                onClick = onAddAttachments,
+                                enabled = actionsEnabled,
+                                modifier = Modifier.size(42.dp),
+                            ) {
+                                Icon(Icons.Filled.Add, contentDescription = "添加图片或文件", tint = TodayPalette.Primary)
+                            }
+                            BasicTextField(
+                                value = input,
+                                onValueChange = onInput,
+                                modifier = Modifier.weight(1f).heightIn(min = 40.dp)
+                                    .pointerInput(actionsEnabled) {
+                                        if(actionsEnabled) {
+                                            var distance = 0f
+                                            val threshold = 56.dp.toPx()
+                                            detectHorizontalDragGestures(
+                                                onDragStart = { distance = 0f },
+                                                onDragEnd = { if(distance <= -threshold) quickActionsOpen = true },
+                                                onDragCancel = { distance = 0f },
+                                                onHorizontalDrag = { change, amount -> distance += amount; change.consume() },
+                                            )
+                                        }
+                                    }
+                                    .semantics { contentDescription = "消息输入，左滑打开快捷功能" },
+                                textStyle = MaterialTheme.typography.bodyLarge.copy(color = TodayPalette.Ink),
+                                cursorBrush = SolidColor(TodayPalette.Primary),
+                                maxLines = 4,
+                                decorationBox = { innerTextField ->
+                                    Box(Modifier.padding(vertical = 8.dp), contentAlignment = Alignment.CenterStart) {
+                                        if (input.isEmpty()) Text(if(attachments.isEmpty()) "发消息…" else "问问这些图片或文件…", color = TodayPalette.Muted, style = MaterialTheme.typography.bodyLarge)
+                                        innerTextField()
+                                    }
+                                },
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            IconButton(
+                                onClick = onSend,
+                                enabled = sendEnabled,
+                                modifier = Modifier.size(48.dp),
+                            ) {
+                                Box(
+                                    modifier = Modifier.size(36.dp)
+                                        .clip(CircleShape)
+                                        .background(if (sendEnabled) TodayPalette.Primary else Color(0xFFDFE6EE)),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Icon(
+                                        Icons.AutoMirrored.Filled.Send,
+                                        contentDescription = "发送消息",
+                                        tint = if (sendEnabled) Color.White else Color(0xFF93A1B0),
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
                             }
                         }
                     }
+                }
+                if(quickActionsOpen) ComposerQuickActionsPopup(
+                    onDismiss = { quickActionsOpen = false },
+                    onSelect = { mode -> onComposerModeChange(mode); quickActionsOpen = false },
+                )
                 }
                 Spacer(Modifier.height(if (compactTabs) 3.dp else 6.dp))
             }

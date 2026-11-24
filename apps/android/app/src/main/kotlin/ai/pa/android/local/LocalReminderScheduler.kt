@@ -240,9 +240,15 @@ internal object LocalReminderScheduler {
             val dueRaw = todo.str("due")
             val dueAt = todo.str("due_at")
             val reminderText = todo.str("reminder_text")
+            val key = "${ReminderKind.TODO.name}:$id"
+            val legacyChatCountdown = todo.str("reminder_status") == "not_scheduled" &&
+                todo.str("source").startsWith("user:") && TodoTimeResolver.isRelativeDuration(dueRaw)
+            if (reminderText.isBlank() && (todo.str("reminder_status") == "pending_time" || legacyChatCountdown)) {
+                reasons[key] = "待补充提醒提前量或时间，当前提醒未生效"
+                continue
+            }
             val snooze = reminderSettings.getTodoSnoozeMillis(id)
             val resolved = ReminderEngine.computeTodoTrigger(dueAt, dueRaw, reminderText, now, snooze, todo.str("created_at"))
-            val key = "${ReminderKind.TODO.name}:$id"
             val triggerAt = resolved.triggerAt
             if (triggerAt == null) {
                 reasons[key] = resolved.reasonIfUnscheduled

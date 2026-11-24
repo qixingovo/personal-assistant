@@ -19,10 +19,13 @@ data class ModelConfig(
     val model: String = DEFAULT_MODEL,
     val apiKey: String = "",
     internal val keyOrigin: String = "",
+    /** Optional multimodal model on the same endpoint; blank never implies vision support. */
+    val visionModel: String = "",
 ) {
     val configured: Boolean get() = apiKey.isNotBlank() && model.isNotBlank()
     val hasKey: Boolean get() = apiKey.isNotBlank()
-    override fun toString(): String = "ModelConfig(endpoint=$endpoint, model=$model, apiKey=[redacted])"
+    val visionConfigured: Boolean get() = configured && visionModel.isNotBlank()
+    override fun toString(): String = "ModelConfig(endpoint=$endpoint, model=$model, apiKey=[redacted], visionModel=$visionModel)"
 
     companion object {
         const val DEFAULT_ENDPOINT = "https://api.deepseek.com/v1"
@@ -36,6 +39,7 @@ data class ModelSettingsView(
     val model: String,
     val hasKey: Boolean,
     val advancedTestMode: Boolean,
+    val visionModel: String = "",
 ) {
     val configured: Boolean get() = hasKey && model.isNotBlank()
 }
@@ -55,7 +59,7 @@ class ModelSettings(context: Context) {
     fun view(): ModelSettingsView = synchronized(lock) {
         val endpoint = normalize(prefs.getString("endpoint", null) ?: ModelConfig.DEFAULT_ENDPOINT)
         ModelSettingsView(endpoint, prefs.getString("model", null) ?: ModelConfig.DEFAULT_MODEL,
-            hasKey, endpoint.startsWith("http://"))
+            hasKey, endpoint.startsWith("http://"), prefs.getString("vision_model", null).orEmpty())
     }
 
     /** Only the runtime should call this; UI uses view()/hasKey. */
@@ -75,15 +79,20 @@ class ModelSettings(context: Context) {
                 throw IllegalStateException("模型密钥解密失败，请在设置中重新填写密钥")
             }
         } else ""
-        ModelConfig(endpoint, model, secret, if (secret.isEmpty()) "" else origin(endpoint))
+        ModelConfig(endpoint, model, secret, if (secret.isEmpty()) "" else origin(endpoint),
+            prefs.getString("vision_model", null).orEmpty())
     }
 
     /** Blank newKey preserves a key only for the same scheme/host/port origin. */
-    fun save(baseUrl: String, model: String, newKey: String, clearKey: Boolean) = synchronized(lock) {
+    fun save(baseUrl: String, model: String, newKey: String, clearKey: Boolean, visionModel: String? = null) = synchronized(lock) {
         val endpoint = normalize(baseUrl)
         val cleanModel = model.trim()
         require(cleanModel.isNotEmpty() && cleanModel.length <= 200 && cleanModel.none { it.isISOControl() }) {
             "请填写有效的模型名称"
+        }
+        val cleanVision = visionModel?.trim()
+        require(cleanVision == null || (cleanVision.length <= 200 && cleanVision.none { it.isISOControl() })) {
+            "视觉模型名称格式错误"
         }
         val cleanKey = newKey.trim()
         require(cleanKey.length <= 8192 && cleanKey.none { it.isISOControl() }) { "密钥格式错误" }
@@ -93,6 +102,7 @@ class ModelSettings(context: Context) {
             "更换服务来源时请明确填写新密钥，或选择清除密钥"
         }
         val editor = prefs.edit().putString("endpoint", endpoint).putString("model", cleanModel)
+        if(cleanVision != null) editor.putString("vision_model", cleanVision)
         when {
             clearKey -> editor.remove("key_cipher").remove("key_iv").remove("key_origin")
             cleanKey.isNotEmpty() -> {

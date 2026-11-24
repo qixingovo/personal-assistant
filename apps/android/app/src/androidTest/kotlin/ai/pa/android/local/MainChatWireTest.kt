@@ -81,6 +81,75 @@ class MainChatWireTest : InstrumentationTestCase() {
         }
     }
 
+    fun testRelativeReminderWaitsForLeadThenColloquialAnswerAndSaveConfirmationStayLocal() = runBlocking {
+        isolatedCase(MODEL) { case ->
+            case.runtime.send("两天后提醒我做个人助手的级联选择器")
+            val created = awaitTerminal(case)
+            assertEquals("idle", text(created, "chatStatus"))
+            val todo = array(created, "todos").single().jsonObject
+            assertEquals("pending_time", text(todo, "reminder_status"))
+            assertEquals("", text(todo, "reminder_text"))
+            val dueAt = text(todo, "due_at")
+            assertTrue(dueAt.isNotBlank())
+            val waiting = LocalReminderScheduler.syncAll(
+                instrumentation.targetContext, case.store,
+                scheduleSystemAlarms = false,
+            )
+            assertFalse(waiting.candidatePlans.containsKey("TODO:${text(todo, "id")}"))
+
+            val beforeLocalTurns = requestCounts(MODEL)
+            case.runtime.send("一天吧")
+            val updated = awaitTerminal(case)
+            assertEquals("idle", text(updated, "chatStatus"))
+            val reminded = array(updated, "todos").single().jsonObject
+            assertEquals(text(todo, "id"), text(reminded, "id"))
+            assertEquals("提前1天", text(reminded, "reminder_text"))
+            assertEquals("not_scheduled", text(reminded, "reminder_status"))
+            val planned = LocalReminderScheduler.syncAll(
+                instrumentation.targetContext, case.store,
+                scheduleSystemAlarms = false,
+            ).candidatePlans["TODO:${text(todo, "id")}"]
+            assertNotNull(planned)
+            val expected = if(Regex("^\\d{4}-\\d{2}-\\d{2}$").matches(dueAt)) {
+                java.time.LocalDate.parse(dueAt).minusDays(1).atTime(9, 0).atZone(java.time.ZoneId.systemDefault())
+            } else {
+                java.time.LocalDateTime.parse(dueAt, java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm"))
+                    .minusDays(1).atZone(java.time.ZoneId.systemDefault())
+            }
+            assertEquals(expected.toInstant().toEpochMilli(), planned!!.triggerAtMillis)
+
+            case.runtime.send("记下")
+            val confirmed = awaitTerminal(case)
+            assertEquals("idle", text(confirmed, "chatStatus"))
+            assertEquals("existing todo must not be duplicated", 1, array(confirmed, "todos").size)
+            assertTrue(events(confirmed, "reply").last().let { text(it, "content").contains("已在待办") })
+            kotlinx.coroutines.delay(300)
+            val afterLocalTurns = requestCounts(MODEL)
+            assertEquals("follow-up answers must not call the model", beforeLocalTurns, afterLocalTurns)
+        }
+    }
+
+    fun testColloquialLeadDoesNotGuessUnrelatedOrMultipleTodos() = runBlocking {
+        isolatedCase(MODEL) { case ->
+            case.store.addTodo("独立事项", "明天9点", reminderStatus = "pending_time", dueAt = "2099-01-02 09:00")
+            case.runtime.send("一天吧")
+            val state = awaitTerminal(case)
+            assertEquals("idle", text(state, "chatStatus"))
+            assertEquals("", text(array(state, "todos").single().jsonObject, "reminder_text"))
+        }
+        isolatedCase(MODEL) { case ->
+            case.store.appendChat("user", "记录两个事项")
+            val event = array(case.store.snapshot(), "events").single().jsonObject
+            val operation = text(event, "id")
+            case.store.addTodo("事项甲", "明天9点", operationId = "$operation:todo:0", reminderStatus = "pending_time", dueAt = "2099-01-02 09:00")
+            case.store.addTodo("事项乙", "明天10点", operationId = "$operation:todo:1", reminderStatus = "pending_time", dueAt = "2099-01-02 10:00")
+            case.runtime.send("一天吧")
+            val state = awaitTerminal(case)
+            assertEquals("idle", text(state, "chatStatus"))
+            assertTrue(array(state, "todos").all { text(it.jsonObject, "reminder_text").isEmpty() })
+        }
+    }
+
     private data class Case(
         val store: LocalStore,
         val runtime: LocalRuntime,

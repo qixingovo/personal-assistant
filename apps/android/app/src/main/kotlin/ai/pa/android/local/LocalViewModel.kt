@@ -1,6 +1,7 @@
 package ai.pa.android.local
 
 import android.app.Application
+import android.net.Uri
 import androidx.compose.runtime.*
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -13,6 +14,28 @@ import kotlinx.serialization.json.*
 internal fun JsonObject.str(key: String, fallback: String = ""): String = (get(key) as? JsonPrimitive)?.contentOrNull ?: fallback
 internal fun JsonObject.rows(key: String): List<JsonObject> = (get(key) as? JsonArray)?.mapNotNull { it as? JsonObject } ?: emptyList()
 internal val emptyObject = JsonObject(emptyMap())
+
+internal enum class ComposerMode(val label: String, val hint: String) {
+    CHAT("普通聊天", ""),
+    TODO("待办", "发送时按待办处理"),
+    PROFILE("个人资料", "发送后生成待确认候选"),
+    AWARDS("获奖信息", "发送后生成待确认候选"),
+    WORD("填写 Word", "发送时生成 DOCX 副本"),
+}
+
+internal fun composerRequest(mode: ComposerMode, message: String): String {
+    val clean = message.trim()
+    return when(mode) {
+        ComposerMode.CHAT -> clean
+        ComposerMode.TODO -> if(clean.isEmpty()) "记为待办" else "记为待办：$clean"
+        ComposerMode.PROFILE -> if(clean.isEmpty()) "提取个人信息" else "提取个人信息：$clean"
+        ComposerMode.AWARDS -> if(clean.isEmpty()) "提取获奖信息" else "提取获奖信息：$clean"
+        ComposerMode.WORD -> buildString {
+            append("请按我的已确认个人资料和获奖信息填写这份 Word 申请表；缺失项留空并列出，不覆盖原件。")
+            if(clean.isNotEmpty()) append("\n补充要求：").append(clean)
+        }
+    }
+}
 
 internal class LocalViewModel @JvmOverloads constructor(app: Application, val runtime: LocalRuntime = LocalRuntime.get(app)) : AndroidViewModel(app) {
     val store get() = runtime.store
@@ -50,6 +73,8 @@ internal class LocalViewModel @JvmOverloads constructor(app: Application, val ru
     var tab by mutableIntStateOf(0)
     var openMemoryHub by mutableStateOf(false)
     var input by mutableStateOf("")
+    var composerMode by mutableStateOf(ComposerMode.CHAT); private set
+    fun changeComposerMode(mode: ComposerMode) { composerMode = mode }
     var selectedTask by mutableStateOf<String?>(null)
     var path by mutableStateOf<String?>(null)
     var content by mutableStateOf("")
@@ -60,12 +85,86 @@ internal class LocalViewModel @JvmOverloads constructor(app: Application, val ru
     val dirty get() = path != null && content != original
     var modelEndpoint by mutableStateOf(""); private set
     var modelName by mutableStateOf(""); private set
+    var visionModelName by mutableStateOf(""); private set
+    var pendingAttachments by mutableStateOf<List<AttachmentAsset>>(emptyList()); private set
+    private val pendingOwnedIds = mutableSetOf<String>()
+    var attachmentMessage by mutableStateOf<String?>(null)
+    var personalDrafts by mutableStateOf<List<PersonalDraft>>(emptyList()); private set
     var configured by mutableStateOf(false); private set
     var diagnosing by mutableStateOf(false); private set
     var modelDiagnostic by mutableStateOf(""); private set
     var reminderSummary by mutableStateOf(ReminderSyncSummary()); private set
     var reminderLogs by mutableStateOf<List<ReminderLogEntry>>(emptyList()); private set
     var reminderMessage by mutableStateOf<String?>(null)
+    var appUpdateBusy by mutableStateOf(false); private set
+    var appUpdateStatus by mutableStateOf(""); private set
+    var appUpdateRelease by mutableStateOf<AppRelease?>(null); private set
+    var appUpdateProgress by mutableIntStateOf(-1); private set
+    var appUpdateReady by mutableStateOf(false); private set
+    var appUpdatePermissionNeeded by mutableStateOf(false); private set
+
+    fun clearAppUpdatePermissionRequest() { appUpdatePermissionNeeded = false }
+
+    fun checkAppUpdate() {
+        if(appUpdateBusy) return
+        appUpdateBusy = true
+        appUpdateStatus = "正在通过 HTTPS 检查更新…"
+        appUpdateRelease = null
+        appUpdateReady = false
+        appUpdateProgress = -1
+        viewModelScope.launch {
+            try {
+                val release = withContext(Dispatchers.IO) { AppUpdateRepository(getApplication()).fetchLatest() }
+                if(release.packageName != getApplication<Application>().packageName) {
+                    throw AppUpdateException("更新清单包名与当前应用不一致")
+                }
+                val info = getApplication<Application>().packageManager.getPackageInfo(getApplication<Application>().packageName, 0)
+                val currentCode = if(android.os.Build.VERSION.SDK_INT >= 28) info.longVersionCode else {
+                    @Suppress("DEPRECATION")
+                    info.versionCode.toLong()
+                }
+                if(release.versionCode > currentCode) {
+                    appUpdateRelease = release
+                    appUpdateStatus = "发现新版本 ${release.versionName}，下载后可调起系统安装。"
+                } else {
+                    appUpdateStatus = "当前已是最新版本。"
+                }
+            } catch(e: CancellationException) { throw e }
+            catch(e: Exception) { appUpdateStatus = e.message ?: "检查更新失败，请稍后重试" }
+            finally { appUpdateBusy = false }
+        }
+    }
+
+    fun downloadAppUpdate() {
+        val release = appUpdateRelease ?: return
+        if(appUpdateBusy) return
+        val app = getApplication<Application>()
+        if(android.os.Build.VERSION.SDK_INT >= 26 && !app.packageManager.canRequestPackageInstalls()) {
+            appUpdatePermissionNeeded = true
+            return
+        }
+        appUpdateBusy = true
+        appUpdateProgress = 0
+        appUpdateStatus = "正在下载并校验更新包…"
+        viewModelScope.launch {
+            try {
+                val repository = AppUpdateRepository(app)
+                val file = withContext(Dispatchers.IO) {
+                    repository.download(release) { progress ->
+                        viewModelScope.launch(Dispatchers.Main) { appUpdateProgress = progress }
+                    }
+                }
+                val intent = withContext(Dispatchers.IO) { repository.installIntent(file, release) }
+                appUpdateReady = true
+                appUpdateStatus = "更新包校验通过，已打开系统安装页；若取消，可再次点击安装。"
+                app.startActivity(intent)
+            } catch(e: CancellationException) { throw e }
+            catch(e: Exception) {
+                appUpdateReady = false
+                appUpdateStatus = e.message ?: "下载或安装更新失败"
+            } finally { appUpdateBusy = false }
+        }
+    }
 
     fun diagnoseModel(jsonObject: Boolean) {
         if (busy || diagnosing) return
@@ -114,12 +213,13 @@ internal class LocalViewModel @JvmOverloads constructor(app: Application, val ru
                     Triple(snapshot, listing, documents)
                 }
                 data = state.first; files = state.second; libraryDocuments = state.third
+                personalDrafts = withContext(Dispatchers.IO) { runtime.personalStore.pending() }
                 if(path == "todo/index.md" && !dirty && !busy) {
                     val fresh = withContext(Dispatchers.IO) { store.readFile("todo/index.md") }
                     if(path == "todo/index.md" && !dirty && !busy) { content = fresh.str("content"); original = content; revision = fresh.str("revision") }
                 }
                 val cfg = withContext(Dispatchers.IO) { settings.view() }
-                configured = cfg.configured; modelEndpoint = cfg.endpoint; modelName = cfg.model
+                configured = cfg.configured; modelEndpoint = cfg.endpoint; modelName = cfg.model; visionModelName = cfg.visionModel
                 val appCtx = getApplication<Application>()
                 val synced = withContext(Dispatchers.IO) {
                     val summary = LocalReminderScheduler.syncAll(appCtx, store)
@@ -146,9 +246,108 @@ internal class LocalViewModel @JvmOverloads constructor(app: Application, val ru
         }
     }
     fun send() {
-        val message = input.trim(); if (message.isEmpty()) return
-        action { runtime.send(message); withContext(Dispatchers.Main) { if(input.trim() == message) input = "" } }
+        val message = input.trim()
+        val attachments = pendingAttachments
+        val mode = composerMode
+        if(message.isEmpty() && attachments.isEmpty()) return
+        if(mode == ComposerMode.TODO && attachments.isNotEmpty()) {
+            error = "待办状态目前只根据文字创建；请移除附件，或切回普通聊天后询问附件。"
+            return
+        }
+        if(mode == ComposerMode.WORD && (attachments.size != 1 || attachments.single().kind != AttachmentKind.WORD)) {
+            error = "填写 Word 状态需要单独选择一份 DOCX，再点击发送。"
+            return
+        }
+        val request = composerRequest(mode, message)
+        action {
+            runtime.send(request, attachments)
+            withContext(Dispatchers.Main) {
+                if(input.trim() == message) input = ""
+                composerMode = ComposerMode.CHAT
+                pendingAttachments = emptyList()
+                pendingOwnedIds.clear()
+                attachmentMessage = null
+            }
+        }
     }
+    fun importAttachments(uris: List<Uri>) = importPickerItems(uris.map {
+        AttachmentPickerItem(it, name = "", mime = "", size = 0, modified = 0, isImage = false)
+    })
+
+    fun importPickerItems(items: List<AttachmentPickerItem>) {
+        if(items.isEmpty()) return
+        val existing = pendingAttachments
+        action {
+            require(existing.size + items.size <= AttachmentLimits.TOTAL_PER_TURN) { "每次最多选择 ${AttachmentLimits.TOTAL_PER_TURN} 个附件" }
+            val imported = mutableListOf<AttachmentAsset>()
+            val newlyOwned = mutableListOf<String>()
+            val failures = mutableListOf<String>()
+            var duplicates = 0
+            items.forEach { item ->
+                try {
+                    val reused = item.attachmentId?.let { id -> runCatching {
+                        runtime.attachmentStore.get(id).also { runtime.attachmentStore.verifyOriginal(it) }
+                    }.getOrNull() }
+                    val asset = reused ?: runtime.attachmentStore.importUri(item.uri, item.name, item.mime)
+                    if((existing + imported).any { it.sha256 == asset.sha256 }) {
+                        if(reused == null) runtime.attachmentStore.delete(asset)
+                        duplicates++
+                    } else {
+                        imported += asset
+                        if(reused == null) newlyOwned += asset.id
+                    }
+                } catch(e: AttachmentException) {
+                    failures += e.message ?: "附件导入失败"
+                }
+            }
+            withContext(Dispatchers.Main) {
+                pendingAttachments = existing + imported
+                pendingOwnedIds.addAll(newlyOwned)
+                attachmentMessage = buildString {
+                    if(imported.isNotEmpty()) append("已添加 ${imported.size} 个附件；发送时才会上传当前图片和文档节选。")
+                    if(duplicates > 0) append(" 已跳过 $duplicates 个重复附件。")
+                    if(failures.isNotEmpty()) append(" ${failures.size} 个附件未添加：").append(failures.distinct().joinToString("；"))
+                }.ifBlank { null }
+            }
+        }
+    }
+    fun removePendingAttachment(id: String) {
+        val target = pendingAttachments.singleOrNull { it.id == id } ?: return
+        val owned = id in pendingOwnedIds
+        action {
+            if(owned) runtime.attachmentStore.delete(target)
+            withContext(Dispatchers.Main) {
+                pendingAttachments = pendingAttachments.filterNot { it.id == id }
+                pendingOwnedIds.remove(id)
+            }
+        }
+    }
+    suspend fun attachmentPreview(asset: AttachmentAsset): String = withContext(Dispatchers.IO) {
+        runtime.attachmentStore.previewText(asset)
+    }
+    fun clearAttachmentMessage() { attachmentMessage = null }
+    fun extractPersonal(asset: AttachmentAsset) = action {
+        runtime.send("请提取这份材料中属于用户本人的个人信息和获奖信息，生成待确认资料草稿。", listOf(asset))
+    }
+    fun fillWord(asset: AttachmentAsset) = action {
+        require(asset.kind == AttachmentKind.WORD) { "仅 DOCX 支持自动填表" }
+        runtime.send("请按我的已确认个人资料和获奖信息填写这份 Word 申请表；缺失项留空并列出，不覆盖原件。", listOf(asset))
+    }
+    fun exportAttachment(asset: AttachmentAsset, target: Uri) = action {
+        val source = runtime.attachmentStore.verifyOriginal(asset)
+        getApplication<Application>().contentResolver.openOutputStream(target, "wt")?.use { output ->
+            source.inputStream().use { it.copyTo(output) }
+        } ?: throw AttachmentException("无法写入导出位置")
+        withContext(Dispatchers.Main) { attachmentMessage = "已导出副本：${asset.name}。原附件仍保留在手机。" }
+    }
+    fun confirmPersonalDraft(id: String, facts: Set<Int>, awards: Set<Int>) = action {
+        val result = runtime.personalStore.confirm(id, facts, awards)
+        withContext(Dispatchers.Main) {
+            attachmentMessage = if(result.status == "confirmed") "所选资料已确认入库，获奖与佐证 Wiki 索引已更新。"
+            else "所选资料已入库；未勾选候选仍保留在待确认列表。"
+        }
+    }
+    fun dismissPersonalDraft(id: String) = action { runtime.personalStore.dismiss(id) }
     fun retry() = action { runtime.retryChat() }
     fun cancelChat() = action { runtime.cancelChat() }
     fun runTask(id: String, message: String = "", onSubmitted: () -> Unit = {}) = action {
@@ -310,9 +509,9 @@ internal class LocalViewModel @JvmOverloads constructor(app: Application, val ru
         val p = path ?: return; val rev = revision ?: return
         action { store.deleteFile(p, rev); withContext(Dispatchers.Main) { closeFile() } }
     }
-    fun saveModel(endpoint: String, name: String, key: String, clear: Boolean, onSuccess: () -> Unit) = action {
+    fun saveModel(endpoint: String, name: String, key: String, clear: Boolean, visionModel: String, onSuccess: () -> Unit) = action {
         require(!runtime.isChatBusy() && data.rows("tasks").none { it.str("status") == "running" }) { "请等待运行结束后更换模型" }
-        settings.save(endpoint, name, key, clear)
+        settings.save(endpoint, name, key, clear, visionModel)
         withContext(Dispatchers.Main) { onSuccess() }
     }
 }

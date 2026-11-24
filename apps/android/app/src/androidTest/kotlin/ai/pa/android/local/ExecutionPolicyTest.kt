@@ -53,5 +53,16 @@ class ExecutionPolicyTest : InstrumentationTestCase() {
         assertNull(ExecutionPolicy.extractDirectTodo("记录这场等会提醒我。"))
         assertNull(ExecutionPolicy.extractDirectTodo("帮我记住我喜欢吃抹茶蛋糕"))
         assertNull(ExecutionPolicy.extractDirectTodo("记得提醒我"))
+
+        assertEquals("提前1天", ExecutionPolicy.normalizeReminderFollowup("一天吧"))
+        assertEquals("提前1天", ExecutionPolicy.normalizeReminderFollowup("提前一天"))
+        assertEquals("提前15分钟", ExecutionPolicy.normalizeReminderFollowup("十五分钟吧"))
+        assertEquals("提前30分钟", ExecutionPolicy.normalizeReminderFollowup("半小时"))
+        assertEquals("准时提醒", ExecutionPolicy.normalizeReminderFollowup("准时吧"))
+        assertNull(ExecutionPolicy.normalizeReminderFollowup("两天后提醒我做级联选择器"))
+        assertNull(ExecutionPolicy.normalizeReminderFollowup("一天后再做"))
+        assertTrue(ExecutionPolicy.isBareTodoConfirmation("记下"))
+        assertTrue(ExecutionPolicy.isTodoFollowupReference("记下"))
+        assertFalse(ExecutionPolicy.isBareTodoConfirmation("记下我喜欢吃蛋糕"))
     }
 }

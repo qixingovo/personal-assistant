@@ -60,6 +60,28 @@ internal fun SettingsHome(
                 }
             }
         }
+        SettingsSection("应用与更新") {
+            Text("当前版本：$version", style = MaterialTheme.typography.bodyMedium, color = TodayPalette.Ink)
+            Text("更新通道：photo.qixingovo.cn · HTTPS · 手动检查", style = MaterialTheme.typography.bodySmall, color = TodayPalette.InkSecondary)
+            Text("仅下载包名匹配且 SHA-256 校验通过的 APK；安装前仍由系统确认。", style = MaterialTheme.typography.bodySmall, color = TodayPalette.Muted)
+            TextButton(onClick = m::checkAppUpdate, enabled = !m.appUpdateBusy, contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp)) {
+                Text(if(m.appUpdateBusy && m.appUpdateRelease == null) "正在检查…" else "检查更新 ›")
+            }
+            if(m.appUpdateStatus.isNotBlank()) Text(m.appUpdateStatus, style = MaterialTheme.typography.bodySmall, color = TodayPalette.InkSecondary)
+            m.appUpdateRelease?.let { release ->
+                HorizontalDivider(color = TodayPalette.BorderSoft)
+                Text("新版本 ${release.versionName}（${release.versionCode}）", style = MaterialTheme.typography.titleSmall, color = TodayPalette.Primary)
+                Text("安装包 ${"%.1f".format(release.size / 1024.0 / 1024.0)} MB", style = MaterialTheme.typography.bodySmall, color = TodayPalette.Muted)
+                if(release.notes.isNotBlank()) Text(release.notes, style = MaterialTheme.typography.bodyMedium, color = TodayPalette.Ink)
+                if(m.appUpdateBusy && m.appUpdateProgress >= 0) {
+                    LinearProgressIndicator(progress = { m.appUpdateProgress.coerceIn(0, 100) / 100f }, modifier = Modifier.fillMaxWidth())
+                    Text("${m.appUpdateProgress.coerceIn(0, 100)}%", style = MaterialTheme.typography.labelSmall, color = TodayPalette.Muted)
+                }
+                TextButton(onClick = m::downloadAppUpdate, enabled = !m.appUpdateBusy, contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp)) {
+                    Text(if(m.appUpdateReady) "安装更新 ›" else "下载并安装 ›")
+                }
+            }
+        }
         SettingsSection("模型服务") {
             Text("当前模型：${m.modelName.ifBlank { "尚未配置" }}", style = MaterialTheme.typography.bodyMedium, color = TodayPalette.Ink)
             Text("使用你配置的云端服务。额度与费用以服务商账单为准，本应用暂未统计。", style = MaterialTheme.typography.bodySmall, color = TodayPalette.InkSecondary)
@@ -258,6 +280,19 @@ internal fun SettingsHome(
         }
         Spacer(Modifier.height(12.dp))
     }
+    if(m.appUpdatePermissionNeeded) AlertDialog(
+        onDismissRequest = m::clearAppUpdatePermissionRequest,
+        title = { Text("允许应用内安装更新") },
+        text = { Text("首次更新需要系统授权“安装未知应用”。授权后返回本页，再次点击“下载并安装”；下载、哈希校验和系统安装确认仍会执行。") },
+        confirmButton = {
+            TextButton(onClick = {
+                m.clearAppUpdatePermissionRequest()
+                val intent = Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${context.packageName}"))
+                runCatching { context.startActivity(intent) }.onFailure { m.error = "无法打开安装权限设置，请在系统应用设置中手动允许" }
+            }) { Text("去授权") }
+        },
+        dismissButton = { TextButton(onClick = m::clearAppUpdatePermissionRequest) { Text("取消") } },
+    )
 }
 
 @Composable

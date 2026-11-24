@@ -18,6 +18,10 @@ internal object StateValidator {
                 requireString(event, "content"); requireString(event, "created_at")
                 if (event["operation_id"] != null) requireString(event, "operation_id")
                 if (event.text("operation_id").isNotEmpty()) require(operations.add(event.text("operation_id"))) { "Duplicate event operation" }
+                if(event["attachments"] != null) {
+                    require(event["attachments"] is JsonArray && event["attachments"]!!.jsonArray.size <= AttachmentLimits.TOTAL_PER_TURN) { "Invalid attachments" }
+                    AttachmentAsset.fromEvent(event)
+                }
             }
         }
         events(state.array("events"))

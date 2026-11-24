@@ -234,6 +234,13 @@ internal fun LocalApp(
             finally { backupBusy = false }
         }
     }
+    var viewingAttachment by remember { mutableStateOf<AttachmentAsset?>(null) }
+    var attachmentPicker by remember { mutableStateOf(false) }
+    var reviewingPersonalDraft by remember { mutableStateOf<String?>(null) }
+    val exportAttachment = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("*/*")) { uri ->
+        val asset = viewingAttachment
+        if(uri != null && asset != null) m.exportAttachment(asset, uri)
+    }
     MaterialTheme(typography = readingTypography, colorScheme = todayColorScheme) {
         Box(Modifier.fillMaxSize().background(TodayPalette.pageBrush)) {
         Scaffold(modifier = Modifier.fillMaxSize().imePadding(), containerColor = Color.Transparent,
@@ -258,8 +265,14 @@ internal fun LocalApp(
                 tab = m.tab,
                 onTab = { i -> val move = { settingsHome = false; if(i == 3 && m.tab == 3) m.openMemoryHub = false; m.tab = i }; if(m.dirty) discard = move else move() },
                 input = m.input, onInput = { m.input = it }, onSend = m::send,
-                sendEnabled = !m.busy && !m.diagnosing && m.input.isNotBlank() && m.data.str("chatStatus", "idle") !in active,
+                composerMode = m.composerMode, onComposerModeChange = m::changeComposerMode,
+                sendEnabled = !m.busy && !m.diagnosing && (m.input.isNotBlank() || m.pendingAttachments.isNotEmpty()) && m.data.str("chatStatus", "idle") !in active,
                 showComposer = !settingsHome && m.tab == 0,
+                attachments = m.pendingAttachments,
+                onAddAttachments = { attachmentPicker = true },
+                onOpenAttachment = { viewingAttachment = it },
+                onRemoveAttachment = m::removePendingAttachment,
+                actionsEnabled = !m.busy && !m.diagnosing && m.data.str("chatStatus", "idle") !in active,
             ) }) { inset -> Column(Modifier.fillMaxSize().padding(inset)) {
                 m.error?.let { error ->
                     Surface(
@@ -279,10 +292,11 @@ internal fun LocalApp(
                 }
                 if(settingsHome) SettingsHome(m, { settingsHome = false }, { settings = true }, { if(!backupBusy) export.launch("personal-assistant-backup.zip") }, { if(!backupBusy) inspectBackup.launch(arrayOf("application/zip", "application/octet-stream")) }, requestNotificationPermission) else when(m.tab) {
                     4 -> DiaryPage(m.store) { m.error = it }
-                    0 -> Chat(m, { settings = true }, { m.selectedTask = null; workTab = 1; m.tab = 2 }, chatItems, chatList, chatPositioned || chatItems.isEmpty(), { chatViewportHeight = it }) { revealBottomToken++ }
+                    0 -> Chat(m, { settings = true }, { m.selectedTask = null; workTab = 1; m.tab = 2 }, chatItems, chatList, chatPositioned || chatItems.isEmpty(),
+                        onOpenAttachment = { viewingAttachment = it }, onViewportHeight = { chatViewportHeight = it }) { revealBottomToken++ }
                     1 -> Today(m, { newItem = "todo" }, { briefingEditor = true }, briefingVersion, requestNotificationPermission)
                     2 -> Work(m, workTab, { workTab = it }, requestNotificationPermission)
-                    else -> Library(m, { newItem = "file" }, { export.launch("personal-assistant-backup.zip") }, { if(m.dirty) discard = { m.closeFile() } else m.closeFile() }, { move -> if(m.dirty) discard = move else move() }, { searching = true }, { m.tab = 0 })
+                    else -> Library(m, { newItem = "file" }, { export.launch("personal-assistant-backup.zip") }, { if(m.dirty) discard = { m.closeFile() } else m.closeFile() }, { move -> if(m.dirty) discard = move else move() }, { searching = true }, { reviewingPersonalDraft = it }, { m.tab = 0 })
                 }
             } }
             AnimatedVisibility(
@@ -378,6 +392,22 @@ internal fun LocalApp(
             }
         }
         backupMessage?.let { message -> AlertDialog(onDismissRequest = { backupMessage = null }, title = { Text("备份") }, text = { Text(message) }, confirmButton = { TextButton(onClick = { backupMessage = null }) { Text("知道了") } }) }
+        m.attachmentMessage?.let { message -> AlertDialog(onDismissRequest = m::clearAttachmentMessage, title = { Text("附件") }, text = { Text(message) }, confirmButton = { TextButton(onClick = m::clearAttachmentMessage) { Text("知道了") } }) }
+        viewingAttachment?.let { asset ->
+            AttachmentPreviewDialog(asset, store = m.runtime.attachmentStore, onDismiss = { viewingAttachment = null },
+                onExport = { exportAttachment.launch(asset.name) },
+                onExtract = { viewingAttachment = null; m.extractPersonal(asset) },
+                onFill = { viewingAttachment = null; m.fillWord(asset) })
+        }
+        if(attachmentPicker) AttachmentPickerDialog(m.pendingAttachments.size, onDismiss = { attachmentPicker = false }, onImport = {
+            attachmentPicker = false; m.importPickerItems(it)
+        })
+        m.personalDrafts.firstOrNull { it.id == reviewingPersonalDraft }?.let { draft ->
+            PersonalDraftDialog(draft, m.runtime.personalStore, m.busy,
+                onConfirm = { facts, awards -> m.confirmPersonalDraft(draft.id, facts, awards); reviewingPersonalDraft = null },
+                onDismissDraft = { m.dismissPersonalDraft(draft.id); reviewingPersonalDraft = null },
+                onClose = { reviewingPersonalDraft = null })
+        }
         if(settings) Settings(m) { settings = false }
         if(newItem.isNotBlank()) NewItem(m, newItem) { newItem = "" }
         discard?.let { action -> AlertDialog(onDismissRequest = { discard = null }, title = { Text("保留当前编辑？") },
@@ -400,6 +430,7 @@ private fun Chat(
     items: List<ChatDisplayItem>,
     list: androidx.compose.foundation.lazy.LazyListState,
     positioned: Boolean,
+    onOpenAttachment: (AttachmentAsset) -> Unit,
     onViewportHeight: (Int) -> Unit = {},
     onRevealBottom: () -> Unit = {},
 ) {
@@ -447,7 +478,7 @@ private fun Chat(
                     Column(Modifier.padding(22.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         Text("今天，从什么开始？", style = MaterialTheme.typography.headlineSmall, color = TodayPalette.Ink)
                         Text(
-                            "你的资料和待办保存在手机。明确要求记住的事实会保存并可撤销，推测先确认；复杂工作可分派独立任务。",
+                            "你的资料、待办和附件保存在手机。可点击输入框旁的 + 添加图片、PDF、Word、TXT 或 Markdown；发送时才上传当前图片和文档节选。明确要求记住的事实会保存并可撤销，附件问答只读。",
                             style = MaterialTheme.typography.bodyMedium,
                             color = TodayPalette.InkSecondary,
                         )
@@ -464,19 +495,34 @@ private fun Chat(
                 verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
                 itemsIndexed(items, key = { _, item -> item.key }) { itemIndex, item ->
-                    TodayMessage(
-                        type = item.event.str("type"),
-                        content = item.event.str("content"),
-                        notice = item.notice,
-                        onOpenTask = { id -> m.selectedTask = id; m.tab = 2 },
-                        onOpenSchedules = onOpenSchedules,
-                        attachedGroups = item.attachedGroups,
-                        isGroupExpanded = { expandedGroups[it] == true },
-                        onToggleGroup = { groupId, expanded ->
-                            expandedGroups[groupId] = expanded
-                            if (expanded && itemIndex == items.lastIndex) onRevealBottom()
-                        },
-                    )
+                    val eventAttachments = AttachmentAsset.fromEvent(item.event)
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalAlignment = if(item.event.str("type") == "user") Alignment.End else Alignment.Start,
+                    ) {
+                        if(eventAttachments.isNotEmpty()) {
+                            AttachmentStrip(
+                                assets = eventAttachments,
+                                onOpen = onOpenAttachment,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp),
+                            )
+                        }
+                        if(!(item.event.str("type") == "user" && item.event.str("content").isBlank() && eventAttachments.isNotEmpty())) {
+                            TodayMessage(
+                                type = item.event.str("type"),
+                                content = item.event.str("content"),
+                                notice = item.notice,
+                                onOpenTask = { id -> m.selectedTask = id; m.tab = 2 },
+                                onOpenSchedules = onOpenSchedules,
+                                attachedGroups = item.attachedGroups,
+                                isGroupExpanded = { expandedGroups[it] == true },
+                                onToggleGroup = { groupId, expanded ->
+                                    expandedGroups[groupId] = expanded
+                                    if (expanded && itemIndex == items.lastIndex) onRevealBottom()
+                                },
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -636,9 +682,9 @@ private fun Today(
     onRequestNotificationPermission: () -> Unit = {},
 ) {
     val allTodos = m.data.rows("todos")
-    val pendingTodos = remember(allTodos) { allTodos.filter { it.str("status") != "done" } }
-    val doneTodos = remember(allTodos) { allTodos.filter { it.str("status") == "done" } }
-    val orderedTodos = remember(pendingTodos, doneTodos) { pendingTodos + doneTodos }
+    val orderedTodos = TodoDates.currentTodos(allTodos)
+    val pendingTodos = orderedTodos.filter { it.str("status") != "done" }
+    val doneTodos = orderedTodos.filter { it.str("status") == "done" }
     val proposals = m.data.rows("proposals").filter { it.str("status") == "pending" }
     val activeMemoriesCount = m.data.rows("active_memories").size
     val reminderSummary = m.reminderSummary
@@ -772,7 +818,7 @@ private fun Today(
                         Text("今日待办", style = MaterialTheme.typography.titleLarge, color = TodayPalette.Ink)
                         if (doneTodos.isNotEmpty()) {
                             Text(
-                                "未完成 ${pendingTodos.size} 项 · 已完成 ${doneTodos.size} 项（排在下方，取消勾选可恢复）",
+                                "未完成 ${pendingTodos.size} 项 · 今日完成 ${doneTodos.size} 项（昨日完成已自动收起，可在资料按完成日期查看）",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = TodayPalette.Muted,
                             )
@@ -1362,7 +1408,7 @@ internal fun Work(
 }
 
 @Composable
-internal fun Library(m: LocalViewModel, add: () -> Unit, export: () -> Unit, back: () -> Unit, navigate: (() -> Unit) -> Unit, search: () -> Unit, chat: () -> Unit) {
+internal fun Library(m: LocalViewModel, add: () -> Unit, export: () -> Unit, back: () -> Unit, navigate: (() -> Unit) -> Unit, search: () -> Unit, reviewDraft: (String) -> Unit, chat: () -> Unit) {
     var deleting by remember { mutableStateOf(false) }
     var duplicatePreview by remember(m.path) { mutableStateOf<Triple<String, String, String>?>(null) }
     duplicatePreview?.let { preview -> AlertDialog(
@@ -1380,12 +1426,12 @@ internal fun Library(m: LocalViewModel, add: () -> Unit, export: () -> Unit, bac
     if(m.path != null) Column(Modifier.fillMaxSize().padding(horizontal = 16.dp)) {
         val document = libraryDocument(LibrarySource(m.path.orEmpty(), 0, m.content,
             m.data.rows("todos").firstOrNull { it.str("path") == m.path }?.str("title").orEmpty()))
-        val index = m.path == "todo/index.md"
+        val index = m.path in setOf("todo/index.md", "awards/index.md")
         Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             TextButton(onClick = back) { Text("‹ 资料") }; Spacer(Modifier.weight(1f))
             TextButton(onClick = { deleting = true }, enabled = !m.busy && m.revision != null) { Text("归档") }
-            if(m.editingFile || index) TextButton(onClick = m::saveFile, enabled = !m.busy && (m.dirty || m.revision == null)) { Text("保存") }
-            else TextButton(onClick = { m.editingFile = true }, enabled = !m.busy) { Text("编辑") }
+            if(m.editingFile) TextButton(onClick = m::saveFile, enabled = !m.busy && (m.dirty || m.revision == null)) { Text("保存") }
+            else if(!index) TextButton(onClick = { m.editingFile = true }, enabled = !m.busy) { Text("编辑") }
         }
         Column(Modifier.padding(bottom = 8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(document.title, style = MaterialTheme.typography.titleLarge, color = TodayPalette.Ink)
@@ -1397,40 +1443,13 @@ internal fun Library(m: LocalViewModel, add: () -> Unit, export: () -> Unit, bac
             if(candidate != null) TextButton(onClick = { duplicatePreview = Triple(m.path!!, m.revision!!, candidate) }, enabled = !m.busy) { Text("发现重复短句 · 预览整理") }
         }
         if(m.path == "todo/index.md") {
-            val todos = m.data.rows("todos")
-            Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("待办目录", style = MaterialTheme.typography.titleLarge, color = TodayPalette.Ink)
-                Text("active/ 保存当前管理的事项原文，包括未完成与已完成。完成只改变状态；归档后移出此目录。", color = TodayPalette.InkSecondary, style = MaterialTheme.typography.bodySmall)
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    TextButton(onClick = m::rebuildTodoIndex, enabled = !m.busy && !m.dirty) { Text("重建索引") }
-                    TextButton(onClick = { navigate { m.closeFile(); m.tab = 1 } }) { Text("今日待办") }
-                }
-                Text("点事项标题打开原文。列表自动刷新；修改手写区后请先保存。", style = MaterialTheme.typography.labelSmall, color = TodayPalette.Muted)
-                listOf("pending" to "未完成", "done" to "已完成").forEach { (status, title) ->
-                    val rows = todos.filter { it.str("status") == status }
-                    Text("$title（${rows.size}）", style = MaterialTheme.typography.titleMedium, color = TodayPalette.Ink, modifier = Modifier.padding(top = 6.dp))
-                    if(rows.isEmpty()) Text("暂无事项", color = TodayPalette.Muted, style = MaterialTheme.typography.bodySmall)
-                    rows.forEach { todo ->
-                        Surface(
-                            color = TodayPalette.CardPure,
-                            shape = RoundedCornerShape(14.dp),
-                            border = BorderStroke(1.dp, TodayPalette.BorderSubtle),
-                            modifier = Modifier.fillMaxWidth().clickable(enabled = !m.busy) { navigate { m.openFile(todo.str("path")) } },
-                        ) {
-                            Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                                Text(todo.str("title"), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, color = TodayPalette.Ink)
-                                TodoTimeSummary(todo)
-                            }
-                        }
-                    }
-                }
-                Text("索引 Markdown 与手写区", style = MaterialTheme.typography.titleMedium, color = TodayPalette.Ink, modifier = Modifier.padding(top = 6.dp))
-                Text("标记之间的说明与链接由应用维护；个人笔记写在标记外。", style = MaterialTheme.typography.labelSmall, color = TodayPalette.Muted)
-                OutlinedTextField(m.content, { m.content = it }, modifier = Modifier.fillMaxWidth().heightIn(min = 220.dp).padding(vertical = 4.dp), label = { Text("Markdown 内容") }, shape = RoundedCornerShape(14.dp))
-            }
+            TodoIndexView(m, navigate, Modifier.weight(1f))
+        } else if(m.path == "awards/index.md") {
+            AwardIndexView(m, reviewDraft, Modifier.weight(1f))
         } else if(m.editingFile) {
             OutlinedTextField(m.content, { m.content = it }, modifier = Modifier.weight(1f).fillMaxWidth().padding(vertical = 8.dp), label = { Text("Markdown 内容") }, shape = RoundedCornerShape(14.dp))
         } else {
+            if(m.path?.startsWith("awards/") == true) AwardEvidencePanel(m, m.content)
             Surface(
                 color = TodayPalette.CardPure,
                 shape = RoundedCornerShape(16.dp),
@@ -1458,6 +1477,8 @@ internal fun Library(m: LocalViewModel, add: () -> Unit, export: () -> Unit, bac
     } else Column(Modifier.fillMaxSize()) {
         val category = libraryCategories.firstOrNull { it.id == folder?.substringBefore('/') }
         val heading = when { allFiles -> "全部文件"; folder != null -> if(folder == category?.id) category?.title.orEmpty() else folder.orEmpty().substringAfterLast('/'); else -> "资料" }
+        val currentTodoPaths = TodoDates.currentTodos(m.data.rows("todos")).map { it.str("path") }.toSet()
+        val currentLibraryDocuments = m.libraryDocuments.filter { !it.path.startsWith("todo/active/") || it.path in currentTodoPaths }
         LibraryHeader(heading, add, search, { navigate(chat) }, export)
         Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp), verticalAlignment = Alignment.CenterVertically) {
             if(allFiles || folder != null) TextButton(onClick = {
@@ -1472,6 +1493,9 @@ internal fun Library(m: LocalViewModel, add: () -> Unit, export: () -> Unit, bac
                 items(m.libraryDocuments, key = { it.path }) { document -> LibraryDocumentCard(document, m.busy) { m.openFile(document.path) } }
                 if(m.libraryDocuments.isEmpty()) item { Text("还没有文档，可以先记录一篇。", color = TodayPalette.Muted) }
             } else if(folder == null) {
+                items(m.personalDrafts, key = { "personal-draft-${it.id}" }) { draft ->
+                    PersonalDraftEntryCard(draft) { reviewDraft(draft.id) }
+                }
                 item(key = "memory_hub_entry") {
                     val allMemoryRows = m.data.rows("proposals")
                     val pendingMem = allMemoryRows.count { it.str("status") == "pending" }
@@ -1494,12 +1518,14 @@ internal fun Library(m: LocalViewModel, add: () -> Unit, export: () -> Unit, bac
                         }
                     }
                 }
-                items(libraryCategoryCards(m.libraryDocuments), key = { it.category.id }) { card ->
+                items(libraryCategoryCards(currentLibraryDocuments), key = { it.category.id }) { card ->
                     Surface(
                         color = TodayPalette.CardPure,
                         shape = RoundedCornerShape(16.dp),
                         border = BorderStroke(1.dp, TodayPalette.BorderSubtle),
-                        modifier = Modifier.fillMaxWidth().clickable { folder = card.category.id },
+                        modifier = Modifier.fillMaxWidth().clickable {
+                            if(card.category.id == "awards") m.openFile("awards/index.md") else folder = card.category.id
+                        },
                     ) {
                         Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -1512,7 +1538,7 @@ internal fun Library(m: LocalViewModel, add: () -> Unit, export: () -> Unit, bac
                 }
                 item { Text("数量仅统计内容文档，目录说明与索引单独展示。其他路径可从「全部文件」查看。", color = TodayPalette.Muted, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = 2.dp)) }
             } else {
-                val children = libraryFolderContents(m.libraryDocuments, folder.orEmpty())
+                val children = libraryFolderContents(if(folder == "todo/active") currentLibraryDocuments else m.libraryDocuments, folder.orEmpty())
                 if(children.descriptions.isNotEmpty()) item {
                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Text("目录说明", style = MaterialTheme.typography.titleSmall, color = TodayPalette.InkSecondary)
@@ -1559,7 +1585,7 @@ private fun formatLocalDisplayTimestamp(raw: String): String {
 }
 
 @Composable
-private fun TodoTimeSummary(todo: kotlinx.serialization.json.JsonObject) {
+internal fun TodoTimeSummary(todo: kotlinx.serialization.json.JsonObject) {
     val done = todo.str("status") == "done"
     val due = todo.str("due")
     val dueAt = todo.str("due_at")
@@ -1652,6 +1678,7 @@ private fun NewItem(m: LocalViewModel, kind: String, dismiss: () -> Unit) {
 private fun Settings(m: LocalViewModel, dismiss: () -> Unit) {
     var endpoint by rememberSaveable { mutableStateOf(m.modelEndpoint.ifBlank { "https://api.deepseek.com/v1" }) }
     var name by rememberSaveable { mutableStateOf(m.modelName.ifBlank { "deepseek-chat" }) }
+    var visionName by rememberSaveable { mutableStateOf(m.visionModelName) }
     var key by remember { mutableStateOf("") }; var clear by remember { mutableStateOf(false) }
     var pc by rememberSaveable { mutableStateOf(m.computerAddress) }; var pcToken by remember { mutableStateOf("") }; var pcClear by remember { mutableStateOf(false) }
     AlertDialog(onDismissRequest = { key = ""; dismiss() }, title = { Text("云端模型设置") }, text = {
@@ -1660,6 +1687,9 @@ private fun Settings(m: LocalViewModel, dismiss: () -> Unit) {
             Text("主助理要求接口支持 response_format 的 JSON 对象模式，并返回 reply、tasks、memory、todos 四个字段。格式不符会保留消息并停止操作；请使用兼容的聊天模型。", style = MaterialTheme.typography.bodySmall)
             OutlinedTextField(endpoint, { endpoint = it }, label = { Text("OpenAI 兼容 API 地址") }, singleLine = true)
             OutlinedTextField(name, { name = it }, label = { Text("模型名称") }, singleLine = true)
+            OutlinedTextField(visionName, { visionName = it }, label = { Text("视觉模型名称（图片问答，可选）") }, singleLine = true,
+                placeholder = { Text("例如你的 OpenAI 兼容视觉模型") })
+            Text("只有发送图片时才使用视觉模型，并与上方服务地址和 Key 共用同一来源。留空不会把普通文本模型当作视觉模型；文档-only 问答仍使用主模型。", style = MaterialTheme.typography.bodySmall)
             Text("DeepSeek 官方 HTTPS 接口的 deepseek-flash / deepseek-v4-pro 会显式关闭默认思考模式，以获取最终答案。其他服务不附加此厂商参数。JSON 空白响应仍会保留消息并提示重试。", style = MaterialTheme.typography.bodySmall)
             OutlinedTextField(key, { key = it }, label = { Text("API Key") }, visualTransformation = PasswordVisualTransformation(), placeholder = { Text(if(m.configured) "留空保留已加密保存的凭据" else "填写你自己的模型凭据") })
             Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(clear, { clear = it }); Text("清除已保存凭据") }
@@ -1685,5 +1715,5 @@ private fun Settings(m: LocalViewModel, dismiss: () -> Unit) {
             Row { Checkbox(pcClear, { pcClear = it }); Text("清除旧电脑令牌", Modifier.padding(top = 12.dp)) }
             TextButton(onClick = { m.saveComputer(pc, pcToken, pcClear); pcToken = "" }, enabled = pc.isNotBlank() && !m.busy) { Text("单独保存电脑连接") }
         }
-    }, confirmButton = { TextButton(onClick = { m.saveModel(endpoint, name, key, clear) { key = ""; dismiss() } }, enabled = !m.busy && !m.diagnosing) { Text("保存设置") } }, dismissButton = { TextButton(onClick = { key = ""; dismiss() }) { Text("返回") } })
+    }, confirmButton = { TextButton(onClick = { m.saveModel(endpoint, name, key, clear, visionName) { key = ""; dismiss() } }, enabled = !m.busy && !m.diagnosing) { Text("保存设置") } }, dismissButton = { TextButton(onClick = { key = ""; dismiss() }) { Text("返回") } })
 }

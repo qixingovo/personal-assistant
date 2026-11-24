@@ -29,7 +29,7 @@ internal object BackupArchive {
     const val MAX_TOTAL = 6 * 1024 * 1024
     const val MAX_ENTRIES = 2048
     private const val MAX_MANIFEST = 1024 * 1024
-    private val domains = setOf("life", "learning", "projects", "todo", "journal", "inbox")
+    private val domains = setOf("life", "learning", "projects", "todo", "journal", "inbox", "awards")
     private val excluded = listOf("credentials", "preferences", "archives", "computer_files")
 
     class Invalid(val reason: String) : Exception(reason)

@@ -78,7 +78,7 @@ class TodoTimeResolverTest : InstrumentationTestCase() {
             assertEquals("2026-11-23 10:00", updated.str("due_at"))
             val index = store.readFile("todo/index.md").str("content")
             assertTrue(index.contains("下周一上午 10 点"))
-            assertTrue(index, index.contains("推算：2026"))
+            assertTrue(index, index.contains("### 2026-11-23") && index.contains("[[active/$id.md|上Python课]]"))
 
             // Legacy todo file without due_at continues to parse cleanly.
             val legacy = "---\nid: \"legacy-1\"\ntitle: \"旧待办\"\nstatus: pending\ndue: \"改天\"\n---\n\n# 旧待办\n"

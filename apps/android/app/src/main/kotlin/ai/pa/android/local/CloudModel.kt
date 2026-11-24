@@ -49,7 +49,22 @@ internal fun cloudRequestPayload(
     return buildJsonObject {
         put("model", config.model)
         put("messages", JsonArray(messages.map { message ->
-            buildJsonObject { put("role", message.role); put("content", message.content) }
+            buildJsonObject {
+                put("role", message.role)
+                if(message.images.isEmpty()) {
+                    put("content", message.content)
+                } else {
+                    put("content", JsonArray(
+                        listOf(buildJsonObject { put("type", "text"); put("text", message.content) }) +
+                            message.images.map { image ->
+                                buildJsonObject {
+                                    put("type", "image_url")
+                                    put("image_url", buildJsonObject { put("url", image.dataUrl) })
+                                }
+                            }
+                    ))
+                }
+            }
         }))
         put("temperature", 0.3)
         put("max_tokens", cloudOutputBudget(config, jsonObject, taskOutput, extendedTaskBudget))
@@ -81,7 +96,8 @@ internal fun cloudDiagnosticSummary(root: JsonObject, jsonObject: Boolean, elaps
 /** OpenAI-compatible non-streaming transport; one explicit action produces one POST. */
 class CloudModel internal constructor(private val settings: ModelSettings, private val readTimeoutMillis: Long) {
     constructor(settings: ModelSettings) : this(settings, 100_000)
-    data class Message(val role: String, val content: String)
+    data class Image(val dataUrl: String)
+    data class Message(val role: String, val content: String, val images: List<Image> = emptyList())
     class CloudException(message: String) : IOException(message)
 
     private val client = OkHttpClient.Builder()

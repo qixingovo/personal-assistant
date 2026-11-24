@@ -28,11 +28,12 @@ internal data class LibraryFolderContents(
 )
 
 internal val libraryCategories = listOf(
-    LibraryCategory("profile", "个人资料", "你明确记录的个人事实与偏好"),
+    LibraryCategory("profile", "个人资料", "已确认的个人信息与申请表字段"),
+    LibraryCategory("awards", "获奖与佐证", "已确认获奖、日期索引与原始佐证链接"),
     LibraryCategory("life", "生活", "生活记录与日常资料"),
     LibraryCategory("learning", "学习", "学习笔记与知识整理"),
     LibraryCategory("projects", "项目", "项目资料与工作记录"),
-    LibraryCategory("todo", "待办", "事项原文与完成状态")
+    LibraryCategory("todo", "待办", "当前事项与添加/截止/完成日期索引")
 )
 
 internal fun libraryCategoryId(path: String): String? {
@@ -69,7 +70,9 @@ internal fun libraryDocument(source: LibrarySource): LibraryDocument {
     val title = source.todoTitle.trim().ifBlank { heading.orEmpty() }.ifBlank {
         if(uuid.matches(stem)) "未命名文档" else stem
     }.replace(Regex("[\\r\\n]+"), " ").take(160)
-    val summary = body.asSequence().filter { line ->
+    val summary = body.asSequence().map { line ->
+        line.replace(Regex("\\[\\[attachment:[^\\]]+\\]\\]"), "").trim()
+    }.filter { line ->
         line.isNotBlank() && !headingPattern.matches(line) && line != heading &&
             !Regex("^(=+|-+)\\s*$").matches(line) && !line.startsWith("<!--")
     }.take(3).joinToString(" ").take(180)

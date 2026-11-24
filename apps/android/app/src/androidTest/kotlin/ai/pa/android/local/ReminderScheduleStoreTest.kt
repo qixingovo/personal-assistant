@@ -111,6 +111,24 @@ class ReminderScheduleStoreTest : InstrumentationTestCase() {
         assertFalse(morningPlan.autoExecute)
     }
 
+    fun testPendingTimeDoesNotScheduleUntilLeadIsProvided() {
+        val store = LocalStore(context)
+        val now = ZonedDateTime.of(2026, 11, 22, 10, 0, 0, 0, ZoneId.of("Asia/Shanghai"))
+        val id = store.addTodo("两天后做选择器", "两天后", reminderStatus = "pending_time", dueAt = "2026-11-24 10:00")
+        val legacyId = store.addTodo("旧版聊天倒计时", "两天后", source = "user: 两天后提醒我", operationId = "legacy:todo:0", reminderStatus = "not_scheduled", dueAt = "2026-11-24")
+        val waiting = LocalReminderScheduler.syncAll(context, store, now = now, scheduleSystemAlarms = false)
+        assertFalse(waiting.candidatePlans.containsKey("TODO:$id"))
+        assertFalse(waiting.candidatePlans.containsKey("TODO:$legacyId"))
+        assertTrue(waiting.unscheduledReasons["TODO:$id"]!!.contains("待补充提醒"))
+        assertTrue(waiting.unscheduledReasons["TODO:$legacyId"]!!.contains("待补充提醒"))
+
+        store.updateTodoReminder(id, "提前1天")
+        store.updateTodoReminder(legacyId, "提前1天")
+        val planned = LocalReminderScheduler.syncAll(context, store, now = now, scheduleSystemAlarms = false)
+        assertEquals("2026-11-23 10:00", planned.candidatePlans["TODO:$id"]?.triggerLabel)
+        assertEquals("2026-11-23 09:00（默认）", planned.candidatePlans["TODO:$legacyId"]?.triggerLabel)
+    }
+
     fun testReminderSettingsDedupAndLogs() {
         val settings = ReminderSettings(context)
         assertTrue(settings.recordFiredIfNew("TODO:abc:12345"))
