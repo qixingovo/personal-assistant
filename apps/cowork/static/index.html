@@ -4,58 +4,206 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light">
-  <meta name="theme-color" content="#f6f4ef">
-  <title>个人助理 · 工作台</title>
-  <link rel="stylesheet" href="/static/style.css">
-  <script src="/static/app.js" defer></script>
+  <meta name="theme-color" content="#f6f9fd">
+  <title>个人助理 · 桌面端</title>
+  <link rel="icon" href="/static/app.ico">
+  <link rel="stylesheet" href="/static/style.css?v=20261126-1">
+  <script src="/static/app.js?v=20261126-1" defer></script>
 </head>
 <body>
-  <div class="app-shell">
+  <div class="app">
     <aside class="sidebar">
-      <a class="brand" href="#chat" aria-label="个人助理首页"><span class="brand-icon" aria-hidden="true">✳</span><span>个人助理<small>你的日常，有序向前</small></span></a>
-      <nav class="main-nav" aria-label="主导航">
-        <button class="nav-item active" data-view="chat" aria-current="page"><span aria-hidden="true">✳</span>对话</button>
-        <button class="nav-item" data-view="today"><span aria-hidden="true">◷</span>今日</button>
-        <button class="nav-item" data-view="work"><span aria-hidden="true">▤</span>工作</button>
-        <button class="nav-item" data-view="library"><span aria-hidden="true">▧</span>资料</button>
-      </nav>
-      <div class="sidebar-bottom"><span class="eyebrow">ONE ASSISTANT, LESS FRICTION</span><p>一个助理，陪你处理学习、生活与项目。</p><div class="connection"><span id="health-dot" class="dot"></span><span id="health-label">正在连接服务</span></div></div>
+      <div class="sb-top">
+        <div class="brand">
+          <div class="avatar" aria-hidden="true">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
+              <circle cx="12" cy="13.5" r="7.5" fill="#e6f4ea" stroke="#4caf6a" stroke-width="1.6"/>
+              <path d="M12 6c0-2 1.8-3.5 4-3.5 0 2-1.5 3.5-4 3.5Z" fill="#52b770"/>
+              <circle cx="9.6" cy="13" r="1" fill="#2b4538"/>
+              <circle cx="14.4" cy="13" r="1" fill="#2b4538"/>
+              <path d="M10.2 15.6c.5.6 1.1.9 1.8.9s1.3-.3 1.8-.9" stroke="#2b4538" stroke-width="1.3" stroke-linecap="round"/>
+            </svg>
+          </div>
+          <div class="brand-info">
+            <span class="brand-name">个人助理</span>
+            <span class="status-chip" id="host-chip" title="本机连接状态"><i class="dot"></i><span id="host-label">连接中</span></span>
+          </div>
+        </div>
+        <button id="btn-primary-add" class="icon-btn" type="button" title="新建任务" aria-label="新建">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+        </button>
+      </div>
+
+      <div class="mode-switch" role="tablist" aria-label="视图切换">
+        <button class="mode-btn active" data-view="tasks" type="button">任务 <span class="mode-count" id="nav-task-count">0</span></button>
+        <button class="mode-btn" data-view="library" type="button">资料</button>
+      </div>
+
+      <!-- Tasks sidebar list -->
+      <div id="sb-tasks" class="sb-pane">
+        <div class="sb-tools">
+          <div class="search-box">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+            <input id="task-search" type="search" placeholder="搜索任务" aria-label="搜索任务">
+          </div>
+          <button id="btn-toggle-archived" class="filter-chip" type="button" title="切换已归档">已归档</button>
+        </div>
+        <div id="task-list" class="sb-list" aria-live="polite"></div>
+      </div>
+
+      <!-- Library sidebar list -->
+      <div id="sb-library" class="sb-pane" hidden>
+        <div class="sb-tools">
+          <div class="search-box">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+            <input id="lib-search" type="search" placeholder="筛选资料" aria-label="筛选资料">
+          </div>
+        </div>
+        <div id="library-tree" class="sb-list"></div>
+      </div>
+
+      <div class="sb-footer">
+        <div class="engine-caption">执行引擎</div>
+        <div id="runner-list" class="engine-seg" role="radiogroup" aria-label="选择执行引擎"></div>
+      </div>
     </aside>
-    <main class="main">
-      <header class="topbar"><div class="breadcrumb">工作台 <span>/</span> <span id="breadcrumb-view">对话</span><span class="beta">BETA</span></div><a href="http://127.0.0.1:9899" target="_blank" rel="noopener noreferrer" class="original-link">CowAgent 原版 <span aria-hidden="true">↗</span></a></header>
-      <div id="global-error" class="notice error" role="alert" hidden></div>
-      <section class="page-heading"><div><div class="eyebrow" id="page-eyebrow">ONE ASSISTANT, ALWAYS HERE</div><h1 id="page-title">有什么，想和我聊聊？</h1><p id="page-description">学习、生活、项目，都可以从这里聊起。始终是熟悉你的同一个助理。</p></div><button id="create-task" class="button primary">＋ 新建任务</button><button id="new-document" class="button primary" hidden>＋ 新建文档</button></section>
-      <section id="chat-view" aria-label="与个人助理对话">
-        <div class="card chat-card">
-          <div class="chat-topline"><div class="chat-assistant"><span class="chat-avatar" aria-hidden="true">✳</span><div><h2>你的个人助理</h2><p>同一个 CowAgent 默认助理与记忆 · 工作任务使用独立上下文</p></div></div><span id="chat-status" class="status">正在连接</span></div>
-          <div id="chat-error" class="notice error" role="alert" hidden></div>
-          <div id="chat-review" class="chat-review notice soft" hidden><p>上次执行状态待核对。先读取执行结果；若仍待核对，请在 CowAgent 原版确认已结束后再恢复对话。</p><div class="chat-review-actions"><button id="chat-reconcile" class="button secondary" type="button">核对执行结果</button><button id="chat-confirm-stopped" class="button subtle" type="button">确认已结束并恢复</button></div></div>
-          <div id="chat-messages" class="chat-messages" role="log" aria-label="对话消息" aria-live="polite" aria-relevant="additions text"><div class="empty-state">正在读取对话…</div></div>
-          <form id="chat-form" class="chat-composer"><label for="chat-message">和助理说点什么</label><textarea id="chat-message" rows="3" maxlength="100000" placeholder="聊聊近况、问个问题，或一起想清楚下一步…" required></textarea><div class="chat-composer-footer"><span id="chat-input-hint">Enter 发送 · Shift + Enter 换行</span><div class="chat-compose-actions"><button id="chat-stop" class="button danger" type="button" hidden>停止</button><button id="chat-send" class="button primary" type="submit" disabled>发送 <span aria-hidden="true">↗</span></button></div></div></form>
+
+    <main class="stage">
+      <div id="global-error" class="global-banner" role="alert" hidden></div>
+
+      <!-- Task Detail Stage -->
+      <section id="stage-tasks" class="stage-pane">
+        <div id="detail-empty" class="empty-stage">
+          <div class="empty-glyph">✦</div>
+          <div class="empty-title">选择一个任务查看结果</div>
+          <div class="empty-sub">手机派发的电脑任务与本地新建任务会统一汇总在这里</div>
         </div>
-        <p class="chat-workspace-hint">想单独推进一件事？点击“新建任务”进入工作区，由你创建独立任务。</p>
-      </section>
-      <section id="task-view" hidden>
-        <div class="summary-bar"><span><i class="live-dot" aria-hidden="true"></i><strong id="running-count">—</strong> 项运行中</span><span>并行上限 <strong id="parallel-count">—</strong></span><span class="summary-note">页面关闭后，后端仍会继续执行</span></div>
-        <div class="workspace-grid">
-          <section class="card task-list-panel" aria-labelledby="task-list-heading"><div class="panel-heading"><h2 id="task-list-heading">今日任务</h2><span id="task-count" class="count">0</span></div><label class="search-box"><span aria-hidden="true">⌕</span><input id="task-search" type="search" placeholder="搜索任务标题" aria-label="搜索任务标题"></label><div id="task-list" class="task-list" aria-live="polite"><div class="empty-state">正在读取任务…</div></div><div class="panel-footnote">每 3 秒自动同步</div></section>
-          <section class="card detail-panel" aria-label="任务详情"><div id="detail-empty" class="detail-empty"><span class="empty-illustration" aria-hidden="true">✳</span><h2>给想做的事，一个起点</h2><p>创建或选择一个任务，在这里查看它的进展。</p><button class="button subtle" id="empty-create">创建第一个任务</button></div>
-            <div id="detail-content" hidden>
-              <div class="detail-header"><div class="detail-meta"><span id="detail-status" class="status"></span><span id="detail-kind" class="tag"></span><span id="detail-domain" class="tag"></span></div><h2 id="detail-title"></h2><p id="detail-time" class="muted"></p><div id="coding-note" class="notice soft" hidden>编程 Beta · 第一版通过 Cow 工具执行；专用 coding runner、Git worktree 与系统沙箱尚未实现。</div><div id="task-action-error" class="notice error" role="alert" hidden></div><div class="task-actions"><button id="run-task" class="button primary">运行任务</button><button id="cancel-task" class="button danger" hidden>取消任务</button><button id="reconcile-task" class="button secondary" hidden>核对执行结果</button><button id="confirm-stopped" class="button subtle" hidden>确认已结束</button><span id="detail-identity" class="muted"></span></div></div>
-              <div class="detail-tabs" role="tablist" aria-label="任务内容"><button class="detail-tab active" id="activity-tab" role="tab" aria-selected="true" aria-controls="activity-panel" data-tab="activity">进展与回复</button><button class="detail-tab" id="files-tab" role="tab" aria-selected="false" aria-controls="files-panel" data-tab="files">任务文件 <span id="files-count">0</span></button></div>
-              <div id="activity-panel" role="tabpanel" aria-labelledby="activity-tab"><div class="progress-section"><div class="progress-caption"><span id="progress-label">等待任务开始</span><span id="event-count">0 条事件</span></div><div id="progress-track" class="progress-track" role="progressbar" aria-label="任务进度" aria-valuemin="0" aria-valuemax="100"><div id="progress-fill"></div></div></div><div id="event-list" class="event-list" aria-live="polite"></div></div>
-              <div id="files-panel" role="tabpanel" aria-labelledby="files-tab" hidden><p class="section-hint">仅展示当前任务 outputs/ 下的文件。文本可读取与编辑。</p><div class="file-workspace"><div id="task-files" class="file-tree" aria-label="任务输出文件树"></div><section id="task-editor" class="text-editor" aria-label="任务文件编辑器"><div class="editor-empty">选择左侧文本文件，查看或编辑内容。</div></section></div></div>
-              <form id="continue-form" class="continue-box"><label for="continue-message">继续聊这件事</label><textarea id="continue-message" rows="3" placeholder="补充要求、反馈结果，或告诉助理下一步…" maxlength="100000"></textarea><div class="continue-footer"><span>补充消息将随下一次运行发送</span><button id="continue-task" class="button secondary" type="submit">继续任务 <span aria-hidden="true">↗</span></button></div></form>
+
+        <div id="detail-body" class="detail-shell" hidden>
+          <header class="stage-bar">
+            <div class="bar-left">
+              <span id="detail-status" class="status-pill"></span>
+              <span id="detail-meta" class="bar-meta"></span>
             </div>
-          </section>
+            <div class="bar-right">
+              <button id="btn-run" class="btn primary sm" type="button" hidden>运行</button>
+              <button id="btn-cancel" class="btn danger sm" type="button" hidden>停止</button>
+              <button id="btn-open-folder" class="btn ghost sm" type="button">打开目录</button>
+              <button id="btn-archive" class="btn ghost sm" type="button">归档</button>
+            </div>
+          </header>
+
+          <div class="stage-scroll">
+            <div class="content-col">
+              <h1 id="detail-title" class="doc-title"></h1>
+
+              <div class="sub-tabs" role="tablist">
+                <button class="sub-tab active" data-tab="result" type="button">结果</button>
+                <button class="sub-tab" data-tab="files" type="button">文件与 Diff <span id="files-count" class="sub-count">0</span></button>
+              </div>
+
+              <div id="panel-result" class="sub-panel">
+                <div id="detail-error" class="error-box" hidden></div>
+                <details id="prompt-fold" class="prompt-fold" hidden>
+                  <summary>查看原始需求</summary>
+                  <div id="detail-prompt" class="prompt-text"></div>
+                </details>
+                <article id="detail-final" class="prose"></article>
+                <details id="events-wrap" class="events-fold" hidden>
+                  <summary>执行过程记录（<span id="events-count">0</span>）</summary>
+                  <div id="event-list" class="event-list"></div>
+                </details>
+              </div>
+
+              <div id="panel-files" class="sub-panel" hidden>
+                <div id="file-chips" class="file-chips"></div>
+                <div id="file-viewer" class="code-panel">
+                  <div class="empty-inline">选择上方文件查看内容</div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <form id="continue-form" class="composer-bar">
+            <div class="composer">
+              <input id="continue-input" type="text" maxlength="16000" placeholder="补充要求，交由当前引擎继续执行…" autocomplete="off">
+              <button id="btn-continue" class="send-btn" type="submit" aria-label="继续执行">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg>
+              </button>
+            </div>
+          </form>
         </div>
       </section>
-      <section id="library-view" hidden><div class="card library-card"><div class="panel-heading"><h2>我的资料</h2><span class="tag">Markdown</span></div><p class="section-hint">积累一点，再向前一点。文档保存使用 revision 校验，保留你的编辑。</p><div id="library-error" class="notice error" role="alert" hidden></div><div class="file-workspace library-workspace"><div id="library-files" class="file-tree" aria-label="资料文件树"><div class="empty-state">正在读取资料…</div></div><section id="library-editor" class="text-editor" aria-label="资料编辑器"><div class="editor-empty">选择一份 Markdown 资料，或新建文档。</div></section></div></div></section>
-      <footer class="page-footer"><span>个人助理工作台 · 第一版 Beta</span><span id="last-sync">等待同步</span></footer>
+
+      <!-- Library Editor Stage -->
+      <section id="stage-library" class="stage-pane" hidden>
+        <div id="lib-empty" class="empty-stage">
+          <div class="empty-glyph">▤</div>
+          <div class="empty-title">选择左侧 Markdown 资料</div>
+          <div class="empty-sub">支持直接编辑与版本冲突保护，按 Ctrl + S 快捷保存</div>
+        </div>
+        <div id="lib-body" class="detail-shell" hidden>
+          <header class="stage-bar">
+            <div class="bar-left">
+              <span id="lib-cur-path" class="bar-path"></span>
+              <span id="lib-dirty" class="dirty-tag" hidden>未保存</span>
+            </div>
+            <div class="bar-right">
+              <button id="btn-save-lib" class="btn primary sm" type="button">保存</button>
+            </div>
+          </header>
+          <div class="editor-wrap">
+            <textarea id="lib-textarea" class="md-editor" spellcheck="false"></textarea>
+          </div>
+        </div>
+      </section>
     </main>
   </div>
-  <dialog id="task-dialog" aria-labelledby="dialog-title"><form id="create-form"><div class="dialog-heading"><div><div class="eyebrow">MAKE ROOM FOR WHAT MATTERS</div><h2 id="dialog-title">想一起完成什么？</h2></div><button type="button" class="icon-button" data-close="task-dialog" aria-label="关闭新建任务">×</button></div><label for="task-title">任务标题 <span class="required">*</span></label><input id="task-title" name="title" required maxlength="200" placeholder="给这件事起个名字" autocomplete="off"><label for="task-prompt">任务说明 <span class="required">*</span></label><textarea id="task-prompt" name="prompt" required rows="5" maxlength="100000" placeholder="描述目标、已有信息，以及你希望得到的结果。"></textarea><div class="form-grid"><div><label for="task-kind">任务类型</label><select id="task-kind" name="kind"><option value="general">日常协助</option><option value="coding">编程 · Beta</option><option value="research">研究整理</option></select></div><div><label for="task-domain">归属领域</label><select id="task-domain" name="domain"><option value="learning">学习</option><option value="life">生活</option><option value="projects">项目</option></select></div></div><p class="form-hint">创建后先存为草稿，由你决定何时运行。编程使用 Cow 工具。</p><div id="create-error" class="notice error" role="alert" hidden></div><div class="dialog-footer"><button type="button" class="button subtle" data-close="task-dialog">稍后再说</button><button id="submit-create" type="submit" class="button primary">创建草稿</button></div></form></dialog>
-  <dialog id="document-dialog" aria-labelledby="document-dialog-title"><form id="document-form"><div class="dialog-heading"><h2 id="document-dialog-title">新建一份资料</h2><button type="button" class="icon-button" data-close="document-dialog" aria-label="关闭新建资料">×</button></div><label for="document-path">文档路径</label><input id="document-path" required placeholder="例如 learning/index.md" autocomplete="off"><p class="form-hint">使用相对路径与 .md 扩展名；父目录由服务端处理。新文档先在编辑器中编写，点击保存后创建。</p><div id="document-error" class="notice error" role="alert" hidden></div><div class="dialog-footer"><button type="button" class="button subtle" data-close="document-dialog">取消</button><button type="submit" class="button primary">开始编写</button></div></form></dialog>
+
+  <dialog id="task-dialog">
+    <form id="create-task-form" class="dialog-form">
+      <h2>新建电脑任务</h2>
+      <label>标题
+        <input id="new-title" required maxlength="160" placeholder="例如：整理 D 盘项目目录" autocomplete="off">
+      </label>
+      <label>任务说明
+        <textarea id="new-prompt" required rows="4" maxlength="16000" placeholder="描述你想让本机 Agent 执行的具体要求…"></textarea>
+      </label>
+      <div class="dialog-row">
+        <label>领域
+          <select id="new-domain">
+            <option value="projects">项目</option>
+            <option value="learning">学习</option>
+            <option value="life">生活</option>
+          </select>
+        </label>
+        <label>执行方式
+          <select id="new-autorun">
+            <option value="1">创建并立即运行</option>
+            <option value="0">仅存为草稿</option>
+          </select>
+        </label>
+      </div>
+      <div class="dialog-ops">
+        <button type="button" class="btn ghost" data-close="task-dialog">取消</button>
+        <button type="submit" class="btn primary">创建</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="doc-dialog">
+    <form id="create-doc-form" class="dialog-form">
+      <h2>新建 Markdown 资料</h2>
+      <label>相对路径（.md 结尾）
+        <input id="new-doc-path" required placeholder="例如 projects/notes.md" autocomplete="off">
+      </label>
+      <div class="dialog-ops">
+        <button type="button" class="btn ghost" data-close="doc-dialog">取消</button>
+        <button type="submit" class="btn primary">开始编写</button>
+      </div>
+    </form>
+  </dialog>
+
   <div id="toast" class="toast" role="status" hidden></div>
 </body>
 </html>

@@ -55,6 +55,150 @@ def detect_dsh_command() -> list[str] | None:
                 return [node, str(cand)]
     return None
 
+
+def detect_claude_command() -> list[str] | None:
+    """Detect local Claude Code CLI (reuses user's Claude Code tools, MCP & skills)."""
+    env_bin = (os.environ.get('COWORK_CLAUDE_BIN') or '').strip()
+    if env_bin and Path(env_bin).is_file():
+        return [env_bin]
+    found = shutil.which('claude')
+    return [found] if found else None
+
+
+def detect_codex_command() -> list[str] | None:
+    """Detect local OpenAI Codex CLI (reuses user's Codex tools & skills)."""
+    env_bin = (os.environ.get('COWORK_CODEX_BIN') or '').strip()
+    if env_bin and Path(env_bin).is_file():
+        return [env_bin]
+    found = shutil.which('codex')
+    return [found] if found else None
+
+
+def detect_available_runners() -> list[dict[str, str]]:
+    """Return installed mature CLI agent engines on this PC."""
+    out: list[dict[str, str]] = []
+    if dsh := detect_dsh_command():
+        out.append({'id': 'dsh', 'label': 'DeepSeek Harness (dsh)', 'path': ' '.join(dsh)})
+    if claude := detect_claude_command():
+        out.append({'id': 'claude', 'label': 'Claude Code (claude)', 'path': claude[0]})
+    if codex := detect_codex_command():
+        out.append({'id': 'codex', 'label': 'Codex CLI (codex)', 'path': codex[0]})
+    return out
+
+
+def _runner_pref_file(data_dir: Path | None = None) -> Path:
+    base = data_dir or (Path(__file__).resolve().parent.parent.parent / 'cowork-data')
+    return base / 'runner-pref.json'
+
+
+def get_preferred_runner(data_dir: Path | None = None) -> str:
+    available = [r['id'] for r in detect_available_runners()]
+    pref_path = _runner_pref_file(data_dir)
+    if pref_path.is_file():
+        try:
+            saved = (json.loads(pref_path.read_text(encoding='utf-8')).get('runner') or '').strip().lower()
+            if saved in available:
+                return saved
+        except Exception:
+            pass
+    for cand in ('dsh', 'claude', 'codex'):
+        if cand in available:
+            return cand
+    return 'local'
+
+
+def set_preferred_runner(runner_id: str, data_dir: Path | None = None) -> str:
+    clean = runner_id.strip().lower()
+    available = {r['id'] for r in detect_available_runners()}
+    if clean not in available:
+        raise ValueError(f'本机未检测到可用引擎：{clean}')
+    pref_path = _runner_pref_file(data_dir)
+    pref_path.parent.mkdir(parents=True, exist_ok=True)
+    pref_path.write_text(json.dumps({'runner': clean}, ensure_ascii=False, indent=2), encoding='utf-8')
+    return clean
+
+
+def run_external_cli_coding_task(
+    runner_id: str,
+    task_id: str,
+    title: str,
+    prompt: str,
+    worker_dir: Path,
+    on_event: Callable[[str, dict], None],
+    is_cancelled: Callable[[], bool],
+) -> CodingOutcome:
+    """Dispatch task to the selected mature CLI agent engine (dsh / claude / codex)."""
+    if runner_id == 'dsh':
+        return run_dsh_coding_task(task_id, title, prompt, worker_dir, on_event, is_cancelled)
+    if runner_id == 'claude':
+        cmd_base = detect_claude_command()
+        if not cmd_base:
+            raise RuntimeError('未检测到本机 Claude Code (claude) CLI')
+        cli_args = [*cmd_base, '-p', '--output-format', 'text', '--permission-mode', 'acceptEdits']
+    elif runner_id == 'codex':
+        cmd_base = detect_codex_command()
+        if not cmd_base:
+            raise RuntimeError('未检测到本机 Codex (codex) CLI')
+        cli_args = [*cmd_base, 'exec', '--full-auto', '-']
+    else:
+        return run_local_coding_task(task_id, title, prompt, worker_dir, on_event, is_cancelled)
+
+    shared_root = Path(os.environ.get('COWORK_DSH_WORKSPACE') or (worker_dir.parent.parent / 'dsh-inbox')).resolve()
+    task_subdir = shared_root / 'tasks' / task_id
+    task_subdir.mkdir(parents=True, exist_ok=True)
+    outputs_dir = worker_dir / 'outputs'
+    outputs_dir.mkdir(parents=True, exist_ok=True)
+    _init_git_baseline(shared_root)
+
+    full_prompt = (
+        f'任务标题：{title}\n'
+        f'请将新建或修改的文件放在当前工作目录内（{task_subdir}），不要执行 git push/部署/删除工作区外文件。\n\n'
+        f'用户需求：\n{prompt}\n'
+    )
+    on_event('state', {'content': f'已交由本机 {runner_id} 引擎执行（复用其全部工具与 Skills）…'})
+    stdout_path = outputs_dir / f'{runner_id}_stdout.log'
+    stderr_path = outputs_dir / f'{runner_id}_stderr.log'
+    with stdout_path.open('wb') as out_f, stderr_path.open('wb') as err_f:
+        proc = subprocess.Popen(
+            cli_args,
+            cwd=str(task_subdir),
+            stdin=subprocess.PIPE,
+            stdout=out_f,
+            stderr=err_f,
+            env={**os.environ, 'PYTHONUTF8': '1'},
+        )
+        assert proc.stdin is not None
+        proc.stdin.write(full_prompt.encode('utf-8'))
+        proc.stdin.close()
+        deadline = time.monotonic() + DSH_TIMEOUT_SECONDS
+        while proc.poll() is None:
+            if is_cancelled():
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                raise RuntimeError('任务已取消')
+            if time.monotonic() > deadline:
+                proc.kill()
+                raise RuntimeError(f'本机 {runner_id} 执行超时（超过 {DSH_TIMEOUT_SECONDS} 秒）')
+            time.sleep(0.25)
+
+    stdout_text = stdout_path.read_text(encoding='utf-8', errors='replace').strip()
+    stderr_text = stderr_path.read_text(encoding='utf-8', errors='replace').strip()
+    if proc.returncode != 0:
+        raise RuntimeError(f'本机 {runner_id} 执行失败（exit={proc.returncode}）：{(stderr_text or stdout_text)[:600]}')
+
+    diff_text, changed = collect_workspace_diff(shared_root, subpath=f'tasks/{task_id}')
+    summary = stdout_text or f'本机 {runner_id} 已完成任务（变更文件 {len(changed)} 个）。'
+    (outputs_dir / 'summary.md').write_text(summary, encoding='utf-8')
+    (outputs_dir / 'changes.diff').write_text(diff_text, encoding='utf-8')
+    (outputs_dir / 'artifacts.json').write_text(
+        json.dumps({'workspace': str(task_subdir), 'runner': runner_id, 'changed_files': changed, 'tests_passed': None}, ensure_ascii=False, indent=2),
+        encoding='utf-8',
+    )
+    return CodingOutcome(summary=summary, diff=diff_text, test_log='', tests_passed=None, changed_files=changed)
+
 BLOCKED_COMMAND_PATTERNS = [
     re.compile(r'\bgit\s+(?:push|remote\s+add|remote\s+set-url|clean\s+-fd?x)\b', re.I),
     re.compile(r'\b(?:shutdown|reboot|format|diskpart|reg\s+delete|bcdedit)\b', re.I),

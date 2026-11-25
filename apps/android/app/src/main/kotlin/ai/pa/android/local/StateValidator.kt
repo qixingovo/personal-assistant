@@ -39,8 +39,11 @@ internal object StateValidator {
             for (key in listOf("id", "title", "prompt", "result", "error", "created_at")) requireString(task, key)
             require(taskIds.add(task.text("id")) && task.text("id").isNotBlank())
             require(task.text("kind") in taskKinds && task.text("domain") in contextDomains && task.text("status") in taskStatuses)
-            for (key in listOf("source", "operation_id", "input_title", "input_prompt", "input_kind", "input_domain")) {
+            for (key in listOf("source", "operation_id", "input_title", "input_prompt", "input_kind", "input_domain", "archived_at")) {
                 if (task[key] != null) requireString(task, key)
+            }
+            if (task["archived"] != null) {
+                require(task["archived"] is JsonPrimitive && task["archived"]!!.jsonPrimitive.booleanOrNull != null) { "Expected boolean field: archived" }
             }
             if (task.text("source").isNotEmpty() && task.text("operation_id").isNotEmpty()) {
                 require(taskOperations.add(task.text("source") to task.text("operation_id"))) { "Duplicate task operation" }

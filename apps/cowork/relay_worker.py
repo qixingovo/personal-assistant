@@ -91,7 +91,22 @@ def login_account(endpoint: str, username: str, password: str, session_path: Pat
 
 def run_relay_loop(session_path: Path = SESSION_FILE, poll_seconds: float = 4.0) -> None:
     sys.path.insert(0, str(APP_ROOT))
-    from coding_runner import detect_dsh_command, run_dsh_coding_task, run_local_coding_task
+    import uvicorn
+    from coding_runner import detect_dsh_command, get_preferred_runner, run_external_cli_coding_task
+    from server import Workbench, make_app
+
+    wb = Workbench()
+    wb.import_existing_dsh_inbox_tasks()
+    desktop_port = int(os.environ.get('PA_WORKBENCH_PORT', '8765'))
+
+    def _serve_desktop() -> None:
+        try:
+            config = uvicorn.Config(make_app(service=wb), host='127.0.0.1', port=desktop_port, log_level='warning', access_log=False)
+            uvicorn.Server(config).run()
+        except Exception:
+            pass
+
+    threading.Thread(target=_serve_desktop, name='pa-desktop-workbench', daemon=True).start()
 
     host = socket.gethostname()
     dsh_workspace = Path(os.environ.get('COWORK_DSH_WORKSPACE') or (DATA / 'dsh-inbox')).resolve()
@@ -107,38 +122,48 @@ def run_relay_loop(session_path: Path = SESSION_FILE, poll_seconds: float = 4.0)
         worker_dir = DATA / 'workers' / tid
         headers = {'Authorization': f"Bearer {sess['token']}"}
         base = sess['endpoint'].rstrip('/')
+        wb.upsert_relay_task(
+            tid,
+            title=task.get('title', '编程任务'),
+            prompt=task.get('prompt', ''),
+            status='running',
+            event_type='tool_start',
+            event_content='收到手机端任务，正在本机 DeepSeek Harness 执行…',
+        )
         try:
-            use_dsh = bool(detect_dsh_command()) and os.environ.get('COWORK_CODING_RUNNER', 'auto').lower() != 'local'
-            if use_dsh:
-                outcome = run_dsh_coding_task(
-                    task_id=tid,
-                    title=task.get('title', '编程任务'),
-                    prompt=task.get('prompt', ''),
-                    worker_dir=worker_dir,
-                    on_event=lambda _k, _p: None,
-                    is_cancelled=cancel_ev.is_set,
-                )
-            else:
-                outcome = run_local_coding_task(
-                    task_id=tid,
-                    title=task.get('title', '编程任务'),
-                    prompt=task.get('prompt', ''),
-                    worker_dir=worker_dir,
-                    on_event=lambda _k, _p: None,
-                    is_cancelled=cancel_ev.is_set,
-                )
+            active_runner = get_preferred_runner(DATA) if os.environ.get('COWORK_CODING_RUNNER', 'auto').lower() != 'local' else 'local'
+            outcome = run_external_cli_coding_task(
+                runner_id=active_runner,
+                task_id=tid,
+                title=task.get('title', '编程任务'),
+                prompt=task.get('prompt', ''),
+                worker_dir=worker_dir,
+                on_event=lambda _k, _p: None,
+                is_cancelled=cancel_ev.is_set,
+            )
             dsh_sid_file = worker_dir / 'outputs' / 'dsh_session.txt'
             dsh_sid = dsh_sid_file.read_text(encoding='utf-8').strip() if dsh_sid_file.is_file() else ''
+            final_status = 'cancelled' if cancel_ev.is_set() else 'completed'
+            wb.upsert_relay_task(
+                tid,
+                title=task.get('title', '编程任务'),
+                prompt=task.get('prompt', ''),
+                status=final_status,
+                final=outcome.summary,
+                error='',
+                event_type='tool_end',
+                event_content=outcome.summary[:4000],
+            )
             requests.post(
                 f'{base}/workbench/tasks/{tid}/complete',
                 headers=headers,
                 json={
-                    'status': 'cancelled' if cancel_ev.is_set() else 'completed',
+                    'status': final_status,
                     'final': outcome.summary,
                     'error': '',
                     'artifacts': {
                         'workspace': str(dsh_workspace),
-                        'runner': 'dsh' if use_dsh else 'local',
+                        'runner': active_runner,
                         'dsh_session_id': dsh_sid,
                         'changed_files': outcome.changed_files,
                         'tests_passed': outcome.tests_passed,
@@ -150,6 +175,15 @@ def run_relay_loop(session_path: Path = SESSION_FILE, poll_seconds: float = 4.0)
             )
         except Exception as exc:
             status = 'cancelled' if cancel_ev.is_set() else 'failed'
+            wb.upsert_relay_task(
+                tid,
+                title=task.get('title', '编程任务'),
+                prompt=task.get('prompt', ''),
+                status=status,
+                error=str(exc)[:1000],
+                event_type='error',
+                event_content=str(exc)[:1000],
+            )
             try:
                 requests.post(
                     f'{base}/workbench/tasks/{tid}/complete',

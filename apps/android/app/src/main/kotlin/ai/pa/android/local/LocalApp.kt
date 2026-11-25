@@ -1015,6 +1015,7 @@ internal fun Work(
     var showTaskPrompt by rememberSaveable(m.selectedTask) { mutableStateOf(false) }
     var showTaskHistory by rememberSaveable(m.selectedTask) { mutableStateOf(false) }
     var showFollow by rememberSaveable(m.selectedTask) { mutableStateOf(false) }
+    var showArchivedTasks by rememberSaveable { mutableStateOf(false) }
     Column(Modifier.fillMaxSize()) {
         if(task == null) {
             TaskModeSelector(workTab, onWorkTab)
@@ -1154,55 +1155,153 @@ internal fun Work(
                         }
                     }
                 }
-            } else LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                if(tasks.isEmpty()) item {
-                    Surface(
-                        color = TodayPalette.CardPure.copy(alpha = 0.9f),
-                        shape = RoundedCornerShape(16.dp),
-                        border = BorderStroke(1.dp, TodayPalette.BorderSubtle),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
+            } else {
+                val activeTasks = tasks.filterNot { it.isTaskArchived() }.asReversed()
+                val archivedTasks = tasks.filter { it.isTaskArchived() }.asReversed()
+                LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    if(activeTasks.isEmpty() && archivedTasks.isEmpty()) item {
+                        Surface(
+                            color = TodayPalette.CardPure.copy(alpha = 0.9f),
+                            shape = RoundedCornerShape(16.dp),
+                            border = BorderStroke(1.dp, TodayPalette.BorderSubtle),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(
+                                "在对话里说出需求即可自动分工，也可点右上角「＋」新建任务。",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = TodayPalette.InkSecondary,
+                                modifier = Modifier.padding(16.dp),
+                            )
+                        }
+                    } else if (activeTasks.isEmpty()) item {
                         Text(
-                            "在主对话里说出需求，助理可自动分工。也可离线创建任务草稿。",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = TodayPalette.InkSecondary,
-                            modifier = Modifier.padding(16.dp),
+                            "暂无进行中或未归档任务",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TodayPalette.Muted,
+                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 6.dp),
                         )
                     }
-                }
-                items(tasks, key = { it.str("id") }) { t ->
-                    val status = t.str("status")
-                    val domainLabel = when(t.str("domain")) { "life" -> "生活领域"; "learning" -> "学习领域"; "projects" -> "项目领域"; else -> t.str("domain") }
-                    val preview = (if(t.str("kind") in setOf("general", "research")) taskContinuationResult(t) else t.str("result"))
-                        .lineSequence().map { it.trim().trimStart('#', '>', '-', '*', ' ') }.firstOrNull { it.isNotBlank() }
-                        ?: t.str("prompt").lineSequence().firstOrNull { it.isNotBlank() }.orEmpty()
-                    Surface(
-                        color = TodayPalette.CardPure,
-                        shape = RoundedCornerShape(16.dp),
-                        border = BorderStroke(1.dp, TodayPalette.BorderSubtle),
-                        modifier = Modifier.fillMaxWidth().clickable { m.selectedTask = t.str("id") },
-                    ) {
-                        Column(Modifier.padding(horizontal = 16.dp, vertical = 14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                    items(activeTasks, key = { it.str("id") }) { t ->
+                        val status = t.str("status")
+                        val domainLabel = when(t.str("domain")) { "life" -> "生活"; "learning" -> "学习"; "projects" -> "项目"; else -> t.str("domain") }
+                        val kindShort = when(t.str("kind")) { "coding" -> "电脑"; "research" -> "资料"; else -> "云端" }
+                        val subtitle = compactTaskListSubtitle(t)
+                        val canArchive = status !in setOf("running", "queued")
+                        Surface(
+                            color = TodayPalette.CardPure,
+                            shape = RoundedCornerShape(16.dp),
+                            border = BorderStroke(1.dp, TodayPalette.BorderSubtle),
+                            modifier = Modifier.fillMaxWidth().clickable { m.selectedTask = t.str("id") },
+                        ) {
+                            Column(Modifier.padding(horizontal = 14.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                                    Text(
+                                        "$domainLabel · $kindShort",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = TodayPalette.Muted,
+                                        maxLines = 1,
+                                        modifier = Modifier.weight(1f).padding(end = 8.dp),
+                                    )
+                                    StatusBadge(label(status), TodayPalette.statusTone(status))
+                                }
                                 Text(
-                                    domainLabel,
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = TodayPalette.Muted,
-                                    maxLines = 1,
+                                    t.str("title"),
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = TodayPalette.Ink,
+                                    maxLines = 2,
                                     overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.weight(1f).padding(end = 8.dp),
                                 )
-                                StatusBadge(label(status), TodayPalette.statusTone(status))
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Text(
+                                        text = subtitle,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = TodayPalette.InkSecondary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f).padding(end = 6.dp),
+                                    )
+                                    if (canArchive) {
+                                        TextButton(
+                                            onClick = { m.setTaskArchived(t.str("id"), true) },
+                                            enabled = !m.busy,
+                                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                            modifier = Modifier.height(28.dp),
+                                        ) {
+                                            Text("归档", style = MaterialTheme.typography.labelSmall, color = TodayPalette.Muted)
+                                        }
+                                    }
+                                }
                             }
-                            Text(
-                                t.str("title"),
-                                style = MaterialTheme.typography.titleMedium,
-                                color = TodayPalette.Ink,
-                                maxLines = 3,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            if(preview.isNotBlank()) {
-                                Text(preview, style = MaterialTheme.typography.bodySmall, color = TodayPalette.InkSecondary, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                    if (archivedTasks.isNotEmpty()) {
+                        item(key = "archived-header") {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(top = 6.dp)
+                                    .clickable { showArchivedTasks = !showArchivedTasks },
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text(
+                                    "已归档（${archivedTasks.size}）",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = TodayPalette.Muted,
+                                )
+                                Text(
+                                    if (showArchivedTasks) "收起" else "展开",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = TodayPalette.Primary,
+                                )
+                            }
+                        }
+                        if (showArchivedTasks) {
+                            items(archivedTasks, key = { "arch-" + it.str("id") }) { t ->
+                                val status = t.str("status")
+                                val subtitle = compactTaskListSubtitle(t)
+                                Surface(
+                                    color = TodayPalette.CardSoft,
+                                    shape = RoundedCornerShape(14.dp),
+                                    border = BorderStroke(1.dp, TodayPalette.BorderSoft),
+                                    modifier = Modifier.fillMaxWidth().clickable { m.selectedTask = t.str("id") },
+                                ) {
+                                    Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                                            Text(
+                                                t.str("title"),
+                                                style = MaterialTheme.typography.titleSmall,
+                                                color = TodayPalette.InkSecondary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f).padding(end = 8.dp),
+                                            )
+                                            StatusBadge(label(status), TodayPalette.Neutral)
+                                        }
+                                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                                            Text(
+                                                text = subtitle,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = TodayPalette.Muted,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f).padding(end = 6.dp),
+                                            )
+                                            TextButton(
+                                                onClick = { m.setTaskArchived(t.str("id"), false) },
+                                                enabled = !m.busy,
+                                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                                modifier = Modifier.height(26.dp),
+                                            ) {
+                                                Text("取消归档", style = MaterialTheme.typography.labelSmall, color = TodayPalette.Primary)
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -1225,12 +1324,15 @@ internal fun Work(
                         ) {
                             StatusBadge(label(taskStatus), tone)
                             Text(
-                                domainLabel,
+                                "$domainLabel · $kindLabel",
                                 style = MaterialTheme.typography.labelMedium,
                                 color = TodayPalette.Muted,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
+                            if (task.isTaskArchived()) {
+                                StatusBadge("已归档", TodayPalette.Neutral)
+                            }
                         }
                         Text(task.str("title"), style = MaterialTheme.typography.titleLarge, color = TodayPalette.Ink)
                     }
@@ -1266,8 +1368,6 @@ internal fun Work(
                             )
                             HorizontalDivider(color = TodayPalette.BorderSoft)
                             ReadableMarkdown(answer)
-                            HorizontalDivider(color = TodayPalette.BorderSoft)
-                            Text("— 结果结束 —", style = MaterialTheme.typography.labelMedium, color = TodayPalette.Muted, modifier = Modifier.align(Alignment.CenterHorizontally))
                         }
                     }
                 } else item {
@@ -1278,7 +1378,7 @@ internal fun Work(
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Text(
-                            text = if(taskStatus in active) "任务正在处理，完成后在这里显示结果。" else "尚无成功结果，可在下方开始或重试。",
+                            text = if(taskStatus in active) "处理中…" else "尚无结果，可在下方开始或重试。",
                             style = MaterialTheme.typography.bodyMedium,
                             color = TodayPalette.InkSecondary,
                             modifier = Modifier.padding(14.dp),
@@ -1292,21 +1392,14 @@ internal fun Work(
                         border = BorderStroke(1.dp, TodayPalette.BorderSoft),
                         modifier = Modifier.fillMaxWidth(),
                     ) {
-                        Column(Modifier.padding(horizontal = 12.dp, vertical = 4.dp)) {
-                            Text(
-                                "执行类型：$kindLabel（${task.str("kind")} · ${task.str("domain")}）",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = TodayPalette.Muted,
-                                modifier = Modifier.padding(top = 8.dp, bottom = 6.dp),
-                            )
-                            HorizontalDivider(color = TodayPalette.BorderSoft)
+                        Column(Modifier.padding(horizontal = 12.dp, vertical = 2.dp)) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.SpaceBetween,
                             ) {
                                 Text("原始需求", style = MaterialTheme.typography.labelLarge, color = TodayPalette.InkSecondary)
-                                TextButton(onClick = { showTaskPrompt = !showTaskPrompt }) { Text(if(showTaskPrompt) "收起原始需求" else "查看原始需求") }
+                                TextButton(onClick = { showTaskPrompt = !showTaskPrompt }) { Text(if(showTaskPrompt) "收起" else "展开") }
                             }
                             if(showTaskPrompt) {
                                 HorizontalDivider(color = TodayPalette.BorderSoft)
@@ -1320,8 +1413,8 @@ internal fun Work(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.SpaceBetween,
                             ) {
-                                Text("执行过程", style = MaterialTheme.typography.labelLarge, color = TodayPalette.InkSecondary)
-                                TextButton(onClick = { showTaskHistory = !showTaskHistory }) { Text(if(showTaskHistory) "收起执行记录" else "查看执行记录（${task.rows("events").size}条）") }
+                                Text("执行记录（${task.rows("events").size}）", style = MaterialTheme.typography.labelLarge, color = TodayPalette.InkSecondary)
+                                TextButton(onClick = { showTaskHistory = !showTaskHistory }) { Text(if(showTaskHistory) "收起" else "展开") }
                             }
                         }
                     }
@@ -1338,27 +1431,25 @@ internal fun Work(
                         border = BorderStroke(1.dp, TodayPalette.Warning.border),
                         modifier = Modifier.fillMaxWidth(),
                     ) {
-                        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text("电脑编程工作台（本机 DSH / 同账号直连）", style = MaterialTheme.typography.titleSmall, color = TodayPalette.Ink)
-                            if (m.computer.isCloudRelayMode) {
-                                Text("已通过账号「${m.computer.cloudUsername}」自动连接（免 IP / 支持 5G）；任务会进入电脑 DeepSeek Harness 的 dsh-inbox 目录。", style = MaterialTheme.typography.bodySmall, color = TodayPalette.Primary)
-                            } else {
-                                Text("此任务默认留在手机等待。在「设置 → 账号云备份」登录账号即可与电脑同账号自动连接，也可手动配置局域网地址。", style = MaterialTheme.typography.bodySmall, color = TodayPalette.Warning.text)
+                        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            val workbenchLine = when {
+                                m.computer.isCloudRelayMode -> "电脑工作台 · 同账号已连（${m.computer.cloudUsername}）"
+                                m.computer.isReady -> "电脑工作台 · 局域网已连"
+                                else -> "电脑工作台 · 未连接（请在设置登录同账号）"
                             }
-                            if (!m.computer.isReady && m.computerAddress.isBlank()) {
-                                Text("请到「设置 → 账号云备份」登录账号（电脑登录同一账号即自动连），或在模型设置底部配对局域网地址。", style = MaterialTheme.typography.bodySmall, color = TodayPalette.InkSecondary)
-                            } else {
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    TextButton(onClick = { m.dispatchComputer(taskId) }, enabled = !m.busy) { Text("确认发送到电脑") }
+                            Text(workbenchLine, style = MaterialTheme.typography.labelLarge, color = TodayPalette.Ink)
+                            if (m.computer.isReady || m.computerAddress.isNotBlank()) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    TextButton(onClick = { m.dispatchComputer(taskId) }, enabled = !m.busy, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)) { Text("发到电脑") }
                                     if (m.computer.mapped(taskId)) {
-                                        TextButton(onClick = { m.fetchComputer(taskId) }, enabled = !m.busy) { Text("读取状态与产物") }
-                                        TextButton(onClick = { m.cancelComputer(taskId) }, enabled = !m.busy) { Text("请求停止") }
+                                        TextButton(onClick = { m.fetchComputer(taskId) }, enabled = !m.busy, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)) { Text("刷新产物") }
+                                        TextButton(onClick = { m.cancelComputer(taskId) }, enabled = !m.busy, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)) { Text("停止") }
                                     } else {
-                                        TextButton(onClick = { m.checkComputerHealth() }, enabled = !m.busy) { Text("查电脑在线") }
+                                        TextButton(onClick = { m.checkComputerHealth() }, enabled = !m.busy, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)) { Text("查在线") }
                                     }
                                 }
                                 if (m.computerStatus.isNotBlank()) {
-                                    Text(m.computerStatus, style = MaterialTheme.typography.bodySmall, color = TodayPalette.InkSecondary)
+                                    Text(m.computerStatus, style = MaterialTheme.typography.labelSmall, color = TodayPalette.InkSecondary)
                                 }
                             }
                             if (art != null) {
@@ -1437,19 +1528,20 @@ internal fun Work(
                 }
             } else {
                 Surface(color = TodayPalette.CardPure, border = BorderStroke(1.dp, TodayPalette.BorderSoft)) {
+                    val archived = task.isTaskArchived()
                     Row(
                         modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
-                        Text(
-                            text = if(taskStatus in setOf("failed", "interrupted")) "阅读结果 · 可重试" else "阅读结果",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = TodayPalette.Muted,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f),
-                        )
+                        OutlinedButton(
+                            onClick = { m.setTaskArchived(task.str("id"), !archived) },
+                            enabled = !m.busy,
+                            shape = RoundedCornerShape(100.dp),
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                        ) {
+                            Text(if (archived) "取消归档" else "归档", maxLines = 1, softWrap = false)
+                        }
                         Button(
                             onClick = { showFollow = true },
                             shape = RoundedCornerShape(100.dp),

@@ -154,6 +154,16 @@ class LocalStore private constructor(private val root: File, private val isolate
         } }
     }
 
+    fun setTaskArchived(id: String, archived: Boolean): Unit = synchronized(lock) {
+        changeState { state -> updateEntry(state, "tasks", id) { task ->
+            if (archived && task.text("status") in setOf("running", "queued")) {
+                throw IllegalArgumentException("执行中的任务暂不能归档，请等待完成或先停止")
+            }
+            task.with("archived", JsonPrimitive(archived))
+                .with("archived_at", JsonPrimitive(if (archived) now() else ""))
+        } }
+    }
+
     fun appendTaskEvent(id: String, type: String, content: String, operationId: String = ""): Unit = synchronized(lock) {
         requireEventType(type)
         changeState { state -> updateEntry(state, "tasks", id) { task ->

@@ -33,6 +33,35 @@ class DesktopWorkbenchTest : InstrumentationTestCase() {
         assertEquals("t2", notice.taskId)
     }
 
+    fun testTaskArchiveAndCompactSubtitle() {
+        val real = instrumentation.targetContext
+        val root = java.io.File(real.cacheDir, "work-archive-${UUID.randomUUID()}").apply { mkdirs() }
+        val isolated = object : ContextWrapper(real) {
+            override fun getApplicationContext(): Context = this
+            override fun getFilesDir(): java.io.File = root
+        }
+        val store = LocalStore(isolated)
+        try {
+            val tid = store.createTask("列出 D 盘根目录文件夹", "在 Windows 上列出 D 盘一级文件夹", "coding", "projects", "queued")
+            // Running/queued task cannot be archived.
+            val blocked = try { store.setTaskArchived(tid, true); false } catch (_: IllegalArgumentException) { true }
+            assertTrue(blocked)
+            store.updateTask(tid, "completed", result = "```\n01_Workspaces\n02_Academics\n```\n— 可在电脑 DeepSeek Harness 打开")
+            val tObj = store.snapshot().rows("tasks").first { it.str("id") == tid }
+            val sub = compactTaskListSubtitle(tObj)
+            assertEquals("01_Workspaces", sub)
+            assertFalse(sub.contains("DeepSeek Harness"))
+            assertFalse(tObj.isTaskArchived())
+            // Archive & unarchive persist cleanly and pass StateValidator.
+            store.setTaskArchived(tid, true)
+            assertTrue(store.snapshot().rows("tasks").first { it.str("id") == tid }.isTaskArchived())
+            store.setTaskArchived(tid, false)
+            assertFalse(store.snapshot().rows("tasks").first { it.str("id") == tid }.isTaskArchived())
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
     fun testMainChatCanReadCompletedTaskResultsForR67() {
         val real = instrumentation.targetContext
         val root = java.io.File(real.cacheDir, "r67-task-read-${UUID.randomUUID()}").apply { mkdirs() }

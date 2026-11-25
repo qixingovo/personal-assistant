@@ -155,7 +155,8 @@ class Workbench:
                     created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
                     session_id TEXT NOT NULL, agent_id TEXT NOT NULL, request_id TEXT,
                     message TEXT, run_token TEXT, create_token TEXT UNIQUE,
-                    final TEXT DEFAULT '', error TEXT DEFAULT '', provisioned INTEGER DEFAULT 0
+                    final TEXT DEFAULT '', error TEXT DEFAULT '', provisioned INTEGER DEFAULT 0,
+                    archived INTEGER DEFAULT 0
                 );
                 CREATE TABLE IF NOT EXISTS events (
                     id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL,
@@ -167,6 +168,9 @@ class Workbench:
                     fingerprint TEXT NOT NULL
                 );
             ''')
+            cols = {r['name'] for r in db.execute('PRAGMA table_info(tasks)')}
+            if 'archived' not in cols:
+                db.execute('ALTER TABLE tasks ADD COLUMN archived INTEGER DEFAULT 0')
         self.seed_library()
 
     @contextmanager
@@ -310,12 +314,22 @@ class Workbench:
     def coding_runner_mode(self):
         mode = os.environ.get('COWORK_CODING_RUNNER', 'auto').strip().lower()
         if mode == 'auto':
-            from coding_runner import detect_dsh_command
-            return 'dsh' if (getattr(self, 'dsh_command_override', None) or detect_dsh_command()) else 'local'
+            from coding_runner import get_preferred_runner
+            if getattr(self, 'dsh_command_override', None):
+                return 'dsh'
+            return get_preferred_runner(self.data)
         return mode
 
     def use_local_coding(self, task):
-        return task['kind'] == 'coding' and self.coding_runner_mode() in ('dsh', 'local')
+        return task['kind'] == 'coding' and self.coding_runner_mode() in ('dsh', 'claude', 'codex', 'local')
+
+    def set_archived(self, task_id, archived: bool):
+        with self.lock:
+            t = self.get(task_id)
+            if archived and t['status'] in ('running', 'queued', 'cancelling'):
+                raise HTTPException(409, '执行中的任务暂不能归档')
+            self.update(task_id, archived=1 if archived else 0)
+        return self.get(task_id)
 
     def reconcile(self, task_id, confirmed=False):
         with self.lock:
@@ -426,20 +440,32 @@ class Workbench:
         try:
             t = self.get(task_id)
             if self.use_local_coding(t):
-                from coding_runner import run_dsh_coding_task, run_local_coding_task
+                from coding_runner import run_dsh_coding_task, run_external_cli_coding_task, run_local_coding_task
                 worker_dir = self.data / 'workers' / task_id
                 llm_override = getattr(self, 'coding_llm_call', None)
                 dsh_override = getattr(self, 'dsh_command_override', None)
-                use_dsh = (self.coding_runner_mode() == 'dsh' and llm_override is None)
-                if use_dsh:
+                mode = self.coding_runner_mode()
+                cancel_cb = lambda: self.stopping.is_set() or self.get(task_id)['status'] == 'cancelling' or self.get(task_id)['run_token'] != generation
+                event_cb = lambda kind, payload: self.event(task_id, kind, **payload)
+                if mode == 'dsh' and llm_override is None:
                     outcome = run_dsh_coding_task(
                         task_id=task_id,
                         title=t['title'],
                         prompt=t['message'],
                         worker_dir=worker_dir,
-                        on_event=lambda kind, payload: self.event(task_id, kind, **payload),
-                        is_cancelled=lambda: self.stopping.is_set() or self.get(task_id)['status'] == 'cancelling' or self.get(task_id)['run_token'] != generation,
+                        on_event=event_cb,
+                        is_cancelled=cancel_cb,
                         dsh_command=dsh_override,
+                    )
+                elif mode in ('claude', 'codex') and llm_override is None:
+                    outcome = run_external_cli_coding_task(
+                        runner_id=mode,
+                        task_id=task_id,
+                        title=t['title'],
+                        prompt=t['message'],
+                        worker_dir=worker_dir,
+                        on_event=event_cb,
+                        is_cancelled=cancel_cb,
                     )
                 else:
                     outcome = run_local_coding_task(
@@ -447,8 +473,8 @@ class Workbench:
                         title=t['title'],
                         prompt=t['message'],
                         worker_dir=worker_dir,
-                        on_event=lambda kind, payload: self.event(task_id, kind, **payload),
-                        is_cancelled=lambda: self.stopping.is_set() or self.get(task_id)['status'] == 'cancelling' or self.get(task_id)['run_token'] != generation,
+                        on_event=event_cb,
+                        is_cancelled=cancel_cb,
                         llm_call=llm_override,
                     )
                 state = 'cancelled' if self.get(task_id)['status'] == 'cancelling' else 'completed'
@@ -540,6 +566,67 @@ class Workbench:
             self.threads.discard(threading.current_thread())
             self.wake.set()
 
+    def dsh_inbox_dir(self):
+        return Path(os.environ.get('COWORK_DSH_WORKSPACE') or (self.data / 'dsh-inbox')).resolve()
+
+    def upsert_relay_task(self, task_id, title, prompt, status, final='', error='', event_type=None, event_content=None):
+        ts = now()
+        with self.lock, self.db() as db:
+            row = db.execute('SELECT id FROM tasks WHERE id=?', (task_id,)).fetchone()
+            if not row:
+                db.execute(
+                    'INSERT INTO tasks(id,title,prompt,kind,domain,status,created_at,updated_at,session_id,agent_id,final,error) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
+                    (task_id, title or f'手机电脑任务 {task_id}', prompt or '', 'coding', 'projects', status, ts, ts, 'relay-' + task_id, 'relay-' + task_id, final or '', error or ''),
+                )
+            else:
+                db.execute(
+                    'UPDATE tasks SET title=COALESCE(NULLIF(?, ""), title), prompt=COALESCE(NULLIF(?, ""), prompt), status=?, final=?, error=?, updated_at=? WHERE id=?',
+                    (title or '', prompt or '', status, final or '', error or '', ts, task_id),
+                )
+        if event_type and event_content:
+            self.event(task_id, event_type, content=event_content)
+        self.mirror(task_id)
+
+    def import_existing_dsh_inbox_tasks(self):
+        tasks_root = self.dsh_inbox_dir() / 'tasks'
+        workers_root = self.data / 'workers'
+        ids = set()
+        if tasks_root.is_dir():
+            ids.update(p.name for p in tasks_root.iterdir() if p.is_dir() and p.name.startswith('wb_'))
+        if workers_root.is_dir():
+            ids.update(p.name for p in workers_root.iterdir() if p.is_dir() and p.name.startswith('wb_'))
+        for tid in sorted(ids):
+            tdir = tasks_root / tid
+            out_dir = workers_root / tid / 'outputs'
+            files = sorted([p.name for p in tdir.iterdir() if p.is_file()]) if tdir.is_dir() else []
+            inferred_title = ''
+            readme = tdir / 'README.md'
+            if readme.is_file():
+                for line in readme.read_text(encoding='utf-8', errors='replace').splitlines():
+                    if line.strip().startswith('#'):
+                        inferred_title = line.strip().lstrip('#').strip()[:60]
+                        break
+            if not inferred_title and files:
+                primary = next((f for f in files if not f.lower().startswith('test')), files[0])
+                inferred_title = f'电脑任务 · {primary}'
+            if not inferred_title:
+                inferred_title = f'手机派发任务 · {tid[-6:]}'
+            summary_file = out_dir / 'summary.md'
+            summary = summary_file.read_text(encoding='utf-8', errors='replace').strip() if summary_file.is_file() else ''
+            if not summary:
+                summary = (f'产出文件：\n' + '\n'.join(f'- `{f}`' for f in files[:20])) if files else '任务已完成（未生成独立文件）。'
+            with self.db() as db:
+                row = db.execute('SELECT title FROM tasks WHERE id=?', (tid,)).fetchone()
+                if row and not str(row['title']).startswith('手机派发任务（wb_'):
+                    continue
+            self.upsert_relay_task(
+                tid,
+                title=inferred_title,
+                prompt=f'手机端经同账号云中继派发至本机执行（目录：{tdir}）',
+                status='completed',
+                final=summary,
+            )
+
     def detail(self, task_id):
         t = self.get(task_id)
         with self.db() as db:
@@ -547,6 +634,11 @@ class Workbench:
         files = list_files(self.data / 'workers' / task_id / 'outputs')
         for f in files:
             f['path'] = 'outputs/' + f['path']
+        ws_dir = self.dsh_inbox_dir() / 'tasks' / task_id
+        if ws_dir.is_dir():
+            for f in list_files(ws_dir):
+                f['path'] = 'workspace/' + f['path']
+                files.append(f)
         artifacts = self.read_coding_artifacts(task_id)
         return {'task': t, 'events': list(reversed(events)), 'files': files, 'artifacts': artifacts}
 
@@ -573,9 +665,11 @@ class Workbench:
 
     def file_path(self, task_id, rel):
         self.get(task_id)
-        if not rel.startswith('outputs/'):
-            raise HTTPException(400, '仅允许查看本任务 outputs 产物')
-        return safe_path(self.data / 'workers' / task_id / 'outputs', rel[len('outputs/'):])
+        if rel.startswith('outputs/'):
+            return safe_path(self.data / 'workers' / task_id / 'outputs', rel[len('outputs/'):])
+        if rel.startswith('workspace/'):
+            return safe_path(self.dsh_inbox_dir() / 'tasks' / task_id, rel[len('workspace/'):])
+        raise HTTPException(400, '仅允许查看本任务 outputs 或 workspace 产物')
 
     def library_path(self, rel):
         if not rel.endswith('.md'):
@@ -665,6 +759,8 @@ def make_app(service=None, lan=False, token=None):
         if request.headers.get('content-length', '').isdigit() and int(request.headers['content-length']) > 2 * MAX_TEXT:
             return JSONResponse({'error': '请求过大'}, status_code=413)
         response = await call_next(request)
+        if request.url.path == '/' or request.url.path.startswith('/static/'):
+            response.headers['Cache-Control'] = 'no-store'
         response.headers['X-Content-Type-Options'] = 'nosniff'
         response.headers['Content-Security-Policy'] = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'self' http://127.0.0.1:49571"
         return response
@@ -740,6 +836,44 @@ def make_app(service=None, lan=False, token=None):
             },
             headers={'Cache-Control': 'no-store'},
         )
+
+    @app.get('/api/runners')
+    def runners_get(request: Request):
+        from coding_runner import detect_available_runners, get_preferred_runner
+        return {
+            'available': detect_available_runners(),
+            'active': svc(request).coding_runner_mode(),
+            'preferred': get_preferred_runner(svc(request).data),
+        }
+
+    @app.post('/api/runners')
+    async def runners_set(request: Request):
+        from coding_runner import detect_available_runners, set_preferred_runner
+        body = await request.json()
+        runner_id = str((body or {}).get('runner') or '').strip().lower()
+        try:
+            active = set_preferred_runner(runner_id, svc(request).data)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+        return {'active': active, 'available': detect_available_runners()}
+
+    @app.post('/api/tasks/{task_id}/archive')
+    async def archive_task(task_id: str, request: Request):
+        body = await request.json()
+        archived = bool((body or {}).get('archived', True))
+        return svc(request).set_archived(task_id, archived)
+
+    @app.post('/api/tasks/{task_id}/open-folder')
+    def open_task_folder(task_id: str, request: Request):
+        import subprocess
+        service = svc(request)
+        service.get(task_id)
+        ws = service.dsh_inbox_dir() / 'tasks' / task_id
+        target = ws if ws.is_dir() else service.dsh_inbox_dir()
+        target.mkdir(parents=True, exist_ok=True)
+        if os.name == 'nt':
+            subprocess.Popen(['explorer.exe', str(target)])
+        return {'ok': True, 'path': str(target)}
 
     @app.get('/api/health')
     def health(request: Request):

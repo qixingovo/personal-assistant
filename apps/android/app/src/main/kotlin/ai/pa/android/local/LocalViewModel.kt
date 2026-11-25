@@ -760,6 +760,12 @@ internal class LocalViewModel @JvmOverloads constructor(app: Application, val ru
         withContext(Dispatchers.Main) { onSubmitted() }
     }
     fun cancelTask(id: String) = action { runtime.cancelTask(id) }
+    fun setTaskArchived(id: String, archived: Boolean) = action {
+        store.setTaskArchived(id, archived)
+        if (archived) {
+            withContext(Dispatchers.Main) { if (selectedTask == id) selectedTask = null }
+        }
+    }
     fun createTask(title: String, prompt: String, kind: String, domain: String) = action {
         require(title.isNotBlank() && prompt.isNotBlank()) { "请填写标题和需求" }
         store.createTask(title.trim(), prompt.trim(), kind, domain)
