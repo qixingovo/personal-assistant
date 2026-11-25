@@ -1329,7 +1329,7 @@ internal fun Work(
                 if(showTaskHistory) items(taskDisplayEvents(task)) { Bubble(it) }
                 if(task.str("kind") == "coding") item {
                     val taskId = task.str("id")
-                    val art = m.codingArtifacts[taskId]
+                    val art = m.codingArtifacts[taskId] ?: m.runtime.computerArtifacts[taskId]
                     var showDiff by remember(taskId) { mutableStateOf(false) }
                     var showTestLog by remember(taskId) { mutableStateOf(false) }
                     Surface(
