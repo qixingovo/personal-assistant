@@ -12,6 +12,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -217,13 +219,19 @@ private fun ComposerQuickActionsPopup(onDismiss: () -> Unit, onSelect: (Composer
             shadowElevation = 8.dp,
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                listOf(ComposerMode.TODO, ComposerMode.PROFILE, ComposerMode.AWARDS, ComposerMode.WORD).forEach { mode ->
-                    TextButton(
-                        onClick = { onSelect(mode) },
-                        contentPadding = PaddingValues(horizontal = 2.dp, vertical = 4.dp),
-                        modifier = Modifier.weight(1f).heightIn(min = 44.dp)
-                            .semantics { contentDescription = "设为${mode.label}状态" },
-                    ) { Text(mode.label, color = TodayPalette.Primary, fontSize = 12.sp, maxLines = 1, softWrap = false) }
+                Row(
+                    modifier = Modifier.weight(1f).horizontalScroll(rememberScrollState()).padding(start = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    listOf(ComposerMode.TODO, ComposerMode.WEB_SEARCH, ComposerMode.PROFILE, ComposerMode.AWARDS, ComposerMode.WORD).forEach { mode ->
+                        TextButton(
+                            onClick = { onSelect(mode) },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                            modifier = Modifier.heightIn(min = 44.dp)
+                                .semantics { contentDescription = "设为${mode.label}状态" },
+                        ) { Text(mode.label, color = TodayPalette.Primary, fontSize = 12.sp, maxLines = 1, softWrap = false) }
+                    }
                 }
                 IconButton(onClick = onDismiss, modifier = Modifier.size(40.dp).semantics { contentDescription = "关闭快捷功能" }) {
                     Text("×", color = TodayPalette.Muted, fontSize = 22.sp)

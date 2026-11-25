@@ -38,7 +38,7 @@ class LocalStore private constructor(private val root: File, private val isolate
     init {
         synchronized(lock) {
             ensureDirectory(root)
-            if(isolatedRestore) startupRestoreOutcome = BlankRestoreTransaction(root).recover(observeRestoreRecovery)
+            startupRestoreOutcome = BlankRestoreTransaction(root).recover(observeRestoreRecovery)
             ensureDirectory(personal)
             ensureDirectory(stateDir)
             ensureDirectory(archive)
@@ -64,10 +64,11 @@ class LocalStore private constructor(private val root: File, private val isolate
 
     fun snapshot(): JsonObject = synchronized(lock) {
         val state = recoverFileTransaction(readState())
-        rebuildTodoIndexLocked()
+        val todos = readTodos()
+        rebuildTodoIndexLocked(todos)
         val proposalSnapshots = state.array("proposals").map { memorySnapshot(it.jsonObject) }
         JsonObject(state.filterKeys { it != "fileTransaction" } + mapOf(
-            "todos" to JsonArray(readTodos()),
+            "todos" to JsonArray(todos),
             "proposals" to JsonArray(proposalSnapshots),
             "active_memories" to JsonArray(buildActiveMemoriesLocked(proposalSnapshots)),
             "schedules" to (state["schedules"] as? JsonArray ?: JsonArray(emptyList())),
@@ -345,9 +346,7 @@ class LocalStore private constructor(private val root: File, private val isolate
         require(!due.contains('\n') && !due.contains('\r')) { "Due must be one line" }
         require(!dueAt.contains('\n') && !dueAt.contains('\r')) { "Resolved due_at must be one line" }
         settleTransaction()
-        val todo = readTodos().singleOrNull { it.text("id") == id }
-            ?: throw StoreException("NOT_FOUND", "Todo not found: $id")
-        val document = readDocument(todo.text("path"))
+        val (todo, document) = findTodoDocument(id)
         val lines = document.text("content").replace("\r\n", "\n").split('\n').toMutableList()
         val end = lines.drop(1).indexOf("---") + 1
         check(end > 0) { "Todo front matter is missing" }
@@ -366,9 +365,7 @@ class LocalStore private constructor(private val root: File, private val isolate
     fun updateTodoReminder(id: String, text: String): Unit = synchronized(lock) {
         require(text.isNotBlank()) { "Reminder text is required" }
         settleTransaction()
-        val todo = readTodos().singleOrNull { it.text("id") == id }
-            ?: throw StoreException("NOT_FOUND", "Todo not found: $id")
-        val document = readDocument(todo.text("path"))
+        val (todo, document) = findTodoDocument(id)
         val lines = document.text("content").replace("\r\n", "\n").split('\n').toMutableList()
         val end = lines.drop(1).indexOf("---") + 1
         check(end > 0) { "Todo front matter is missing" }
@@ -385,9 +382,7 @@ class LocalStore private constructor(private val root: File, private val isolate
 
     fun setTodoDone(id: String, done: Boolean): Unit = synchronized(lock) {
         settleTransaction()
-        val todo = readTodos().singleOrNull { it.text("id") == id }
-            ?: throw StoreException("NOT_FOUND", "Todo not found: $id")
-        val document = readDocument(todo.text("path"))
+        val (todo, document) = findTodoDocument(id)
         val content = document.text("content")
         val lines = content.replace("\r\n", "\n").split('\n').toMutableList()
         val end = lines.drop(1).indexOf("---") + 1
@@ -768,6 +763,7 @@ class LocalStore private constructor(private val root: File, private val isolate
                 continue
             }
             if (inFence || trimmed.isEmpty() || trimmed.startsWith("#")) continue
+            if (LibraryPresentation.isAuxiliaryMetadataLine(raw)) continue
             val clean = trimmed.removePrefix("- ").removePrefix("* ").removePrefix("+ ").trim()
             if (clean.length >= 2) result += clean
         }
@@ -923,6 +919,86 @@ class LocalStore private constructor(private val root: File, private val isolate
     internal fun restoreAcceptedBackup(input: java.io.InputStream, expected: BlankRestorePreflight.Bound) =
         rehearseBlankRestore(input, expected)
 
+    /**
+     * Production-safe R2 restore (CR-028 4A): supports both blank-device restore and
+     * explicitly confirmed overwrite restore. On overwrite, automatically writes and
+     * verifies a local safety backup ZIP before running the fsync'd journaled swap.
+     * Returns the safety backup file name if one was created, or null for blank restore.
+     */
+    internal fun restoreFromValidatedBackup(
+        zipBytes: ByteArray,
+        expectedTarget: BackupTargetSnapshot,
+        allowOverwrite: Boolean,
+        appVersion: String = "",
+        checkpoint: () -> Unit = {},
+    ): String? {
+        val checked = BackupArchive.checkedForRestore(java.io.ByteArrayInputStream(zipBytes), checkpoint)
+        if ((checked.preview.planInspection?.blockedPending ?: 0) > 0) {
+            throw StoreException("RESTORE_PENDING_PLAN", "备份中包含待处理计划，已阻止恢复")
+        }
+        return synchronized(lock) {
+            fun recheck(): BackupTargetSnapshot {
+                val live = backupTargetSnapshot()
+                if (live != expectedTarget) {
+                    throw StoreException("RESTORE_TARGET_CHANGED", "本机数据在预览后发生变化，恢复已停止，请重新预览")
+                }
+                if (!live.blank && !allowOverwrite) {
+                    throw StoreException("RESTORE_TARGET_NOT_BLANK", "本机已有个人数据，需要明确确认覆盖恢复")
+                }
+                return live
+            }
+            val liveBefore = recheck()
+            val safetyName = if (!liveBefore.blank) {
+                createPreRestoreSafetyBackupLocked(appVersion)
+            } else null
+
+            BlankRestoreTransaction(root).execute(prepare = { incoming ->
+                val entries = checked.copyEntries()
+                val staged = LocalStore(incoming)
+                for ((path, bytes) in entries) {
+                    checkpoint()
+                    if (path == BackupArchive.STATE) continue
+                    val dest = staged.resolvePath(path.removePrefix("personal/"))
+                    staged.atomicWrite(dest, bytes)
+                    check(staged.backupPeek(dest, MAX_DOCUMENT_BYTES).contentEquals(bytes)) { "Staged document verification failed" }
+                }
+                val original = Json.parseToJsonElement(decodeUtf8(entries.getValue(BackupArchive.STATE))).jsonObject
+                var state = if (original["chatPlans"] == null) original.with("chatPlans", JsonArray(emptyList())) else original
+                state = state.with("tasks", JsonArray(state.array("tasks").map { item ->
+                    val task = item.jsonObject
+                    if (task.text("status") in setOf("queued", "running", "waiting_computer")) task.with("status", JsonPrimitive("interrupted")) else task
+                }))
+                if (state.text("chatStatus") in setOf("running", "queued")) state = state.with("chatStatus", JsonPrimitive("interrupted"))
+                staged.validateState(state)
+                val stateBytes = state.toString().toByteArray(Charsets.UTF_8)
+                staged.atomicWrite(staged.stateFile, stateBytes)
+                check(staged.backupPeek(staged.stateFile, MAX_STATE_BYTES).contentEquals(stateBytes)) { "Staged state verification failed" }
+                staged.snapshot()
+                Files.delete(staged.archive.toPath())
+            }, recheck = { checkpoint(); recheck() }, fault = {})
+            safetyName
+        }
+    }
+
+    private fun createPreRestoreSafetyBackupLocked(appVersion: String): String {
+        val safetyDir = File(root, "assistant-safety-backups")
+        ensureDirectory(safetyDir)
+        val files = exportFiles()
+        val out = ByteArrayOutputStream()
+        BackupArchive.write(out, files, appVersion.ifBlank { "pre-restore" })
+        val bytes = out.toByteArray()
+        // Independently verify safety snapshot integrity before allowing overwrite.
+        BackupArchive.preview(java.io.ByteArrayInputStream(bytes))
+        val stamp = now().replace(Regex("[^0-9]"), "").take(14)
+        val name = "pre-restore-$stamp-${UUID.randomUUID().toString().take(6)}.zip"
+        val dest = File(safetyDir, name)
+        atomicWrite(dest, bytes)
+        val existing = safetyDir.listFiles { f -> f.isFile && f.name.startsWith("pre-restore-") && f.name.endsWith(".zip") }
+            ?.sortedByDescending { it.name }.orEmpty()
+        existing.drop(3).forEach { runCatching { it.delete() } }
+        return name
+    }
+
     internal fun rehearseBlankRestore(input: java.io.InputStream, expected: BlankRestorePreflight.Bound,
         checkpoint: () -> Unit = {}, fault: (BlankRestoreTransaction.Point) -> Unit = {}) {
         check(isolatedRestore) { "Restore write is not enabled" }
@@ -1076,14 +1152,62 @@ class LocalStore private constructor(private val root: File, private val isolate
         return paths.toList()
     }
 
+    private fun todoPaths(): List<String> {
+        val activeDir = File(personal, "todo/active")
+        checkNoLinks(activeDir)
+        if (!activeDir.isDirectory) return emptyList()
+        val paths = sortedSetOf<String>()
+        fun visit(directory: File) {
+            checkNoLinks(directory)
+            val entries = directory.listFiles() ?: throw StoreException("IO_ERROR", "Failed to list todo documents")
+            for (entry in entries.sortedBy { it.name }) {
+                checkNoLinks(entry)
+                if (entry.isDirectory) {
+                    val relative = entry.relativeTo(personal).invariantSeparatorsPath
+                    val segments = relative.split('/')
+                    if (segments.none { it.startsWith('.') || it.lowercase() in reservedSegments }) visit(entry)
+                } else {
+                    val relative = entry.relativeTo(personal).invariantSeparatorsPath
+                    val path = if (relative.endsWith(".md.bak")) relative.removeSuffix(".bak") else relative
+                    if (path.endsWith(".md") && path.startsWith("todo/active/")) {
+                        resolvePath(path)
+                        paths.add(path)
+                    }
+                }
+            }
+        }
+        visit(activeDir)
+        return paths.toList()
+    }
+
     private fun readTodos(): List<JsonObject> = TodoDocumentParser.parse(
-        markdownPaths().filter { it.startsWith("todo/active/") }.map { it to readDocument(it).text("content") }
+        todoPaths().map { it to readDocument(it).text("content") }
     )
 
+    private fun findTodoDocument(id: String): Pair<JsonObject, JsonObject> {
+        val directPath = "todo/active/$id.md"
+        val directFile = runCatching { resolvePath(directPath) }.getOrNull()
+        if (directFile != null && committedExists(directFile)) {
+            val document = readDocument(directPath)
+            val parsed = TodoDocumentParser.parse(listOf(directPath to document.text("content"))).singleOrNull()
+            if (parsed != null && parsed.text("id") == id) return parsed to document
+        }
+        var match: Pair<JsonObject, JsonObject>? = null
+        for (path in todoPaths()) {
+            val document = readDocument(path)
+            val parsed = TodoDocumentParser.parse(listOf(path to document.text("content"))).singleOrNull() ?: continue
+            if (parsed.text("id") == id) {
+                if (match != null) throw StoreException("NOT_FOUND", "Todo not found: $id")
+                match = parsed to document
+            }
+        }
+        return match ?: throw StoreException("NOT_FOUND", "Todo not found: $id")
+    }
+
     /** Call only while holding the same-root lock; never enter a public read surface here. */
-    private fun rebuildTodoIndexLocked(): JsonObject {
+    private fun rebuildTodoIndexLocked(todos: List<JsonObject> = readTodos()): JsonObject {
         val existing = if (committedExists(resolvePath(TODO_INDEX_PATH))) readDocument(TODO_INDEX_PATH) else null
-        val content = mergeTodoIndex(existing?.text("content").orEmpty(), todoIndexBlock(readTodos()))
+        val content = mergeTodoIndex(existing?.text("content").orEmpty(), todoIndexBlock(todos))
         val changed = existing == null || existing.text("content") != content
         val document = if (changed) writeMarkdown(TODO_INDEX_PATH, content, existing?.text("revision")) else existing!!
         return document.with("changed", JsonPrimitive(changed))

@@ -25,6 +25,7 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.serialization.json.JsonObject
 import java.time.ZonedDateTime
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -223,12 +224,13 @@ internal object LocalReminderScheduler {
         store: LocalStore = LocalStore(context),
         now: ZonedDateTime = ZonedDateTime.now(),
         scheduleSystemAlarms: Boolean = !isIsolatedTestStore(context),
+        preloadedSnapshot: JsonObject? = null,
     ): ReminderSyncSummary {
         val appContext = context.applicationContext ?: context
         val status = inspectSystemStatus(appContext)
         val reminderSettings = ReminderSettings(appContext)
         val config = reminderSettings.load()
-        val snapshot = store.snapshot()
+        val snapshot = preloadedSnapshot ?: store.snapshot()
         val candidates = linkedMapOf<String, TriggerPlan>()
         val reasons = linkedMapOf<String, String>()
 

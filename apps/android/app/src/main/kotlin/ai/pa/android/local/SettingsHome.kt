@@ -93,8 +93,9 @@ internal fun SettingsHome(
             Text("个人资料、记忆、待办和聊天保存在手机应用存储中，可离线查看和编辑。", style = MaterialTheme.typography.bodyMedium, color = TodayPalette.Ink)
             Text("调用模型时会发送当前聊天上下文，以及相关领域资料摘要；独立任务使用自己的上下文。", style = MaterialTheme.typography.bodySmall, color = TodayPalette.InkSecondary)
             Text("API Key 在手机通过 Android KeyStore 加密保存。备份包含活动 Markdown 与助理状态、版本清单和校验值，排除凭据、偏好及归档原文。", style = MaterialTheme.typography.bodySmall, color = TodayPalette.InkSecondary)
-            Text(if(restoreAcceptanceEnabled(context)) "恢复验收版：预览后可确认恢复到空白应用。已有个人数据时停止。" else "当前只校验与预览，不覆盖资料；实际恢复尚未开放。", style = MaterialTheme.typography.bodySmall, color = TodayPalette.Muted)
+            Text(if(restoreAcceptanceEnabled(context)) "恢复验收版：预览后可确认恢复到空白应用。已有个人数据时停止。" else "本地备份支持只读校验预览；云端快照支持空白整包恢复及先留保护快照后的确认覆盖恢复。", style = MaterialTheme.typography.bodySmall, color = TodayPalette.Muted)
         }
+        CloudBackupSection(m)
         SettingsSection("通知、早晚报与安静时段") {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                 Text("系统通知权限", style = MaterialTheme.typography.bodyMedium, color = TodayPalette.Ink)
@@ -269,10 +270,59 @@ internal fun SettingsHome(
                 }
             }
         }
+        SettingsSection("工具与联网权限（DeepSeek）") {
+            val perms = m.toolPermissions
+            Text(
+                "已注册只读工具复用当前 DeepSeek 模型 API Key；网页内容仅作只读参考，绝不自动写入记忆、待办或任务。",
+                style = MaterialTheme.typography.bodySmall,
+                color = TodayPalette.InkSecondary,
+            )
+            ToolRegistry.allDefinitions().forEach { def ->
+                val enabled = when (def.permission) {
+                    ToolPermission.WEB_SEARCH -> perms.webSearchEnabled
+                    ToolPermission.WEB_FETCH -> perms.webFetchEnabled
+                }
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f).padding(end = 8.dp)) {
+                        Text("${def.title}（超时 ${def.defaultTimeoutMs / 1000}s）", style = MaterialTheme.typography.bodyMedium, color = TodayPalette.Ink)
+                        Text(def.description, style = MaterialTheme.typography.labelSmall, color = TodayPalette.Muted)
+                    }
+                    Switch(
+                        checked = enabled,
+                        onCheckedChange = { m.setToolPermission(def.permission, it) },
+                    )
+                }
+            }
+            if (m.toolAuditRecords.isNotEmpty()) {
+                HorizontalDivider(color = TodayPalette.BorderSoft)
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Text("最近工具调用记录（${m.toolAuditRecords.size}）", style = MaterialTheme.typography.labelLarge, color = TodayPalette.InkSecondary)
+                    TextButton(onClick = m::clearToolAuditRecords, contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)) {
+                        Text("清空记录")
+                    }
+                }
+                m.toolAuditRecords.take(6).forEach { rec ->
+                    val detail = when {
+                        rec.error.isNotBlank() -> rec.error.take(60)
+                        rec.sourcesCount > 0 -> "命中 ${rec.sourcesCount} 个来源"
+                        else -> rec.inputSummary.take(40)
+                    }
+                    Text(
+                        "${rec.fetchedAt} · ${rec.toolTitle} [${rec.status.label}] ${rec.durationMs}ms · $detail",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (rec.status == ToolExecutionStatus.SUCCESS) TodayPalette.InkSecondary else TodayPalette.Danger.text,
+                    )
+                }
+            }
+        }
         SettingsSection("能力与连接") {
-            Text("已具备：云端文字对话、本地记忆与待办、独立文本任务、本地到期提醒、定时任务与早晚报（可选自动执行）与安静时段。", style = MaterialTheme.typography.bodyMedium, color = TodayPalette.Ink)
+            Text("已具备：云端对话、本地记忆与待办、独立与定时任务、系统提醒与安静时段、图片/PDF/DOCX 理解与填表、多账号端到端加密云备份、DeepSeek 联网检索与网页读取。", style = MaterialTheme.typography.bodyMedium, color = TodayPalette.Ink)
             Text("电脑执行端：可选配置，任务页可手动发送及读取结果；连接状态以实际请求结果为准。手机不执行 Shell。", style = MaterialTheme.typography.bodySmall, color = TodayPalette.InkSecondary)
-            Text("应用连接、微信通道、技能管理、图片与文件理解：尚未接入。", style = MaterialTheme.typography.bodySmall, color = TodayPalette.Muted)
+            Text("系统日历、手机应用使用统计、微信/OpenClaw 通道与语音：按后续阶段 R6～R8 逐步接入。", style = MaterialTheme.typography.bodySmall, color = TodayPalette.Muted)
         }
         SettingsSection("关于个人助理") {
             Text("版本 $version · 手机本地优先", style = MaterialTheme.typography.bodyMedium, color = TodayPalette.Ink)

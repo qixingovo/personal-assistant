@@ -4,16 +4,16 @@
 
 | 项目 | 当前值 |
 |---|---|
-| 路线版本 | 1.46 |
+| 路线版本 | 1.59 |
 | 建立日期 | 2026-11-17，上海时区 |
-| 当前产品基线 | 安卓个人助理 0.5.36（versionCode 42）真机 G4 验收版；CR-025 开发候选 0.7.5（versionCode 50）已构建、完成 APK v2 签名校验并发布到用户自有 HTTPS 更新通道，包含应用内检查更新、断点续传、哈希校验和系统安装确认，尚未完成用户真机复测 |
-| 当前阶段 | R5：图片、文件理解与真实工具；CR-021 新增完全自定义统一附件选择器、个人/获奖资料确认入库、佐证索引及 DOCX 副本填写（R5.5/R5.6 与 R2 继续后置） |
-| 当前工作项 | CR-025 / LOG-102 已完成开发验证：设置页手动检查、版本说明、断点续传、哈希校验、系统安装入口与服务器发布脚本已落地；更新/真实下载 6 项、既有 UI 2 项、系统安装页 1 项通过，0.7.5 已发布并冷启动，等待用户真机验收 |
+| 当前产品基线 | 安卓个人助理 0.5.36（versionCode 42）真机 G4 验收版；自有 HTTPS 更新通道 `latest.json` 已按用户指示发布 `0.9.0 / versionCode 56`（R5.5 DeepSeek 网页检索/读取 + R5.6 统一工具权限/超时/取消/审计 + R2 多账号端到端加密云备份，RSA 4096 正式签名 `81c5d9a6...`，R8 压缩，19.8 MB，SHA-256 `3faafa5c...`，22/22 回归通过）；与 `0.7.7`～`0.8.1` 同正式签名，支持真机直接应用内覆盖升级 |
+| 当前阶段 | R5（全部代码项 R5.1～R5.6 已发布 `0.9.0`，待真机 G5 验收）与 R2（多账号云备份已发布，待真机 G2 验收）；下一开发阶段为 **R6（专业任务与可选电脑工作台）** |
+| 当前工作项 | R5.5 / R5.6 / CR-030 / LOG-115：经用户确认「要备份，然后发布」，已将 `0.9.0 / 56` R8 正式签名版原子上传并切换至 `latest.json` 完成实网 HTTPS 校验，并将 `0.7.6`～`0.9.0` 全部源码、ECS 备份服务与文档提交推送至私有分支 `fix/task-continuation-reliability` 检查点备份 |
 | 最近通过的关口 | G4：待办、系统提醒与周期执行真机验收通过（2026-11-23 用户口头确认 0.5.36 本轮所列测试全部成功，未附逐项截图/日志）；CR-021 目前只有模拟器与合成模型证据 |
-| 下一关口 | G5：用 0.7.5 真机复测 6 图发送、归属陈述自动提取、佐证折叠和输入区左滑状态；再验证设置页检查更新、未知应用授权、下载进度与系统安装确认。当前服务器与安装版同为 0.7.5 时应显示已是最新，新版提示在下一发布版实测；不得将模拟器结果写成真机结果 |
-| 当前外部依赖 | 云服务器备案（R2 云备份依赖，用户备案完成后通知重启） |
-| 真机验证 | G1、G3、G4 已通过；用户已提供 0.7.0 功能失败证据、获奖列表混乱截图及输入区快捷状态设计，0.7.3～0.7.5 尚未真机复测；G2/R2 保持暂停 |
-| 需求关口 | Q0 常设；RQ-04～RQ-06（1A/2A/3B）、CR-016、CR-017（R3：1A/2A/3A）、CR-018（R4：1A/2A 含早晚报开关/3A）、CR-019（R5 首轮：图片和文件一起）与 CR-020（真机反馈：待办上下文/提前量 + 三日期 Wiki 索引 + 今日完成过滤）、CR-021（方案 B 完全自定义选择器；个人/获奖资料确认后入库；第一阶段仅 DOCX 副本填写）、CR-022（6 项/6 图统一上限 + 本人归属陈述自动生成待确认候选）、CR-023（佐证默认折叠、按条展开、资料分类直达简洁索引）与 CR-024（输入区左滑弹出快捷气泡，为待发消息标记功能状态）、CR-025（使用用户自有服务器提供应用内手动检查更新、下载校验和系统安装入口）已确认 |
+| 下一关口 | G2（真机云备份与恢复闭环）与 G5（真机复测 6 图/提取/佐证/左滑/待办与资料精简）；不得将模拟器结果写成真机结果 |
+| 当前外部依赖 | 无（云服务器备案已于 2026-11-25 完成） |
+| 真机验证 | G1、G3、G4 已通过；用户真机已验证安装正式签名版并反馈 0.7.7 资料精简；`0.8.0`（R2 云备份）尚未发布与真机验收 |
+| 需求关口 | Q0 常设；RQ-04～RQ-06（1A/2A/3B）、CR-016、CR-017（R3：1A/2A/3A）、CR-018（R4：1A/2A 含早晚报开关/3A）、CR-019（R5 首轮：图片和文件一起）与 CR-020（真机反馈：待办上下文/提前量 + 三日期 Wiki 索引 + 今日完成过滤）、CR-021（方案 B 完全自定义选择器；个人/获奖资料确认后入库；第一阶段仅 DOCX 副本填写）、CR-022（6 项/6 图统一上限 + 本人归属陈述自动生成待确认候选）、CR-023（佐证默认折叠、按条展开、资料分类直达简洁索引）与 CR-024（输入区左滑弹出快捷气泡，为待发消息标记功能状态）、CR-025（使用用户自有服务器提供应用内手动检查更新、下载校验和系统安装入口）与 CR-026（合并批量待办保存回执，去除重复提醒追问，多项提醒逐项设置）已确认 |
 | 执行约束 | 每次推进、恢复工作或改变路线，先回到本文定位 |
 
 本文是项目推进的唯一主路线。
@@ -172,10 +172,10 @@ Q0 是贯穿全程的常设关口，不替代 R0～R9。
 |---|---|---|---|
 | R0 | 本地优先骨架与安卓基础交付 | 无 | 基础交付完成，范围已限定 |
 | R1 | 真实模型闭环与可靠性 | R0、Q0 对应需求明确 | 已通过 G1（0.5.24 真机用户口头确认 + 模拟器 175 项回归） |
-| R2 | 数据恢复与长期保存 | R1 风险检查；服务器备案完成（CR-014 / CR-016） | 暂停跳过（保留本地备份与只读预览，待备案后补齐） |
+| R2 | 数据恢复与长期保存 | R1 风险检查；服务器备案已完成（CR-014 / CR-028） | **进行中（已实现 0.8.0 + ECS 服务端）**：已完成端到端加密云备份服务部署、安卓加密/Wi-Fi 自动备份与安全恢复，模拟器 17/17 回归通过，待发布与真机 G2 验收 |
 | R3 | 可追溯的记忆与个人资料库 | G1（R2 按 CR-016 暂跳） | 已通过 G3（0.5.26～0.5.28，已备份 `5608b0b`） |
 | R4 | 待办、系统提醒与周期执行 | R3 来源机制（R2 按 CR-016 暂跳） | 已通过 G4（0.5.36 真机用户口头确认；已备份 `1ae642517a5d9ef0f147c364ce2656fb32ba44cc`） |
-| R5 | 图片、文件理解与真实工具 | G1 | **当前阶段**：首轮 0.6.0 已实现并通过 53 项模拟器/合成回归，待真机与真实视觉模型验收，G5 未通过 |
+| R5 | 图片、文件理解与真实工具 | G1 | **代码已完成（0.9.0，R5.1～R5.6）**：已完成图片/PDF/TXT/MD/DOCX、DeepSeek 官方网页检索与读取及统一工具权限/超时/取消/审计，模拟器回归通过，待真机 G5 验收 |
 | R6 | 专业任务与可选电脑工作台 | G1，复用 R3/R5 成果 | 待开始 |
 | R7 | 日历、手机信号与微信连接 | G3、G4，逐连接器推进 | 待开始 |
 | R8 | 今日卡片、回顾、语音和身份体验 | 对应底层能力通过 | 待开始（R8.6 局部提前至 0.5.23） |
@@ -491,6 +491,9 @@ Markdown 仍是可见事实来源，索引可重建。
 | CR-016 | 1.21 | 调整推进顺序为 `R1 → R3 → R4…`，跳过暂停 R2（待用户通知服务器备案完成后重启，保留本地备份）；确认工作任务采用更高输出上限、待办同时保存原文与推算绝对日期（3B）、以及在 R4 通知之前先支持主对话直接创建定时任务记录并展示时钟角标（4B） | 用户明确回复“跳过r2，后续备案完成了我和你说，先记下，1A，2增加上限/太长的设为工作任务有额外上限，3哪个合适就选哪个，4B” |
 | CR-017 | 1.25 | 确认 R3 方案：资料页首区统一「记忆管理」入口与三栏边界透明化（1A）、矛盾记忆移入底部历史区且严格排除模型注入（2A）、本地零费用可解释检索与主对话受控跨领域召回（3A） | 用户明确回复“先备份再做 R3：1A 2A 3A”及方案 A 确认 |
 | CR-018 | 1.29 | 确认 R4 方案：待办到期本地系统通知/完成与延后 15 分钟快捷按钮/重启与时区恢复（1A）、定时任务与早晚报到点本地提醒 + **早晚报独立总开关** + 可选自动调用模型执行（2A）、安静时段自动顺延与按分钟去重（3A） | 用户明确回复“提交github，1A2A(早晚报功能可以选择开关)3A” |
+| CR-028 | 1.54 | 服务器备案完成，按 CR-014 重启 **R2 云备份与安全恢复**：手动一键备份为主 + 可选 Wi-Fi 每日自动备份开关（默认关闭）；手机端 AES-256-GCM 口令端到端加密上传 + 独立访问 Token（服务器只存密文不存口令）；备份范围含个人 Markdown + 待办 + 聊天与任务状态（排除 API Key），云端保留最近 10 份；部署在现有 `ecs`（`photo.qixingovo.cn/pa-backup/v1/` 独立服务），支持空白新机恢复与先预览校验并自动留保护快照后的确认覆盖恢复 | 用户通知“已经备案完成了”并在 Q0 明确确认 1A / 2A / 3A / 4A |
+| CR-029 | 1.56 | 为云备份加入**多账号注册/登录系统**：采用零知识拆分密钥派生，用户输入用户名与密码后，手机本地分别派生登录校验值（发往服务器自动签发专属访问 Token，按账号隔离存储与 10 份保留）和独立 AES-256-GCM 加密密钥（仅存本机 KeyStore，绝不上传服务器）；免手动复制 Token 与另记口令，换新机登录同一账号即可直接解密恢复 | 用户明确要求“加入账号登录系统，然后每个账号自动会有对应的token和加密口令” |
+| CR-030 | 1.58 | 确认 **R5.5 + R5.6** 方案：网页检索与网页读取接入 DeepSeek 官方 `/v1/tools/search` 与 `/v1/tools/fetch`（复用当前 DeepSeek API Key）；按需触发（贴 URL / 显式联网词 / 强时效问题）+ 输入区左滑「联网搜索」入口；回复强制附实际来源与抓取时间，网页内容仅作只读数据；同步建立 R5.6 统一工具注册表、每工具权限开关、超时/取消与调用审计记录 | 用户选择“按原定流程继续开发”并在 Q0 明确确认 DeepSeek 网页搜索服务 + 2A + 3A |
 
 CR-003 影响：更新 RQ-04～RQ-06 及 G1 验收行为。
 R1 先处理三合一输入、状态和写入一致性，R3 补全记忆生命周期，R4 完成通知执行。
@@ -1267,6 +1270,152 @@ CR-002 影响：增加需求关口，保留 R0～R9 编号与顺序。
 - 本轮范围固定为图片 + PDF/TXT/Markdown 的系统选择、本地保存、预览、文本/视觉问答和页码/行号定位；网页检索、通用工具执行、相机与扫描 PDF OCR 不在本轮。
 - 技术边界：附件问答使用只读纯文本通道，附件内容不触发主聊天的记忆/待办/任务写入；图片走独立可选视觉模型，文档-only 走主文本模型；所有模型调用均由用户显式发送触发一次，不自动重发。
 - 首轮实现、构建与模拟器证据见 LOG-096；真机、真实视觉模型及 G5 完整范围仍未验收。
+
+### LOG-115：发布 0.9.0 R8 正式签名版并提交 0.7.6～0.9.0 私有分支检查点备份
+
+- **用户授权**：用户回复「要备份，然后发布」。
+- **原子发布与实时核验**：将 [personal-assistant-0.9.0-release-r8.apk](../trials/personal-assistant-0.9.0-release-r8.apk) 先上传为 `personal-assistant-0.9.0.apk`（未覆盖任何历史包），再原子切换 `latest.json`。实时 HTTPS 与服务器 `sha256sum` 校验全部一致：
+  - 清单：`https://photo.qixingovo.cn/app-updates/personal-assistant/latest.json`（UTF-8，`versionCode = 56`，`versionName = 0.9.0`）
+  - APK：`https://photo.qixingovo.cn/app-updates/personal-assistant/personal-assistant-0.9.0.apk`（HTTP `200`，`Accept-Ranges: bytes`，大小 `19,827,863` 字节，SHA-256 `3faafa5caa08073385b49e30144b33bad647f6c684b40efc24e5fa083d936dea`）
+  - 证据：[r55-090-publish.txt](../trials/r55-090-publish.txt)、[r55-090-https.txt](../trials/r55-090-https.txt)。
+- **Git 私有分支里程碑备份**：核查工作区无任何密钥库（`.jks`）、`keystore.properties`、Token 或个人隐私文件后，将 `0.7.6`～`0.9.0`（CR-026～CR-030，含 R2 端到端加密云备份服务端/客户端、多账号零知识认证、R5.5/R5.6 DeepSeek 网页工具与权限审计、R8 正式发布配置）提交并推送至私有仓库现有分支 `fix/task-continuation-reliability`（`main` 与仓库可见性未改）。真机 G2/G5 验收仍待用户实测反馈。
+
+### LOG-114：完成 R5.5（DeepSeek 官方网页检索与读取）与 R5.6（统一工具注册、权限、超时、取消与审计），构建 0.9.0
+
+- **用户决策（Q0 / CR-030）**：用户选择按原定流程推进 R5.5 + R5.6，明确选用 **DeepSeek 官方网页搜索服务**、按需+左滑「联网搜索」触发，并在本轮一并完成 R5.6 工具框架。
+- **核心实现**：
+  - 新增 [ToolRegistry.kt](../apps/android/app/src/main/kotlin/ai/pa/android/local/ToolRegistry.kt)（R5.6）：声明式注册 `deepseek_web_search`（20s 超时）与 `deepseek_web_fetch`（25s 超时）两项只读工具；实现 `ToolSettings`（每工具独立权限开关与最近 20 条调用审计持久化）和 `ToolExecutor`（统一权限校验 `DENIED`、超时 `TIMEOUT`、协程取消 `CANCELLED`、失败 `FAILED` 与耗时/来源数记录）。
+  - 新增 [DeepSeekWebTools.kt](../apps/android/app/src/main/kotlin/ai/pa/android/local/DeepSeekWebTools.kt)（R5.5）：接入 DeepSeek 官方 `POST /v1/tools/search` 与 `POST /v1/tools/fetch`（复用 `ModelSettings` 中的 DeepSeek Key，拦截本机/内网 SSRF 与带凭据 URL，支持协程取消即刻中断 OkHttp）；实现按需意图与 URL 路由（普通聊天保持本地优先不主动联网）与 G5 强制来源/抓取时间页脚格式化。
+  - 更新 [LocalRuntime.kt](../apps/android/app/src/main/kotlin/ai/pa/android/local/LocalRuntime.kt)、[LocalViewModel.kt](../apps/android/app/src/main/kotlin/ai/pa/android/local/LocalViewModel.kt)、[TodayChrome.kt](../apps/android/app/src/main/kotlin/ai/pa/android/local/TodayChrome.kt)、[SettingsHome.kt](../apps/android/app/src/main/kotlin/ai/pa/android/local/SettingsHome.kt)：输入区左滑快捷气泡新增「联网搜索」模式（支持横向滚动适配 320dp 小屏）；联网问答严格使用只读纯文本通道，网页文本不触发写记忆/待办/任务；设置页新增「工具与联网权限（DeepSeek）」开关与调用审计记录展示。
+- **自动化回归与构建（Android 17 `Medium_Phone_API_37.0` 模拟器，测后已关闭）**：
+  - 新增 [WebToolsAndRegistryTest.kt](../apps/android/app/src/androidTest/kotlin/ai/pa/android/local/WebToolsAndRegistryTest.kt)（3 项全链路测试：SSRF 拦截与意图路由、权限拒绝/超时/取消/成功审计日志、合成 DeepSeek `/v1/tools/search` & `/v1/tools/fetch` & `/v1/chat/completions` 端到端闭环）；8 类 22 项回归全部通过，`OK (22 tests)`，日志：[r55-090-web-tools-tests.txt](../trials/r55-090-web-tools-tests.txt)。
+  - 构建 [personal-assistant-0.9.0-release-r8.apk](../trials/personal-assistant-0.9.0-release-r8.apk)（`versionCode = 56`，`versionName = 0.9.0`，`DEBUGGABLE=False`，R8 压缩，RSA-4096 正式签名 `81c5d9a6...`，大小 `19,827,863` 字节，SHA-256 `3FAAFA5CAA08073385B49E30144B33BAD647F6C684B40EFC24E5FA083D936DEA`，[r55-090-release-r8-apk.txt](../trials/r55-090-release-r8-apk.txt)），模拟器冷启动 `2.37s` 正常。
+- **发布与边界**：线上 `latest.json` 仍为 `0.8.1 / 55`，`0.9.0` 待用户确认后发布；真实 DeepSeek 线上搜索额度与真机 G5 验收待发布后由用户实测。未 commit/push。
+
+### LOG-113：发布 0.8.1 R8 正式签名版（多账号登录与自动绑定云备份凭据）
+
+- **用户授权**：用户回复「发布」。
+- **原子发布与实时核验**：将 [personal-assistant-0.8.1-release-r8.apk](../trials/personal-assistant-0.8.1-release-r8.apk) 先上传为 `personal-assistant-0.8.1.apk`（未覆盖任何历史包），再原子切换 `latest.json`。实时 HTTPS 与服务器 `sha256sum` 校验全部一致：
+  - 清单：`https://photo.qixingovo.cn/app-updates/personal-assistant/latest.json`（UTF-8，`versionCode = 55`，`versionName = 0.8.1`）
+  - APK：`https://photo.qixingovo.cn/app-updates/personal-assistant/personal-assistant-0.8.1.apk`（HTTP `200`，`Accept-Ranges: bytes`，大小 `19,811,475` 字节，SHA-256 `3b07bcb0bc07da665547d22731d881538481714df4e406382a6f7a7d415f1a1c`）
+  - 证据：[r2-081-publish.txt](../trials/r2-081-publish.txt)、[r2-081-https.txt](../trials/r2-081-https.txt)。
+- **升级与验收边界**：与 `0.7.7`～`0.8.0` 共享同一把 RSA-4096 正式签名证书（`81c5d9a6...`），用户真机可直接应用内覆盖升级；进入「设置 → 账号与云端备份 → 账号登录 / 注册」即可免手动复制 Token 完成注册登录、一键加密备份与安全恢复（G2 仍待真机实测结果）。未 commit/push。
+
+### LOG-112：CR-029 加入零知识多账号登录系统（自动绑定专属 Token 与加密密钥），构建 0.8.1
+
+- **用户需求**：用户反馈手动复制 Token 不方便，要求「加入账号登录系统，然后每个账号自动会有对应的 token 和加密口令」。
+- **零知识拆分密钥架构**：
+  - 手机端对 `(用户名, 密码)` 用域分离盐分别执行 `PBKDF2WithHmacSHA256`（120,000 次）：`pa-auth-v1:<user>` 派生登录校验值发往服务器（服务端再做每用户随机盐 `scrypt` 存储）；`pa-vault-v1:<user>` 派生专属 AES-256-GCM 加密密钥，**绝不离开手机**，服务器无法解密任何 `.pabak` 密文。
+  - 注册或登录后，服务器自动签发专属设备 Token（`pat_*`，服务端仅存 SHA-256 哈希），手机自动将 Token 与加密密钥加密存入 Android KeyStore；退出登录时自动撤销服务端会话并清除本机凭据（不删手机本地资料）。
+- **服务端 v2 部署与实网隔离验证（`ecs`）**：
+  - 升级 [services/cloud-backup/server.mjs](../services/cloud-backup/server.mjs) 新增 `/v1/auth/register`、`/v1/auth/login`、`/v1/auth/logout`、`/v1/auth/me`、防爆破限频与按 `users/<userId>/` 完全隔离的快照存储（保留旧静态 Token 向后兼容）。
+  - 实网 HTTPS 验证（[r2-081-ecs-auth-verify.txt](../trials/r2-081-ecs-auth-verify.txt)）：账号 A/B 注册均 `201`、错密码 `401`、登录签发新 Token `200`、A 上传密文 `201`、B 列表为 0 且下载 A 快照返回 `404`（严格隔离）、A 退出后原 Token 立即失效 `401`；临时冒烟账号已清理（`REMAINING_USERS=0`）。
+- **安卓端实现与回归（`0.8.1 / versionCode 55`）**：
+  - 更新 [CloudBackupCrypto.kt](../apps/android/app/src/main/kotlin/ai/pa/android/local/CloudBackupCrypto.kt)、[CloudBackupSettings.kt](../apps/android/app/src/main/kotlin/ai/pa/android/local/CloudBackupSettings.kt)、[CloudBackupClient.kt](../apps/android/app/src/main/kotlin/ai/pa/android/local/CloudBackupClient.kt)、[LocalViewModel.kt](../apps/android/app/src/main/kotlin/ai/pa/android/local/LocalViewModel.kt)、[CloudBackupUi.kt](../apps/android/app/src/main/kotlin/ai/pa/android/local/CloudBackupUi.kt)（设置页「账号与云端备份」提供「账号登录 / 注册」一步完成，保留折叠的自定义服务器与手动 Token 高级入口）。
+  - 扩展 [CloudBackupTest.kt](../apps/android/app/src/androidTest/kotlin/ai/pa/android/local/CloudBackupTest.kt) 验证拆分密钥确定性/域分离/多账号隔离与会话清理；6 类 18 项回归全部通过，`OK (18 tests)`，日志：[r2-081-account-backup-tests.txt](../trials/r2-081-account-backup-tests.txt)。
+  - 构建 [personal-assistant-0.8.1-release-r8.apk](../trials/personal-assistant-0.8.1-release-r8.apk)（`versionCode = 55`，`versionName = 0.8.1`，`DEBUGGABLE=False`，R8 压缩，RSA-4096 正式签名 `81c5d9a6...`，大小 `19,811,475` 字节，SHA-256 `3B07BCB0BC07DA665547D22731D881538481714DF4E406382A6F7A7D415F1A1C`，[r2-081-release-r8-apk.txt](../trials/r2-081-release-r8-apk.txt)），模拟器冷启动 `2.38s` 正常（测后已关闭模拟器）。
+- **发布边界**：线上 `latest.json` 仍为 `0.8.0 / 54`，`0.8.1` 待用户确认后发布（同正式签名可直接覆盖升级）。未 commit/push。
+
+### LOG-111：发布 0.8.0 R8 正式签名版（R2 端到端加密云备份与安全恢复）
+
+- **用户授权**：用户回复「发布」。
+- **原子发布与实时核验**：将 [personal-assistant-0.8.0-release-r8.apk](../trials/personal-assistant-0.8.0-release-r8.apk) 先上传为 `personal-assistant-0.8.0.apk`（未覆盖任何历史包），再原子切换 `latest.json`。实时 HTTPS 与服务器 `sha256sum` 校验全部一致：
+  - 清单：`https://photo.qixingovo.cn/app-updates/personal-assistant/latest.json`（UTF-8，`versionCode = 54`，`versionName = 0.8.0`）
+  - APK：`https://photo.qixingovo.cn/app-updates/personal-assistant/personal-assistant-0.8.0.apk`（HTTP `200`，`Accept-Ranges: bytes`，大小 `19,811,479` 字节，SHA-256 `ad60c745af10e713258932dd48b1f8f01651be21fdda435ca875b05c1d032f23`）
+  - 证据：[r2-080-publish.txt](../trials/r2-080-publish.txt)、[r2-080-https.txt](../trials/r2-080-https.txt)。
+- **升级与真机验收边界**：与 `0.7.7`/`0.7.8` 共享同一把 RSA-4096 正式签名证书（`81c5d9a6...`），用户真机可直接应用内覆盖升级；配置 `C:\Users\Lenovo\.pa-release\cloud-backup-token.txt` 中的访问 Token 与自选 AES-256 口令后即可实测云端加密备份与恢复（G2 仍待真机实测结果）。未 commit/push。
+
+### LOG-110：重启 R2（CR-028），部署 ECS 端到端加密云备份服务并完成安卓 0.8.0 安全恢复实现
+
+- **用户决策（Q0 / CR-028）**：用户通知服务器备案已完成，并明确选定 4 项规则：① 手动一键备份为主 + 可选 Wi-Fi 每日自动备份开关（默认关闭）；② 手机端 AES-256-GCM 口令加密后上传 + 独立访问 Token（服务器只存密文不存口令）；③ 备份范围复用个人 Markdown + 待办 + 聊天与任务状态（排除 API Key），云端保留最近 10 份；④ 部署到现有 `ecs` 独立接口，支持空白新机整包恢复及先预览校验并自动留本机保护快照后的确认覆盖恢复。
+- **服务端实现与实测**：
+  - 源码：[services/cloud-backup/server.mjs](../services/cloud-backup/server.mjs)、[pa-cloud-backup.service](../services/cloud-backup/pa-cloud-backup.service)、[pa-cloud-backup.inc](../services/cloud-backup/pa-cloud-backup.inc)（零第三方依赖 Node 20）。
+  - 部署在 `ecs` 独立端口 `127.0.0.1:3018`（systemd `pa-cloud-backup.service` active，数据目录 `/var/lib/pa-cloud-backup`，Token 存 `/etc/pa-cloud-backup/env` `0600` 并本地备份于仓库外 `C:\Users\Lenovo\.pa-release\cloud-backup-token.txt`），Nginx 反代路径 `https://photo.qixingovo.cn/pa-backup/v1/`。
+  - 实时 HTTPS 验收集：[r2-ecs-backup-verify.txt](../trials/r2-ecs-backup-verify.txt)（`health 200`、无 Token `401`、明文非 `PABK` 拒绝 `400 ENCRYPTION_REQUIRED`、密文上传 `201`、列表 `200`、下载 SHA-256 一致、删除 `200`，且原有 `latest.json` 与 `photo_healthz` 均保持 `200`）。
+- **安卓端实现（`0.8.0 / versionCode 54`）**：
+  - [CloudBackupCrypto.kt](../apps/android/app/src/main/kotlin/ai/pa/android/local/CloudBackupCrypto.kt)：`PABK v1` 端到端加密格式（`PBKDF2WithHmacSHA256` 120,000 次迭代 + `AES-256-GCM` + 38 字节头 AAD 完整性绑定）。
+  - [CloudBackupSettings.kt](../apps/android/app/src/main/kotlin/ai/pa/android/local/CloudBackupSettings.kt)：Android KeyStore 加密存储 Token 与可选口令（按 origin 绑定 AAD，严格排除在导出备份 ZIP 之外）。
+  - [CloudBackupClient.kt](../apps/android/app/src/main/kotlin/ai/pa/android/local/CloudBackupClient.kt)：HTTPS 上传/列表/下载解密/删除 + `CloudBackupJobService`（`JobScheduler` 仅 Wi-Fi 非计费网络每日自动备份，默认关闭，支持重启持久化）。
+  - [LocalStore.kt](../apps/android/app/src/main/kotlin/ai/pa/android/local/LocalStore.kt)：普通版启动无条件执行 `BlankRestoreTransaction.recover()`；新增 `restoreFromValidatedBackup`，在非空覆盖前自动打包并独立校验本地保护快照（`assistant-safety-backups/pre-restore-*.zip`，保留最近 3 份），随后执行并发变更重检与 fsync 日志化原子替换。
+  - [CloudBackupUi.kt](../apps/android/app/src/main/kotlin/ai/pa/android/local/CloudBackupUi.kt)、[SettingsHome.kt](../apps/android/app/src/main/kotlin/ai/pa/android/local/SettingsHome.kt)、[LocalViewModel.kt](../apps/android/app/src/main/kotlin/ai/pa/android/local/LocalViewModel.kt)：设置页新增「云服务器备份（端到端加密）」卡片、配置弹窗、快照列表弹窗与恢复差异预览二次确认弹窗。
+- **自动化回归与构建（Android 17 `Medium_Phone_API_37.0` 模拟器，测后已关闭）**：
+  - 新增 [CloudBackupTest.kt](../apps/android/app/src/androidTest/kotlin/ai/pa/android/local/CloudBackupTest.kt)（4 项全链路测试）；6 类 17 项回归（`CloudBackupTest` 4、`BackupPreviewUiTest` 1、`LibraryPresentationTest` 2、`TodoIndexTest` 4、`TodoReceiptsTest` 5、`UiVisualCaptureTest` 1）全部通过，`OK (17 tests)`（78.842s），日志：[r2-080-cloud-backup-tests.txt](../trials/r2-080-cloud-backup-tests.txt)。
+  - 构建 [personal-assistant-0.8.0-release-r8.apk](../trials/personal-assistant-0.8.0-release-r8.apk)（`versionCode = 54`，`versionName = 0.8.0`，`DEBUGGABLE=False`，R8 压缩，RSA-4096 正式签名 `81c5d9a6...`，大小 `19,811,479` 字节，SHA-256 `AD60C745AF10E713258932DD48B1F8F01651BE21FDDA435CA875B05C1D032F23`，[r2-080-release-r8-apk.txt](../trials/r2-080-release-r8-apk.txt)），模拟器冷启动正常（2.69s）。
+- **发布与边界**：线上 `latest.json` 仍为 `0.7.8 / 53`，`0.8.0` 尚未上传，等待用户确认发布并在真机完成 G2 实测；未 commit/push。
+
+### LOG-109：发布 0.7.8 R8 正式签名版至自有 HTTPS 更新通道
+
+- **用户授权**：用户回复「发布」。
+- **原子发布与实时核验**：将 [personal-assistant-0.7.8-release-r8.apk](../trials/personal-assistant-0.7.8-release-r8.apk) 先上传为 `personal-assistant-0.7.8.apk`（未覆盖历史 `0.7.6`/`0.7.7`），再原子切换 `latest.json`。实时 HTTPS 与服务器 `sha256sum` 校验全部一致：
+  - 清单：`https://photo.qixingovo.cn/app-updates/personal-assistant/latest.json`（UTF-8，`versionCode = 53`，`versionName = 0.7.8`）
+  - APK：`https://photo.qixingovo.cn/app-updates/personal-assistant/personal-assistant-0.7.8.apk`（HTTP `200`，`Accept-Ranges: bytes`，大小 `19,778,635` 字节，SHA-256 `ff7673a4684d618fbf06a0bfbbd767d607a7619fef4c8ef366d90ee23caf691a`）
+  - 证据：[cr027-078-publish.txt](../trials/cr027-078-publish.txt)、[cr027-078-https.txt](../trials/cr027-078-https.txt)。
+- **升级体验**：与 `0.7.7` 共享同一把 RSA-4096 正式签名证书（`81c5d9a6...`），用户真机可在 `0.7.7` 中直接通过「设置 → 应用与更新」覆盖升级至 `0.7.8` 并保留全部本地数据。尚未获得 `0.7.8` 真机实测结果；未 commit/push。
+
+### LOG-108：CR-027 精简「资料阅读」与「记忆管理」用户展示（保留原始信息给 AI），构建 0.7.8
+
+- **用户真机反馈**：用户上传 `0.7.7` 真机截图，指出「记忆管理」与「个人资料 `profile.md`」中满屏裸露 `<!-- evidence:<uuid> -->`、`**` 原始符号、重复的「来源摘录」子行、UTC 毫秒时间戳和 `personal-draft:<uuid>` 来源 ID，要求「给用户看精简，给 agent 可以保留原始信息」。
+- **核心改动（纯展示层精简，磁盘原文零改动）**：
+  - 新增 [LibraryPresentation.kt](../apps/android/app/src/main/kotlin/ai/pa/android/local/LibraryPresentation.kt)：提供纯展示净化工具（识别辅助元数据行、清理 `<!-- ... -->` 与 `[[attachment:...]]`、本地短时间 `yyyy-MM-dd HH:mm`、友好来源名如「资料确认入库」、友好中文文档名与精简阅读 Markdown 视图），绝不改写磁盘原文件与 Agent 检索/DOCX 填表/佐证链接数据。
+  - [LocalStore.kt](../apps/android/app/src/main/kotlin/ai/pa/android/local/LocalStore.kt)：`extractActiveMemoryLines` 跳过「来源摘录」等辅助元数据行，消除记忆管理卡片数量翻倍（如 17 条实事误显示为 34 条）问题；修改/停用仍精准匹配磁盘原行。
+  - [MemoryHub.kt](../apps/android/app/src/main/kotlin/ai/pa/android/local/MemoryHub.kt)：卡片正文清理 `**` 与 `<!-- evidence:... -->`，元信息收拢为单行「个人资料 · 资料确认入库 · 2026-11-24 20:40」，收紧顶部说明条与按钮高度；「变更记录」页保留撤销范围提示。
+  - [LocalApp.kt](../apps/android/app/src/main/kotlin/ai/pa/android/local/LocalApp.kt)：资料文档阅读默认采用 `ReadableMarkdown` 渲染精简视图（隐藏证据注释与重复来源摘录），顶栏提供「原文 / 精简」一键切换，点击「编辑」仍编辑完整原始 Markdown。
+  - [LibraryNavigation.kt](../apps/android/app/src/main/kotlin/ai/pa/android/local/LibraryNavigation.kt)：`profile.md` 默认标题改为「个人资料」，忽略「来源摘录 / 佐证附件 / 已更新 / 历史记录」作为文档标题，并净化卡片摘要预览。
+- **自动化回归与构建（`emulator-5554`）**：
+  - 新增 [LibraryPresentationTest.kt](../apps/android/app/src/androidTest/kotlin/ai/pa/android/local/LibraryPresentationTest.kt)；6 类 19 项回归（`LibraryPresentationTest` 2、`MemoryTaxonomyAndSupersedeTest` 6、`TodoIndexTest` 4、`TodoReceiptsTest` 5、`PersonalWorkflowUiTest` 1、`UiVisualCaptureTest` 1）全部通过，`OK (19 tests)`（106.319s），日志：[cr027-078-library-clean-tests.txt](../trials/cr027-078-library-clean-tests.txt)。
+  - 构建 [personal-assistant-0.7.8-release-r8.apk](../trials/personal-assistant-0.7.8-release-r8.apk)（`versionCode = 53`，`versionName = 0.7.8`，`DEBUGGABLE=False`，R8 压缩，RSA-4096 正式签名 `81c5d9a6...`，大小 `19,778,635` 字节，SHA-256 `FF7673A4684D618FBF06A0BFBBD767D607A7619FEF4C8EF366D90EE23CAF691A`，[cr027-078-release-r8-apk.txt](../trials/cr027-078-release-r8-apk.txt)），模拟器冷启动正常。
+- **发布边界**：服务器 `latest.json` 仍为 `0.7.7 / 52`，`0.7.8` 尚未上传，等待用户确认后发布（同正式签名可直接应用内覆盖升级 `0.7.7 → 0.7.8`）。未 commit/push。
+
+### LOG-107：发布 0.7.7 R8 正式签名版至自有 HTTPS 更新通道
+
+- **用户授权**：用户明确回复「先发布，等我反馈」。
+- **原子发布与实时核验**：将 [personal-assistant-0.7.7-release-r8.apk](../trials/personal-assistant-0.7.7-release-r8.apk) 先上传为 `personal-assistant-0.7.7.apk`（未覆盖历史 `0.7.6`），再原子切换 `latest.json`。实时 HTTPS 与服务器 `sha256sum` 校验全部一致：
+  - 清单：`https://photo.qixingovo.cn/app-updates/personal-assistant/latest.json`（UTF-8，`versionCode = 52`，`versionName = 0.7.7`）
+  - APK：`https://photo.qixingovo.cn/app-updates/personal-assistant/personal-assistant-0.7.7.apk`（HTTP `200`，`Accept-Ranges: bytes`，大小 `19,778,631` 字节，SHA-256 `d740507d3115b5bd6510c359438684e1425da11da60085316d1c32d32481144a`）
+  - 证据：[cr026-077-publish.txt](../trials/cr026-077-publish.txt)、[cr026-077-https.txt](../trials/cr026-077-https.txt)。
+- **真机迁移边界**：因 `0.7.7` 启用了专属 RSA-4096 正式签名证书（`81c5d9a6...`），旧版 `0.7.5`（`CN=Android Debug`）无法直接覆盖安装；更新说明与交付汇报均明确提示用户先导出备份再卸载旧版安装 `0.7.7`，后续 `0.7.8+` 永久支持覆盖升级。尚未获得用户真机实测结果；未 commit/push。
+
+### LOG-106：优化「今日待办」勾选完成响应速度，消除多重冗余磁盘与全库扫描
+
+- **用户反馈与根因**：用户反馈「今日待办，点击完成，响应速度太慢了」。代码追踪发现单次勾选触发 4 层叠加阻塞：① 无乐观更新，勾选框与删除线需等全部磁盘落盘和 `refresh()` 结束后才刷新，且 `busy=true` 丢弃连点；② `LocalStore.setTodoDone` 遍历全部个人目录并多次读取同一文件；③ 单次勾选重复触发 3 次 `store.snapshot()`（含重复 `readTodos()` 与 `rebuildTodoIndexLocked()`）与 2 次 `LocalReminderScheduler.syncAll()`；④ `refresh()` 全量重读资料库所有 `.md` 文件及 KeyStore 模型配置。
+- **核心改动**：
+  - [LocalViewModel.kt](../apps/android/app/src/main/kotlin/ai/pa/android/local/LocalViewModel.kt)：`todoDone` 改为立即乐观更新内存 `data`（含 `status` 与 `completed_at`）并瞬时关闭活动提醒气泡；通过串行不丢连点队列（`pendingTodoToggles` + `queuedTodoOps` + `drainTodoQueue`）在后台顺序落盘并在连点队列清空后统一执行一次 `snapshot()` + `syncAll(preloadedSnapshot)`，失败时自动 `refresh()` 回滚真实磁盘状态；`refresh()` 复用预加载 `snapshot` 并叠加在途乐观状态防止闪烁。
+  - [LocalStore.kt](../apps/android/app/src/main/kotlin/ai/pa/android/local/LocalStore.kt)：新增 `todoPaths()` 仅扫描 `todo/active/`，新增 `findTodoDocument(id)` 按 `todo/active/$id.md` O(1) 直读单文件（支持重命名文件回退），并消除 `snapshot()` 中重复的 `readTodos()` 调用。
+  - [LocalReminderScheduler.kt](../apps/android/app/src/main/kotlin/ai/pa/android/local/LocalReminderScheduler.kt)：`syncAll` 新增可选 `preloadedSnapshot` 参数，避免每次刷新重复扫描存储。
+- **自动化回归（`emulator-5554`）**：在 [TodoIndexTest.kt](../apps/android/app/src/androidTest/kotlin/ai/pa/android/local/TodoIndexTest.kt) 新增 `testOptimisticRapidTodoToggle` 验证 5 次极速连点/反选主线程即时响应（`OPTIMISTIC_TOGGLE_MS=29`）且全部准确落盘与更新 Wiki 索引；9 类 36 项回归（`TodoIndexTest`、`TodoReceiptsTest`、`ExecutionPolicyTest`、`ChatEventPresentationTest`、`TodoTimeResolverTest`、`ReminderEngineTest`、`ReminderScheduleStoreTest`、`ComposerModeTest`、`UiVisualCaptureTest`）结果 `OK (36 tests)`（106.746s），日志见 [cr026-077-todo-speed-tests.txt](../trials/cr026-077-todo-speed-tests.txt)。
+- **最新构建产物**：重打 [personal-assistant-0.7.7-release-r8.apk](../trials/personal-assistant-0.7.7-release-r8.apk)（`versionCode 52`，`DEBUGGABLE=False`，R8 压缩，RSA-4096 正式签名 `81c5d9a6...`，大小 `19,778,631` 字节，SHA-256 `D740507D3115B5BD6510C359438684E1425DA11DA60085316D1C32D32481144A`，[cr026-077-release-r8-apk.txt](../trials/cr026-077-release-r8-apk.txt)），模拟器冷启动 `MainActivity` 正常（仅验证运行，不视作 Play Protect 通过）。服务器 `latest.json`（仍为 `0.7.5`）与用户真机未改动；未 commit/push。
+
+### LOG-105：建立专属正式签名证书与 R8 Release 打包，完成 6 组 Play Protect 对照实验
+
+- **用户决策**：用户明确选择先建立自己的专属正式签名（Release Keystore）并开启正式 Release 打包，在模拟器实测 Play Protect 效果后再决定是否做真机备份与签名迁移。
+- **正式签名与 R8 配置**：
+  - 在仓库外部生成 4096 位 RSA PKCS12 专属发布证书 `C:\Users\Lenovo\.pa-release\personal-assistant-release.jks`（`CN=Personal Assistant, OU=Android, O=Qixing, L=Shanghai, ST=Shanghai, C=CN`，有效期 10,000 天，alias `pa_release`，公钥证书 SHA-256：`81c5d9a67cce60ffc8a5ea6329d299659d3148225154cecf9b214c0fe71da785`）；签名凭据写入受 `.gitignore` 忽略的 `apps/android/keystore.properties`，确认未被 Git 追踪。
+  - 更新 [build.gradle.kts](../apps/android/app/build.gradle.kts) 接入 `signingConfigs.release`（v2+v3，禁用 v1）并开启 `isMinifyEnabled = true`、`isShrinkResources = true`；新增 [proguard-rules.pro](../apps/android/app/proguard-rules.pro) 保留 `kotlinx.serialization` 与 `pdfbox-android` 规则。
+- **构建产物与校验**：
+  - 未开 R8 正式签名版：[personal-assistant-0.7.7-release.apk](../trials/personal-assistant-0.7.7-release.apk)（`28,504,104` 字节，SHA-256 `66F2CC7D4B457DE1FE95C77EF7CE71871C953DBAA1E24AEEB142995BDCC6E9E0`，[cr026-077-release-apk.txt](../trials/cr026-077-release-apk.txt)）。
+  - R8 压缩正式签名版：[personal-assistant-0.7.7-release-r8.apk](../trials/personal-assistant-0.7.7-release-r8.apk)（`19,778,631` 字节，缩减约 8.7 MB，SHA-256 `9B5442BA9D7F411C7B5FFA7ED4CADAAD92C6B69F9C56EAE5EA40317A1AF88700`，[cr026-077-release-r8-apk.txt](../trials/cr026-077-release-r8-apk.txt)）。两包均通过 `apksigner` v2+v3 校验且 `DEBUGGABLE=False`。
+- **模拟器 Play Protect 独立对照（第 5、6 组）**：
+  - 卸载旧调试签名应用后，通过系统文件管理器 `com.google.android.documentsui` → `com.google.android.packageinstaller` 触发全新安装与云端 JIT 扫描（未点击 `Install anyway`）：
+    - 第 5 组（正式签名、未开 R8，`id=74`，19:56:24）：`POTENTIALLY_UNWANTED / generic_malware / upload=true`（[protect-077-rel-logcat.txt](../trials/protect-077-rel-logcat.txt)、[protect-077-rel-result.png](../trials/protect-077-rel-result.png)）。
+    - 第 6 组（正式签名 + R8 压缩，`id=75`，20:01:22）：`POTENTIALLY_UNWANTED / generic_malware / upload=true`（[protect-077-r8-logcat.txt](../trials/protect-077-r8-logcat.txt)、[protect-077-r8-result.png](../trials/protect-077-r8-result.png)）。
+  - 结论汇总见 [cr026-protect-root-cause.txt](../trials/cr026-protect-root-cause.txt)：已排除 CR-026 代码、`debuggable`、`CN=Android Debug` 证书、旧应用来源与 R8 体积因素；剩余核心触发因素是零信誉非商店侧载包叠加高敏权限组合（`REQUEST_INSTALL_PACKAGES` + `SYSTEM_ALERT_WINDOW` + `RECEIVE_BOOT_COMPLETED` + `INTERNET` + `usesCleartextTraffic="true"` + `READ_MEDIA_IMAGES`）。
+- **R8 运行冒烟（仅验证打包可用，不视作 Play Protect 通过）**：在 `emulator-5554` 单独安装 `personal-assistant-0.7.7-release-r8.apk` 并冷启动 `MainActivity`，`topResumedActivity` 正常、`pkgFlags` 无 `DEBUGGABLE`、主聊天界面渲染完整且零崩溃，截图见 [cr026-077-release-r8-launch.png](../trials/cr026-077-release-r8-launch.png)。
+- **发布与边界**：服务器 `latest.json` 仍为 `0.7.5 / 50`，未上传任何 `0.7.7` 正式签名包；用户真机仍为 `0.7.5`（旧调试签名，不能直接用新正式签名覆盖安装，需先导出备份再迁移）。未 commit/push。
+
+### LOG-104：0.7.7 非调试候选构建、26 项回归与 Play Protect 独立复扫受阻
+
+- **执行范围**：经用户确认，本轮仅做本地 `0.7.7 / versionCode 52` 非调试构建、产物校验、26 项回归与模拟器 Play Protect 云端扫描，**未上传服务器，未修改 `latest.json`**（实时核对仍为 `0.7.5 / versionCode 50`）。
+- **产物校验**：构建 `assembleRelease` 后经 `zipalign` 与既有同证书（`CN=Android Debug`，SHA-256 `96309469d3efc111e697ace0cf9edc18a38d4562b74900bdde2b1d878efc8764`）v2+v3 签名，产出 [personal-assistant-0.7.7-nondebug.apk](../trials/personal-assistant-0.7.7-nondebug.apk)（`versionCode = 52`，`versionName = 0.7.7`，`DEBUGGABLE=False`，大小 `28,518,339` 字节，SHA-256 `3E294B06B635B049A6426EFE08BB1EA8FB6939F6DC1704316DA209B179B5F1BC`），校验日志见 [cr026-077-nondebug-apk.txt](../trials/cr026-077-nondebug-apk.txt)。
+- **模拟器回归**：在 `emulator-5554`（`Pixel_10(AVD) - 17`）执行 7 类 26 项 CR-026 定向与完整界面回归（`TodoReceiptsTest` 5、`ExecutionPolicyTest` 2、`ChatEventPresentationTest` 11、`TodoTimeResolverTest` 3、`TodoIndexTest` 3、`ComposerModeTest` 1、`UiVisualCaptureTest` 1），结果 `OK (26 tests)`（89.047s），证据 [cr026-077-tests.txt](../trials/cr026-077-tests.txt)。
+- **Play Protect 关键发现（推翻前假设）**：通过真实系统安装器 `com.google.android.packageinstaller`（`FileProvider`，`Originating app: ai.pa.android.cowork`）触发 Google Play Protect 云端 JIT 扫描（`id=73`），19:44:35 返回 `{"verdict":"POTENTIALLY_UNWANTED","moreInfo":{"description":"This app may be harmful.","threatType":"generic_malware"},"upload":true}`，系统弹出 `Harmful app blocked / This app may be harmful.`；**未点击 `Install anyway`，未关闭 Play Protect**。证据：[protect-077-logcat.txt](../trials/protect-077-logcat.txt)、[protect-077-prompt.png](../trials/protect-077-prompt.png)、[protect-077-result.png](../trials/protect-077-result.png)、[cr026-protect-root-cause.txt](../trials/cr026-protect-root-cause.txt)。
+- **差异分析与结论**：对比 `0.7.6` 非调试候选（19:00:28 得 `SAFE`）与 `0.7.7` 非调试候选（19:44:35 得 `POTENTIALLY_UNWANTED`），两者体积完全相同（`28,518,339` 字节）、权限/代码/非调试形态/安装源（`ai.pa.android.cowork` → `com.google.android.packageinstaller`）与签名证书（`CN=Android Debug`）完全一致，仅版本从 51 升至 52（`AndroidManifest.xml`、`BuildConfig`、`baseline.prof`、`META-INF`）。由此证伪“仅改为非调试构建即可稳定通过 Play Protect”的假设；现存未排除高危因素包括继续使用公认测试证书 `CN=Android Debug`、高敏侧载权限组合（`REQUEST_INSTALL_PACKAGES` + `SYSTEM_ALERT_WINDOW` + `SCHEDULE_EXACT_ALARM` + `INTERNET` + `READ_MEDIA_IMAGES`）、未开启 R8 压缩混淆及云端对同包名+测试证书的信誉波动。
+- **清理与边界**：已删除临时诊断源码 `ProtectCandidateInstallTest.kt`、卸载 `ai.pa.android.cowork.test` 并清理模拟器缓存中的 `0.7.7` 安装包；模拟器当前保留回归测试安装的 `0.7.7 / 52 Debug`。服务器 `latest.json` 与用户真机（仍为 `0.7.5`）均未改动；改动未 commit/push。等待用户决定下一步（如验证独立正式发布签名证书或开展单变量诊断实验）。
+
+### LOG-103：CR-026 批量待办回执去重与 0.7.6 Play Protect 排查回退
+
+- **用户反馈与修复**：用户在 `0.7.5` 真机一次保存 4 项待办后，聊天记录重复出现 4 次「你希望提前多久提醒？」。新增 [TodoReceipts.kt](../apps/android/app/src/main/kotlin/ai/pa/android/local/TodoReceipts.kt) 并调整 [LocalRuntime.kt](../apps/android/app/src/main/kotlin/ai/pa/android/local/LocalRuntime.kt)：仅改展示层，不合并待办实体；同时间多项待办合并为「待办已保存 N 项」，去重相同提醒状态，多项提醒改为提示去今日页逐项设置，单项待办聊天回复规则不变。26/26 回归通过，证据 [cr026-final-tests.txt](../trials/cr026-final-tests.txt)。
+- **发布拦截与回退**：`0.7.6 Debug`（`versionCode 51`）上传后在应用内升级实测中被 Play Protect 云端 JIT 判定为 `POTENTIALLY_UNWANTED / generic_malware`；随即将服务器默认清单 `latest.json` 回退至 `0.7.5 / versionCode 50`（旧 `0.7.6` Debug 包退出默认推荐且禁止同名覆盖）。
+- **对照排查**：独立扫描 `0.7.5 Debug` 同样收到 `POTENTIALLY_UNWANTED / generic_malware`，排除 CR-026 待办代码与权限变化（权限集与 `0.7.5` 相同）；随后本地构建 `0.7.6` 非调试诊断包（同 `CN=Android Debug` 证书）单次扫描曾获得 `SAFE` 并正常安装，但该结论随后在 LOG-104 的 `0.7.7` 非调试复扫中被证伪为不可稳定复现。详细证据见 [cr026-protect-root-cause.txt](../trials/cr026-protect-root-cause.txt)。
 
 ### LOG-102：CR-025 自有服务器应用内更新通道，交付 0.7.5
 

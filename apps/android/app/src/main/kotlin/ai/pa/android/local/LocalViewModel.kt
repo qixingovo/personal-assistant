@@ -7,9 +7,11 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.*
+import java.time.Instant
 
 internal fun JsonObject.str(key: String, fallback: String = ""): String = (get(key) as? JsonPrimitive)?.contentOrNull ?: fallback
 internal fun JsonObject.rows(key: String): List<JsonObject> = (get(key) as? JsonArray)?.mapNotNull { it as? JsonObject } ?: emptyList()
@@ -18,6 +20,7 @@ internal val emptyObject = JsonObject(emptyMap())
 internal enum class ComposerMode(val label: String, val hint: String) {
     CHAT("普通聊天", ""),
     TODO("待办", "发送时按待办处理"),
+    WEB_SEARCH("联网搜索", "发送时使用 DeepSeek 网页检索"),
     PROFILE("个人资料", "发送后生成待确认候选"),
     AWARDS("获奖信息", "发送后生成待确认候选"),
     WORD("填写 Word", "发送时生成 DOCX 副本"),
@@ -28,6 +31,7 @@ internal fun composerRequest(mode: ComposerMode, message: String): String {
     return when(mode) {
         ComposerMode.CHAT -> clean
         ComposerMode.TODO -> if(clean.isEmpty()) "记为待办" else "记为待办：$clean"
+        ComposerMode.WEB_SEARCH -> if(clean.isEmpty()) "" else "联网搜索：$clean"
         ComposerMode.PROFILE -> if(clean.isEmpty()) "提取个人信息" else "提取个人信息：$clean"
         ComposerMode.AWARDS -> if(clean.isEmpty()) "提取获奖信息" else "提取获奖信息：$clean"
         ComposerMode.WORD -> buildString {
@@ -69,6 +73,9 @@ internal class LocalViewModel @JvmOverloads constructor(app: Application, val ru
     var libraryDocuments by mutableStateOf<List<LibraryDocument>>(emptyList()); private set
     var editingFile by mutableStateOf(false)
     private var refreshing = false
+    private val pendingTodoToggles = linkedMapOf<String, Pair<Boolean, String>>()
+    private val queuedTodoOps = ArrayDeque<Pair<String, Boolean>>()
+    private var todoDrainJob: Job? = null
     var error by mutableStateOf<String?>(null)
     var tab by mutableIntStateOf(0)
     var openMemoryHub by mutableStateOf(false)
@@ -102,6 +109,316 @@ internal class LocalViewModel @JvmOverloads constructor(app: Application, val ru
     var appUpdateProgress by mutableIntStateOf(-1); private set
     var appUpdateReady by mutableStateOf(false); private set
     var appUpdatePermissionNeeded by mutableStateOf(false); private set
+
+    var cloudBackupView by mutableStateOf(CloudBackupSettingsView()); private set
+    var cloudBackupBusy by mutableStateOf(false); private set
+    var cloudBackupMessage by mutableStateOf(""); private set
+    var cloudSnapshots by mutableStateOf<List<CloudBackupSnapshot>>(emptyList()); private set
+    var cloudRetention by mutableIntStateOf(10); private set
+    var cloudRestoreCandidate by mutableStateOf<CloudRestoreCandidate?>(null); private set
+
+    var toolPermissions by mutableStateOf(ToolPermissionsView()); private set
+    var toolAuditRecords by mutableStateOf<List<ToolAuditRecord>>(emptyList()); private set
+
+    fun setToolPermission(permission: ToolPermission, enabled: Boolean) {
+        viewModelScope.launch {
+            val (perms, logs) = withContext(Dispatchers.IO) {
+                runtime.toolSettings.setPermission(permission, enabled)
+                runtime.toolSettings.view() to runtime.toolSettings.recentRecords(20)
+            }
+            toolPermissions = perms
+            toolAuditRecords = logs
+        }
+    }
+
+    fun clearToolAuditRecords() {
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { runtime.toolSettings.clearRecords() }
+            toolAuditRecords = emptyList()
+        }
+    }
+
+    internal data class CloudRestoreCandidate(
+        val snapshot: CloudBackupSnapshot,
+        val zipBytes: ByteArray,
+        val preview: BackupPreview,
+        val target: BackupTargetSnapshot,
+    )
+
+    fun clearCloudBackupMessage() { cloudBackupMessage = "" }
+    fun dismissCloudRestore() { cloudRestoreCandidate = null }
+
+    fun authenticateCloudAccount(
+        register: Boolean,
+        endpoint: String,
+        username: String,
+        password: String,
+        onSuccess: () -> Unit = {},
+    ) {
+        if (cloudBackupBusy) return
+        cloudBackupBusy = true
+        cloudBackupMessage = if (register) "正在注册账号并生成专属加密密钥…" else "正在登录账号并同步专属访问凭据…"
+        viewModelScope.launch {
+            val appCtx = getApplication<Application>()
+            try {
+                val (nextView, auth) = withContext(Dispatchers.IO) {
+                    val cfgStore = CloudBackupSettings(appCtx)
+                    val normalizedEndpoint = cfgStore.normalize(endpoint)
+                    val result = if (register) {
+                        CloudBackupClient.registerAccount(normalizedEndpoint, username, password)
+                    } else {
+                        CloudBackupClient.loginAccount(normalizedEndpoint, username, password)
+                    }
+                    cfgStore.saveAccountSession(
+                        rawEndpoint = normalizedEndpoint,
+                        username = result.username,
+                        token = result.token,
+                        derivedPassphrase = result.derivedPassphrase,
+                    )
+                    CloudBackupScheduler.syncSchedule(appCtx)
+                    cfgStore.view() to result
+                }
+                cloudBackupView = nextView
+                cloudBackupMessage = if (register) {
+                    "账号「${auth.username}」注册并登录成功：已自动绑定专属访问 Token 与本机 AES-256 加密密钥。"
+                } else {
+                    "账号「${auth.username}」登录成功：已自动绑定访问 Token 与本机加密密钥，可直接备份或恢复云端快照。"
+                }
+                onSuccess()
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) {
+                cloudBackupMessage = e.message ?: if (register) "账号注册失败" else "账号登录失败"
+            } finally {
+                cloudBackupBusy = false
+            }
+        }
+    }
+
+    fun logoutCloudAccount() {
+        if (cloudBackupBusy) return
+        cloudBackupBusy = true
+        viewModelScope.launch {
+            val appCtx = getApplication<Application>()
+            try {
+                val nextView = withContext(Dispatchers.IO) {
+                    val cfgStore = CloudBackupSettings(appCtx)
+                    runCatching { CloudBackupClient.logoutAccount(cfgStore.load()) }
+                    cfgStore.clearAccountSession()
+                    CloudBackupScheduler.syncSchedule(appCtx)
+                    cfgStore.view()
+                }
+                cloudBackupView = nextView
+                cloudSnapshots = emptyList()
+                cloudRestoreCandidate = null
+                cloudBackupMessage = "已退出云备份账号并清除本机备份凭据（手机上的资料、待办与聊天保持不变）。"
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) { cloudBackupMessage = e.message ?: "退出登录失败" }
+            finally { cloudBackupBusy = false }
+        }
+    }
+
+    fun saveCloudBackupConfig(
+        endpoint: String,
+        newToken: String,
+        clearToken: Boolean,
+        newPassphrase: String,
+        clearPassphrase: Boolean,
+        onSuccess: () -> Unit = {},
+    ) {
+        if (cloudBackupBusy) return
+        cloudBackupBusy = true
+        cloudBackupMessage = ""
+        viewModelScope.launch {
+            try {
+                val appCtx = getApplication<Application>()
+                val nextView = withContext(Dispatchers.IO) {
+                    val cfgStore = CloudBackupSettings(appCtx)
+                    cfgStore.save(endpoint, newToken, clearToken, newPassphrase, clearPassphrase)
+                    CloudBackupScheduler.syncSchedule(appCtx)
+                    cfgStore.view()
+                }
+                cloudBackupView = nextView
+                cloudBackupMessage = "云备份配置已加密保存（仅存于本机 KeyStore，不会上传服务器）。"
+                onSuccess()
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) { cloudBackupMessage = e.message ?: "保存云备份配置失败" }
+            finally { cloudBackupBusy = false }
+        }
+    }
+
+    fun setCloudAutoWifi(enabled: Boolean) {
+        if (cloudBackupBusy) return
+        val appCtx = getApplication<Application>()
+        viewModelScope.launch {
+            try {
+                val nextView = withContext(Dispatchers.IO) {
+                    val cfgStore = CloudBackupSettings(appCtx)
+                    if (enabled && !cfgStore.view().configured) {
+                        throw CloudBackupException("请先配置访问 Token 和加密口令，再开启 Wi-Fi 每日自动备份")
+                    }
+                    cfgStore.setAutoWifiEnabled(enabled)
+                    CloudBackupScheduler.syncSchedule(appCtx)
+                    cfgStore.view()
+                }
+                cloudBackupView = nextView
+                cloudBackupMessage = if (enabled) "已开启 Wi-Fi 每日自动加密备份。" else "已关闭自动云备份，仍可随时手动备份。"
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) { cloudBackupMessage = e.message ?: "切换自动备份开关失败" }
+        }
+    }
+
+    fun runCloudBackupNow(passphraseOverride: String = "") {
+        if (cloudBackupBusy) return
+        cloudBackupBusy = true
+        cloudBackupMessage = "正在本地打包并 AES-256-GCM 加密上传…"
+        viewModelScope.launch {
+            val appCtx = getApplication<Application>()
+            try {
+                val result = withContext(Dispatchers.IO) {
+                    val cfgStore = CloudBackupSettings(appCtx)
+                    val config = cfgStore.load()
+                    val version = runCatching {
+                        appCtx.packageManager.getPackageInfo(appCtx.packageName, 0).versionName
+                    }.getOrNull().orEmpty()
+                    val uploaded = CloudBackupClient.uploadBackup(
+                        store = store,
+                        config = config,
+                        appVersion = version,
+                        trigger = "manual",
+                        passphraseOverride = passphraseOverride,
+                    )
+                    cfgStore.recordBackupResult(
+                        success = true,
+                        status = "手动加密备份成功（云端保留 ${uploaded.keptCount}/${uploaded.retention} 份）",
+                        backupId = uploaded.snapshot.id,
+                        trigger = "manual",
+                        atIso = uploaded.snapshot.createdAt,
+                    )
+                    val (retention, list) = runCatching { CloudBackupClient.listSnapshots(config) }
+                        .getOrDefault(uploaded.retention to listOf(uploaded.snapshot))
+                    Triple(cfgStore.view(), retention to list, uploaded)
+                }
+                cloudBackupView = result.first
+                cloudRetention = result.second.first
+                cloudSnapshots = result.second.second
+                val kb = "%.1f".format(result.third.snapshot.cipherBytes / 1024.0)
+                cloudBackupMessage = "云端加密备份完成（密文 $kb KB，云端已保留 ${result.third.keptCount}/${result.third.retention} 份）。"
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) {
+                val msg = e.message ?: "云端备份失败"
+                withContext(Dispatchers.IO) {
+                    CloudBackupSettings(appCtx).recordBackupResult(false, "备份失败：$msg", trigger = "manual")
+                }
+                cloudBackupView = withContext(Dispatchers.IO) { CloudBackupSettings(appCtx).view() }
+                cloudBackupMessage = msg
+            } finally {
+                cloudBackupBusy = false
+            }
+        }
+    }
+
+    fun loadCloudSnapshots(onLoaded: () -> Unit = {}) {
+        if (cloudBackupBusy) return
+        cloudBackupBusy = true
+        cloudBackupMessage = ""
+        viewModelScope.launch {
+            val appCtx = getApplication<Application>()
+            try {
+                val (retention, list) = withContext(Dispatchers.IO) {
+                    val config = CloudBackupSettings(appCtx).load()
+                    CloudBackupClient.listSnapshots(config)
+                }
+                cloudRetention = retention
+                cloudSnapshots = list
+                onLoaded()
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) { cloudBackupMessage = e.message ?: "读取云端备份列表失败" }
+            finally { cloudBackupBusy = false }
+        }
+    }
+
+    fun prepareCloudRestore(snapshot: CloudBackupSnapshot, passphraseOverride: String = "") {
+        if (cloudBackupBusy) return
+        cloudBackupBusy = true
+        cloudBackupMessage = "正在下载并本地解密校验云端快照…"
+        viewModelScope.launch {
+            val appCtx = getApplication<Application>()
+            try {
+                val candidate = withContext(Dispatchers.IO) {
+                    val config = CloudBackupSettings(appCtx).load()
+                    val zipBytes = CloudBackupClient.downloadAndDecrypt(config, snapshot, passphraseOverride)
+                    val target = store.backupTargetSnapshot()
+                    val preview = BackupArchive.previewForBlankRestore(java.io.ByteArrayInputStream(zipBytes), target)
+                    CloudRestoreCandidate(snapshot, zipBytes, preview, target)
+                }
+                cloudRestoreCandidate = candidate
+                cloudBackupMessage = ""
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) { cloudBackupMessage = e.message ?: "解密或校验云端备份失败" }
+            finally { cloudBackupBusy = false }
+        }
+    }
+
+    fun confirmCloudRestore(allowOverwrite: Boolean, onRestored: () -> Unit = {}) {
+        val candidate = cloudRestoreCandidate ?: return
+        if (cloudBackupBusy || busy) return
+        if (runtime.isChatBusy() || data.rows("tasks").any { it.str("status") in setOf("running", "queued") }) {
+            cloudBackupMessage = "请等待当前对话或任务结束后再执行恢复。"
+            return
+        }
+        cloudBackupBusy = true
+        cloudBackupMessage = if (candidate.target.blank) "正在执行空白整包恢复…" else "正在先留本机保护快照并执行原子恢复…"
+        viewModelScope.launch {
+            val appCtx = getApplication<Application>()
+            try {
+                val safetyName = withContext(Dispatchers.IO) {
+                    val version = runCatching {
+                        appCtx.packageManager.getPackageInfo(appCtx.packageName, 0).versionName
+                    }.getOrNull().orEmpty()
+                    val safety = store.restoreFromValidatedBackup(
+                        zipBytes = candidate.zipBytes,
+                        expectedTarget = candidate.target,
+                        allowOverwrite = allowOverwrite,
+                        appVersion = version,
+                    )
+                    LocalReminderScheduler.syncAll(appCtx, store)
+                    safety
+                }
+                cloudRestoreCandidate = null
+                closeFile()
+                cloudBackupMessage = if (safetyName != null) {
+                    "已从云端快照恢复完成（覆盖前已自动留存本机保护快照：$safetyName）。"
+                } else {
+                    "已从云端快照完成空白整包恢复。"
+                }
+                refresh()
+                onRestored()
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) {
+                cloudBackupMessage = restoreFailureMessage(e)
+            } finally {
+                cloudBackupBusy = false
+            }
+        }
+    }
+
+    fun deleteCloudSnapshot(id: String) {
+        if (cloudBackupBusy) return
+        cloudBackupBusy = true
+        viewModelScope.launch {
+            val appCtx = getApplication<Application>()
+            try {
+                withContext(Dispatchers.IO) {
+                    val config = CloudBackupSettings(appCtx).load()
+                    CloudBackupClient.deleteSnapshot(config, id)
+                }
+                cloudSnapshots = cloudSnapshots.filterNot { it.id == id }
+                cloudBackupMessage = "已删除该云端快照。"
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) { cloudBackupMessage = e.message ?: "删除云端快照失败" }
+            finally { cloudBackupBusy = false }
+        }
+    }
 
     fun clearAppUpdatePermissionRequest() { appUpdatePermissionNeeded = false }
 
@@ -212,7 +529,7 @@ internal class LocalViewModel @JvmOverloads constructor(app: Application, val ru
                     }
                     Triple(snapshot, listing, documents)
                 }
-                data = state.first; files = state.second; libraryDocuments = state.third
+                data = applyTodoOverlay(state.first); files = state.second; libraryDocuments = state.third
                 personalDrafts = withContext(Dispatchers.IO) { runtime.personalStore.pending() }
                 if(path == "todo/index.md" && !dirty && !busy) {
                     val fresh = withContext(Dispatchers.IO) { store.readFile("todo/index.md") }
@@ -221,8 +538,12 @@ internal class LocalViewModel @JvmOverloads constructor(app: Application, val ru
                 val cfg = withContext(Dispatchers.IO) { settings.view() }
                 configured = cfg.configured; modelEndpoint = cfg.endpoint; modelName = cfg.model; visionModelName = cfg.visionModel
                 val appCtx = getApplication<Application>()
+                cloudBackupView = withContext(Dispatchers.IO) { CloudBackupSettings(appCtx).view() }
+                val toolState = withContext(Dispatchers.IO) { runtime.toolSettings.view() to runtime.toolSettings.recentRecords(20) }
+                toolPermissions = toolState.first
+                toolAuditRecords = toolState.second
                 val synced = withContext(Dispatchers.IO) {
-                    val summary = LocalReminderScheduler.syncAll(appCtx, store)
+                    val summary = LocalReminderScheduler.syncAll(appCtx, store, preloadedSnapshot = state.first)
                     val logs = ReminderSettings(appCtx).recentLogs(12)
                     summary to logs
                 }
@@ -254,13 +575,17 @@ internal class LocalViewModel @JvmOverloads constructor(app: Application, val ru
             error = "待办状态目前只根据文字创建；请移除附件，或切回普通聊天后询问附件。"
             return
         }
+        if(mode == ComposerMode.WEB_SEARCH && (message.isEmpty() || attachments.isNotEmpty())) {
+            error = if(attachments.isNotEmpty()) "联网搜索状态暂不支持同时附带文件，请移除附件后发送问题。" else "请输入要联网搜索的问题。"
+            return
+        }
         if(mode == ComposerMode.WORD && (attachments.size != 1 || attachments.single().kind != AttachmentKind.WORD)) {
             error = "填写 Word 状态需要单独选择一份 DOCX，再点击发送。"
             return
         }
         val request = composerRequest(mode, message)
         action {
-            runtime.send(request, attachments)
+            runtime.send(request, attachments, forceWebSearch = (mode == ComposerMode.WEB_SEARCH))
             withContext(Dispatchers.Main) {
                 if(input.trim() == message) input = ""
                 composerMode = ComposerMode.CHAT
@@ -400,14 +725,93 @@ internal class LocalViewModel @JvmOverloads constructor(app: Application, val ru
         ReminderSettings(getApplication()).clearTodoSnooze(id)
         LocalReminderScheduler.syncAll(getApplication(), store)
     }
-    fun todoDone(id: String, done: Boolean) = action {
-        store.setTodoDone(id, done)
+    private fun applyTodoOverlay(snapshot: JsonObject): JsonObject {
+        if (pendingTodoToggles.isEmpty()) return snapshot
+        val todos = snapshot["todos"] as? JsonArray ?: return snapshot
+        val patched = JsonArray(todos.map { element ->
+            val obj = element as? JsonObject ?: return@map element
+            val override = pendingTodoToggles[obj.str("id")] ?: return@map element
+            JsonObject(obj + mapOf(
+                "status" to JsonPrimitive(if (override.first) "done" else "pending"),
+                "completed_at" to JsonPrimitive(override.second),
+            ))
+        })
+        return JsonObject(snapshot + ("todos" to patched))
+    }
+
+    fun todoDone(id: String, done: Boolean) {
+        if (diagnosing) return
+        val completedAt = if (done) Instant.now().toString() else ""
+        pendingTodoToggles[id] = done to completedAt
+        data = applyTodoOverlay(data)
         if (done) {
-            ReminderSettings(getApplication()).clearTodoSnooze(id)
             InAppReminderBus.dismissForItem(ReminderKind.TODO, id)
             SystemOverlayReminderBubble.dismissForItem(ReminderKind.TODO, id)
         }
-        LocalReminderScheduler.syncAll(getApplication(), store)
+        queuedTodoOps.removeAll { it.first == id }
+        queuedTodoOps.addLast(id to done)
+        if (todoDrainJob?.isActive != true) {
+            todoDrainJob = viewModelScope.launch { drainTodoQueue() }
+        }
+    }
+
+    private suspend fun drainTodoQueue() {
+        val appCtx = getApplication<Application>()
+        while (queuedTodoOps.isNotEmpty()) {
+            var hadError = false
+            while (queuedTodoOps.isNotEmpty()) {
+                val (targetId, targetDone) = queuedTodoOps.removeFirst()
+                try {
+                    withContext(Dispatchers.IO) {
+                        store.setTodoDone(targetId, targetDone)
+                        if (targetDone) {
+                            ReminderSettings(appCtx).clearTodoSnooze(targetId)
+                        }
+                    }
+                    val stillQueued = queuedTodoOps.any { it.first == targetId }
+                    if (!stillQueued && pendingTodoToggles[targetId]?.first == targetDone) {
+                        pendingTodoToggles.remove(targetId)
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    hadError = true
+                    if (queuedTodoOps.none { it.first == targetId }) {
+                        pendingTodoToggles.remove(targetId)
+                    }
+                    error = when {
+                        e is LocalStore.StoreException && e.code == "REVISION_CONFLICT" -> "原文已更新或归档，本次操作未覆盖新版本。请重新打开当前原文再编辑；旧建议可忽略。"
+                        e is LocalStore.StoreException && e.code == "NOT_FOUND" -> "当前原文已归档或移出，历史保存记录仍保留。"
+                        else -> e.message ?: "操作失败，输入已保留"
+                    }
+                }
+            }
+            if (hadError) {
+                refresh()
+                continue
+            }
+            try {
+                val synced = withContext(Dispatchers.IO) {
+                    val snapshot = store.snapshot()
+                    val summary = LocalReminderScheduler.syncAll(appCtx, store, preloadedSnapshot = snapshot)
+                    val logs = ReminderSettings(appCtx).recentLogs(12)
+                    Triple(snapshot, summary, logs)
+                }
+                data = applyTodoOverlay(synced.first)
+                reminderSummary = synced.second
+                reminderLogs = synced.third
+                if (path == "todo/index.md" && !dirty && !busy) {
+                    val fresh = withContext(Dispatchers.IO) { store.readFile("todo/index.md") }
+                    if (path == "todo/index.md" && !dirty && !busy) {
+                        content = fresh.str("content"); original = content; revision = fresh.str("revision")
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                error = e.message ?: "读取本地数据失败"
+            }
+        }
     }
     fun snoozeTodo(id: String, minutes: Int = 15) = action {
         val until = System.currentTimeMillis() + minutes * 60_000L

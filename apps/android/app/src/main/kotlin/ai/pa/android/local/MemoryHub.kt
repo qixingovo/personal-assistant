@@ -59,7 +59,7 @@ internal fun MemoryManagementView(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
-                        "保存后，原内容会移入「${target.str("path")}」底部的「已更新 / 历史记录」，立即不再参与模型回答；新内容作为当前生效记忆。",
+                        "保存后，旧内容会移入「${LibraryPresentation.formatFriendlyPath(target.str("path"))}」历史区，不再参与回答。",
                         style = MaterialTheme.typography.bodySmall,
                         color = TodayPalette.InkSecondary,
                     )
@@ -80,7 +80,7 @@ internal fun MemoryManagementView(
                         m.correctMemoryLine(target.str("path"), target.str("text"), editDraft)
                         editingActive = null
                     },
-                    enabled = !m.busy && editDraft.isNotBlank() && editDraft.trim() != target.str("text").trim(),
+                    enabled = !m.busy && editDraft.isNotBlank() && editDraft.trim() != LibraryPresentation.cleanMemoryText(target.str("text")).trim(),
                 ) { Text("确认修改") }
             },
             dismissButton = {
@@ -90,18 +90,19 @@ internal fun MemoryManagementView(
     }
 
     deactivatingActive?.let { target ->
+        val cleanTarget = LibraryPresentation.cleanMemoryText(target.str("text"))
         AlertDialog(
             onDismissRequest = { deactivatingActive = null },
             title = { Text("停用这条记忆？") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        "「${target.str("text")}」会移入「${target.str("path")}」底部的「已更新 / 历史记录」，立即停止参与模型回答。",
+                        "「$cleanTarget」将移入历史区并停止参与模型回答。",
                         style = MaterialTheme.typography.bodySmall,
                         color = TodayPalette.Ink,
                     )
                     Text(
-                        "说明：仅移出当前生效区，原文底部可回看演变记录；历史聊天与已导出的旧备份不受影响。",
+                        "原文底部仍可回看演变记录；历史聊天与旧备份不受影响。",
                         style = MaterialTheme.typography.bodySmall,
                         color = TodayPalette.Muted,
                     )
@@ -258,36 +259,36 @@ internal fun MemoryManagementView(
             item(key = "scope_notice") {
                 Surface(
                     color = TodayPalette.CardSoft,
-                    shape = RoundedCornerShape(14.dp),
+                    shape = RoundedCornerShape(12.dp),
                     border = BorderStroke(1.dp, TodayPalette.BorderSoft),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
-                    Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Column(Modifier.padding(horizontal = 12.dp, vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween,
                         ) {
-                            Text("删除、纠正与召回边界说明", style = MaterialTheme.typography.labelLarge, color = TodayPalette.Ink, fontWeight = FontWeight.SemiBold)
+                            Text("删除、纠正与召回边界说明", style = MaterialTheme.typography.labelMedium, color = TodayPalette.InkSecondary, fontWeight = FontWeight.Medium)
                             TextButton(
                                 onClick = { showDeletionScope = !showDeletionScope },
-                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                            ) { Text(if (showDeletionScope) "收起" else "查看说明") }
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                modifier = Modifier.defaultMinSize(minHeight = 32.dp),
+                            ) { Text(if (showDeletionScope) "收起" else "查看说明", style = MaterialTheme.typography.labelMedium) }
                         }
                         if (showDeletionScope) {
                             Text(
                                 MemoryTaxonomy.deletionScopeNotice(),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = TodayPalette.InkSecondary,
+                                modifier = Modifier.padding(bottom = 6.dp),
                             )
-                        } else {
+                        } else if (sectionTab == 2) {
                             Text(
-                                when (sectionTab) {
-                                    2 -> "仅每份文档的「最近一次改动」支持一键撤销；撤销会把该文档恢复到改动前，点按钮后先核对范围再确认。"
-                                    else -> "日常点「修改」或「停用」即可管理当前记忆；旧内容移入文档历史区且不再用于回答。"
-                                },
+                                "仅每份文档的「最近一次改动」支持一键撤销；撤销会把该文档恢复到改动前，点按钮后先核对范围再确认。",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = TodayPalette.Muted,
+                                modifier = Modifier.padding(bottom = 6.dp),
                             )
                         }
                     }
@@ -310,7 +311,7 @@ internal fun MemoryManagementView(
                                 busy = m.busy,
                                 onEdit = {
                                     editingActive = item
-                                    editDraft = item.str("text")
+                                    editDraft = LibraryPresentation.cleanMemoryText(item.str("text"))
                                 },
                                 onDeactivate = { deactivatingActive = item },
                                 onOpenFile = { onOpenFile(item.str("path")) },
@@ -385,52 +386,62 @@ private fun ActiveMemoryCard(
     onOpenFile: () -> Unit,
 ) {
     val categoryLabel = item.str("memory_category_label").ifBlank { "个人事实" }
-    val scopeLabel = item.str("scope_label").ifBlank { MemoryTaxonomy.scopeLabel(item.str("path")) }
-    val createdAt = item.str("created_at")
-    val source = item.str("source")
+    val displayText = LibraryPresentation.cleanMemoryText(item.str("text"))
+    val docLabel = LibraryPresentation.formatFriendlyPath(item.str("path"))
+    val compactTime = LibraryPresentation.formatCompactTime(item.str("created_at"))
+    val sourceLabel = LibraryPresentation.formatFriendlySource(item.str("source"))
+    val metaLine = listOf(docLabel, sourceLabel, compactTime).filter { it.isNotBlank() }.joinToString(" · ")
 
     Surface(
         color = TodayPalette.CardPure,
-        shape = RoundedCornerShape(16.dp),
+        shape = RoundedCornerShape(14.dp),
         border = BorderStroke(1.dp, TodayPalette.BorderSubtle),
         modifier = Modifier.fillMaxWidth(),
     ) {
-        Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
+        Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 StatusBadge(categoryLabel, TodayPalette.Running)
-                StatusBadge(scopeLabel, TodayPalette.Neutral)
-            }
-
-            Text(
-                text = item.str("text"),
-                style = MaterialTheme.typography.bodyLarge,
-                color = TodayPalette.Ink,
-            )
-
-            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(
-                    "文档：${item.str("path")}" + if (createdAt.isNotBlank()) " · $createdAt" else "",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = TodayPalette.Primary,
-                )
-                if (source.isNotBlank()) {
+                if (metaLine.isNotBlank()) {
                     Text(
-                        "来源：$source",
+                        metaLine,
                         style = MaterialTheme.typography.labelSmall,
                         color = TodayPalette.Muted,
-                        maxLines = 2,
+                        maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
                     )
                 }
             }
 
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                TextButton(onClick = onEdit, enabled = !busy) { Text("修改") }
-                TextButton(onClick = onDeactivate, enabled = !busy) { Text("停用") }
-                TextButton(onClick = onOpenFile, enabled = !busy) { Text("查看原文") }
+            Text(
+                text = displayText,
+                style = MaterialTheme.typography.bodyLarge,
+                color = TodayPalette.Ink,
+            )
+
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                TextButton(
+                    onClick = onEdit,
+                    enabled = !busy,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                    modifier = Modifier.defaultMinSize(minHeight = 32.dp),
+                ) { Text("修改") }
+                TextButton(
+                    onClick = onDeactivate,
+                    enabled = !busy,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                    modifier = Modifier.defaultMinSize(minHeight = 32.dp),
+                ) { Text("停用") }
+                TextButton(
+                    onClick = onOpenFile,
+                    enabled = !busy,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                    modifier = Modifier.defaultMinSize(minHeight = 32.dp),
+                ) { Text("原文") }
             }
         }
     }
@@ -447,26 +458,33 @@ private fun PendingProposalCard(
 ) {
     val docStatus = item.str("document_status")
     val conflict = item.str("proposal_conflict") == "true"
-    val preview = item.str("action_summary").ifBlank { item.str("input_content").ifBlank { item.str("content") } }
+    val preview = LibraryPresentation.cleanMemoryText(
+        item.str("action_summary").ifBlank { item.str("input_content").ifBlank { item.str("content") } }
+    )
+    val metaLine = listOf(
+        LibraryPresentation.formatFriendlyPath(item.str("path")),
+        LibraryPresentation.formatFriendlySource(item.str("source")),
+    ).filter { it.isNotBlank() }.joinToString(" · ")
 
     Surface(
         color = TodayPalette.CardPure,
-        shape = RoundedCornerShape(16.dp),
+        shape = RoundedCornerShape(14.dp),
         border = BorderStroke(1.dp, if (conflict) TodayPalette.Danger.border else TodayPalette.Warning.border),
         modifier = Modifier.fillMaxWidth(),
     ) {
-        Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
                 StatusBadge(item.str("memory_category_label").ifBlank { "个人事实" }, TodayPalette.Running)
                 StatusBadge(if (conflict) "已过期建议" else "待确认", if (conflict) TodayPalette.Danger else TodayPalette.Warning)
-                StatusBadge(item.str("scope_label").ifBlank { MemoryTaxonomy.scopeLabel(item.str("path")) }, TodayPalette.Neutral)
             }
 
-            Text(preview, style = MaterialTheme.typography.bodyMedium, color = TodayPalette.Ink, maxLines = 6, overflow = TextOverflow.Ellipsis)
+            Text(preview, style = MaterialTheme.typography.bodyMedium, color = TodayPalette.Ink, maxLines = 5, overflow = TextOverflow.Ellipsis)
 
-            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text("目标文档：${item.str("path")}", style = MaterialTheme.typography.labelSmall, color = TodayPalette.Primary)
-                Text("来源：${item.str("source")}", style = MaterialTheme.typography.labelSmall, color = TodayPalette.Muted, maxLines = 3, overflow = TextOverflow.Ellipsis)
+            if (metaLine.isNotBlank()) {
+                Text(metaLine, style = MaterialTheme.typography.labelSmall, color = TodayPalette.Muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
 
             if (conflict) {
@@ -496,8 +514,12 @@ private fun ChangeLogCard(
     val docStatus = item.str("document_status")
     val actionKind = item.str("action_kind")
     val canUndo = item.str("can_undo") == "true"
-    val supersededSummary = item.str("superseded_summary")
-    val createdAt = item.str("created_at")
+    val supersededSummary = LibraryPresentation.cleanMemoryText(item.str("superseded_summary"))
+    val compactTime = LibraryPresentation.formatCompactTime(item.str("created_at"))
+    val sourceLabel = LibraryPresentation.formatFriendlySource(item.str("source"))
+    val summaryText = LibraryPresentation.cleanMemoryText(
+        item.str("action_summary").ifBlank { item.str("input_content").ifBlank { item.str("content") } }
+    )
 
     val (badgeLabel, badgeTone) = when {
         status == "undone" -> "已撤销" to TodayPalette.Neutral
@@ -511,11 +533,11 @@ private fun ChangeLogCard(
 
     Surface(
         color = TodayPalette.CardPure,
-        shape = RoundedCornerShape(16.dp),
+        shape = RoundedCornerShape(14.dp),
         border = BorderStroke(1.dp, TodayPalette.BorderSubtle),
         modifier = Modifier.fillMaxWidth(),
     ) {
-        Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -525,11 +547,11 @@ private fun ChangeLogCard(
                     StatusBadge(badgeLabel, badgeTone)
                     if (canUndo) StatusBadge("最近一次改动", TodayPalette.Running)
                 }
-                Text(item.str("path"), style = MaterialTheme.typography.labelSmall, color = TodayPalette.Primary)
+                Text(LibraryPresentation.formatFriendlyPath(item.str("path")), style = MaterialTheme.typography.labelSmall, color = TodayPalette.Primary)
             }
 
             Text(
-                text = item.str("action_summary").ifBlank { item.str("input_content").ifBlank { item.str("content") } },
+                text = summaryText,
                 style = MaterialTheme.typography.bodyMedium,
                 color = TodayPalette.Ink,
                 maxLines = 4,
@@ -552,16 +574,16 @@ private fun ChangeLogCard(
                 }
             }
 
-            Text(
-                text = listOfNotNull(
-                    createdAt.takeIf { it.isNotBlank() },
-                    item.str("source").takeIf { it.isNotBlank() }?.let { "来源：$it" },
-                ).joinToString(" · "),
-                style = MaterialTheme.typography.labelSmall,
-                color = TodayPalette.Muted,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
+            val metaLine = listOf(compactTime, sourceLabel).filter { it.isNotBlank() }.joinToString(" · ")
+            if (metaLine.isNotBlank()) {
+                Text(
+                    text = metaLine,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = TodayPalette.Muted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
 
             FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                 if (docStatus != "absent") {

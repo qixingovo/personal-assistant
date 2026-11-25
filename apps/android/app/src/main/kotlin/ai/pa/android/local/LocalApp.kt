@@ -1427,16 +1427,30 @@ internal fun Library(m: LocalViewModel, add: () -> Unit, export: () -> Unit, bac
         val document = libraryDocument(LibrarySource(m.path.orEmpty(), 0, m.content,
             m.data.rows("todos").firstOrNull { it.str("path") == m.path }?.str("title").orEmpty()))
         val index = m.path in setOf("todo/index.md", "awards/index.md")
+        var showRawMarkdown by remember(m.path) { mutableStateOf(false) }
+        val condensedContent = remember(m.content) { LibraryPresentation.condenseMarkdownForUser(m.content) }
+        val hasHiddenMetadata = condensedContent.trim() != m.content.replace("\r\n", "\n").trim()
         Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             TextButton(onClick = back) { Text("‹ 资料") }; Spacer(Modifier.weight(1f))
+            if (!m.editingFile && !index && hasHiddenMetadata) {
+                TextButton(onClick = { showRawMarkdown = !showRawMarkdown }) {
+                    Text(if (showRawMarkdown) "精简" else "原文")
+                }
+            }
             TextButton(onClick = { deleting = true }, enabled = !m.busy && m.revision != null) { Text("归档") }
             if(m.editingFile) TextButton(onClick = m::saveFile, enabled = !m.busy && (m.dirty || m.revision == null)) { Text("保存") }
             else if(!index) TextButton(onClick = { m.editingFile = true }, enabled = !m.busy) { Text("编辑") }
         }
         Column(Modifier.padding(bottom = 8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(document.title, style = MaterialTheme.typography.titleLarge, color = TodayPalette.Ink)
-            Text(m.path.orEmpty(), style = MaterialTheme.typography.labelSmall, color = TodayPalette.Primary)
-            Text(if(m.dirty) "未保存 · 本地版本冲突会保留输入" else m.lastSaved.ifBlank { "手机本地 Markdown · 原文阅读" }, style = MaterialTheme.typography.labelSmall, color = TodayPalette.Muted)
+            val subtitle = when {
+                m.dirty -> "未保存 · 本地版本冲突会保留输入"
+                m.lastSaved.isNotBlank() -> m.lastSaved
+                showRawMarkdown -> "${m.path.orEmpty()} · 完整 Markdown 原文（供 AI 与编辑使用）"
+                hasHiddenMetadata -> "精简阅读 · 已隐藏溯源编号，AI 仍保留完整原始信息"
+                else -> m.path.orEmpty()
+            }
+            Text(subtitle, style = MaterialTheme.typography.labelSmall, color = TodayPalette.Muted)
         }
         if(!m.editingFile && !m.dirty && m.revision != null && (m.path == "profile.md" || m.path?.matches(Regex("(?:life|learning|projects)/.+\\.md")) == true) && m.path?.startsWith("life/diary/") != true) {
             val candidate = remember(m.content) { deduplicateMemoryPreview(m.content) }
@@ -1456,8 +1470,19 @@ internal fun Library(m: LocalViewModel, add: () -> Unit, export: () -> Unit, bac
                 border = BorderStroke(1.dp, TodayPalette.BorderSubtle),
                 modifier = Modifier.weight(1f).fillMaxWidth().padding(bottom = 12.dp),
             ) {
-                SelectionContainer(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp)) {
-                    Text(m.content.ifBlank { "这篇文档还是空的，点击「编辑」补充内容。" }, style = MaterialTheme.typography.bodyLarge, color = TodayPalette.Ink)
+                if (showRawMarkdown) {
+                    SelectionContainer(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp)) {
+                        Text(m.content.ifBlank { "这篇文档还是空的，点击「编辑」补充内容。" }, style = MaterialTheme.typography.bodyMedium, color = TodayPalette.Ink)
+                    }
+                } else {
+                    val displayMarkdown = condensedContent.ifBlank { m.content }
+                    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp)) {
+                        if (displayMarkdown.isBlank()) {
+                            Text("这篇文档还是空的，点击「编辑」补充内容。", style = MaterialTheme.typography.bodyLarge, color = TodayPalette.Muted)
+                        } else {
+                            ReadableMarkdown(displayMarkdown, Modifier.fillMaxWidth())
+                        }
+                    }
                 }
             }
         }

@@ -60,22 +60,30 @@ internal fun libraryDocument(source: LibrarySource): LibraryDocument {
         }
     }
     val headingPattern = Regex("^#{1,6}\\s+(.+?)(?:\\s+#+)?$")
+    val ignoredTitleHeadings = setOf("来源摘录", "佐证附件", "已更新 / 历史记录")
     val heading = body.indices.firstNotNullOfOrNull { index ->
-        headingPattern.matchEntire(body[index])?.groupValues?.get(1)?.trim()
+        val candidate = headingPattern.matchEntire(body[index])?.groupValues?.get(1)?.trim()
             ?: body[index].takeIf { it.isNotBlank() && index < body.lastIndex && Regex("^(=+|-+)\\s*$").matches(body[index + 1]) }
+        candidate?.takeUnless { it in ignoredTitleHeadings }
     }
     val fileName = source.path.substringAfterLast('/')
     val stem = fileName.substringBeforeLast('.', fileName)
     val uuid = Regex("[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
     val title = source.todoTitle.trim().ifBlank { heading.orEmpty() }.ifBlank {
-        if(uuid.matches(stem)) "未命名文档" else stem
+        when {
+            source.path == "profile.md" -> "个人资料"
+            uuid.matches(stem) -> "未命名文档"
+            else -> stem
+        }
     }.replace(Regex("[\\r\\n]+"), " ").take(160)
-    val summary = body.asSequence().map { line ->
-        line.replace(Regex("\\[\\[attachment:[^\\]]+\\]\\]"), "").trim()
+    val summary = body.asSequence().filterNot { line ->
+        LibraryPresentation.isAuxiliaryMetadataLine(line)
+    }.map { line ->
+        LibraryPresentation.cleanMemoryText(line).removePrefix("- ").removePrefix("* ").removePrefix("+ ").trim()
     }.filter { line ->
         line.isNotBlank() && !headingPattern.matches(line) && line != heading &&
             !Regex("^(=+|-+)\\s*$").matches(line) && !line.startsWith("<!--")
-    }.take(3).joinToString(" ").take(180)
+    }.take(3).joinToString(" · ").take(140)
     val searchable = stripMemoryHistory(source.content.take(8192)).trim()
     return LibraryDocument(source.path, title, summary, source.size,
         fileName.equals("index.md", true) || fileName.equals("readme.md", true), libraryCategoryId(source.path), searchable)
