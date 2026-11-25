@@ -2,18 +2,18 @@
 
 ## 1. 当前目标
 
-**当前目标是 `0.10.5 / versionCode 66`（CR-040 明确电脑需求零点击自动直发本机 `dsh` 并自动回传完成卡片）的真机应用内升级与 G2/G5/G6 复测**：安卓 `0.10.5` 已发布至自有 HTTPS 更新通道（`latest.json` 已切换至 `0.10.5 / 66`，同正式签名可直接从 `0.7.7`～`0.10.4` 应用内覆盖升级）。模拟器与桌面测试通过不等于真机结果。
+**当前目标是 `0.10.6 / versionCode 67`（CR-041 电脑任务完成卡片精简与 `dsh` 真实工具输出补全 + CR-040 零点击自动直发电脑）的真机应用内升级与 G2/G5/G6 复测**：安卓 `0.10.6` 已发布至自有 HTTPS 更新通道（`latest.json` 已切换至 `0.10.6 / 67`，同正式签名可直接从 `0.7.7`～`0.10.5` 应用内覆盖升级）。模拟器与桌面测试通过不等于真机结果。
 
-当前已发布正式签名 Release APK（`https://photo.qixingovo.cn/app-updates/personal-assistant/personal-assistant-0.10.5.apk`）：
+当前已发布正式签名 Release APK（`https://photo.qixingovo.cn/app-updates/personal-assistant/personal-assistant-0.10.6.apk`）：
 
-- 文件：`trials/personal-assistant-0.10.5-release-r8.apk`（已发布至 `latest.json`）
+- 文件：`trials/personal-assistant-0.10.6-release-r8.apk`（已发布至 `latest.json`）
 - 包名：`ai.pa.android.cowork`
-- 版本：`0.10.5`（`DEBUGGABLE=False`，`isMinifyEnabled=true`，`isShrinkResources=true`）
-- `versionCode`：`66`
-- SHA-256：`39BAC54B7B14EB41C7A22F6FB7E1AA48F06EEA96D3FFA15F0B2D1D7CDCE7D350`
+- 版本：`0.10.6`（`DEBUGGABLE=False`，`isMinifyEnabled=true`，`isShrinkResources=true`）
+- `versionCode`：`67`
+- SHA-256：`FE916D90410AA44213AD4518563AD72B6FC5CAF0302C6FF4B999E4A3C132E797`
 - 文件大小：19,844,247 字节
-- 正式签名证书：`CN=Personal Assistant, OU=Android, O=Qixing, L=Shanghai, ST=Shanghai, C=CN`（RSA 4096，v2+v3），SHA-256 `81c5d9a67cce60ffc8a5ea6329d299659d3148225154cecf9b214c0fe71da785`（与 `0.7.7`～`0.10.4` 一致，发布后可直接应用内覆盖升级）
-- 含最新能力：CR-040 明确非破坏性电脑需求零点击自动派发并自动回传对话完成卡片（11/11 回归通过，证据 `trials/cr040-0105-auto-dispatch-tests.txt`）+ CR-039 + CR-038 + R6 同账号云中继 + CR-036 + R5 + R2
+- 正式签名证书：`CN=Personal Assistant, OU=Android, O=Qixing, L=Shanghai, ST=Shanghai, C=CN`（RSA 4096，v2+v3），SHA-256 `81c5d9a67cce60ffc8a5ea6329d299659d3148225154cecf9b214c0fe71da785`（与 `0.7.7`～`0.10.5` 一致，发布后可直接应用内覆盖升级）
+- 含最新能力：CR-041 对话页完成卡片 6 行精简预览与 `dsh` 真实工具输出补全（桌面 `6/6` + 安卓 `12/12` 通过，证据 `trials/r6-dsh-runner-tests.txt`、`trials/cr041-0106-compact-card-tests.txt`）+ CR-040 + CR-039 + CR-038 + R6 同账号云中继 + R5 + R2
 - Play Protect 状态：在模拟器带 GMS 环境下仍返回 `POTENTIALLY_UNWANTED / generic_malware`（见 `trials/protect-077-r8-logcat.txt` 与 `trials/protect-077-r8-result.png`）；在无 GMS 的国行手机上不走 Play Protect，具体以国产 ROM 实装表现为准。
 
 ### 后续可发布版本的六项优先复测（待确认迁移或发布路径后执行）

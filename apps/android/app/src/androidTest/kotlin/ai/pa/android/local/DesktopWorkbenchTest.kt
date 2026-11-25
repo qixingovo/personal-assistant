@@ -15,6 +15,24 @@ import kotlin.concurrent.thread
 
 @Suppress("DEPRECATION")
 class DesktopWorkbenchTest : InstrumentationTestCase() {
+    fun testCompletionCardIsCompactAndHidesDesktopFooter() {
+        val raw = "任务「列出 D 盘根目录文件夹」已完成：\n```\n01_Workspaces\n02_Academics\n03_DevTools\n04_Software\n05_Games\n06_Office\n07_Archive\n08_AppData\n```\n\n— 可在电脑 DeepSeek Harness 桌面端打开目录「C:\\Users\\Lenovo\\Desktop\\personal agent\\cowork-data\\dsh-inbox」直接接手继续聊（会话：session-d62b7bb2）—\n完整结果与代码差异可在工作页查看。"
+        val tasks = listOf(
+            buildJsonObject { put("id", "t1"); put("title", "列出 D 盘根目录文件夹") },
+            buildJsonObject { put("id", "t2"); put("title", "列出 D 盘根目录文件夹") },
+        )
+        val notice = chatNotice(raw, tasks)
+        assertEquals("已完成", notice.statusBadge)
+        assertFalse(notice.detail.contains("DeepSeek Harness"))
+        assertFalse(notice.detail.contains("session-"))
+        assertFalse(notice.detail.contains("```"))
+        assertFalse(notice.detail.contains("完整结果与代码差异"))
+        assertTrue(notice.detail.contains("01_Workspaces"))
+        assertTrue(notice.detail.lines().size <= 8)
+        // Ambiguous duplicate titles still link to the newest matching task instead of dumping raw text.
+        assertEquals("t2", notice.taskId)
+    }
+
     fun testPairingHealthDisconnectSafeDispatchAndArtifactsParsing() = runBlocking {
         val real = instrumentation.targetContext
         val prefix = "r6-pc-${UUID.randomUUID()}"

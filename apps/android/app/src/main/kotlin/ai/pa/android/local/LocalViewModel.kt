@@ -95,7 +95,7 @@ internal class LocalViewModel @JvmOverloads constructor(app: Application, val ru
             "completed" -> {
                 store.updateTask(id, "completed", result = finalText, error = "")
                 if (prevStatus != "completed") {
-                    store.appendChat("state", "任务「$title」已完成：\n${finalText.take(800)}\n完整结果与代码差异可在工作页查看。")
+                    store.appendChat("state", "任务「$title」已完成：\n${finalText.take(1200)}")
                 }
                 true
             }

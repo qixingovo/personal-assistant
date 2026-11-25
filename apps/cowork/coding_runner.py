@@ -392,10 +392,15 @@ def run_local_coding_task(
 
 
 def _parse_dsh_json_stream(stdout_text: str) -> tuple[str, str]:
-    """Parse NDJSON output from `dsh --profile headless --json`. Returns (session_id, final_text)."""
+    """Parse NDJSON output from `dsh --profile headless --json`. Returns (session_id, final_text).
+
+    The final text prefers the `final` event. When it is only a short mid-flight narration
+    (e.g. "现在编写脚本…") the last successful tool output is appended so the user sees real results.
+    """
     session_id = ''
     text_chunks: list[str] = []
     final_answer = ''
+    last_tool_output = ''
     parsed_any = False
     for raw_line in stdout_text.splitlines():
         line = raw_line.strip()
@@ -420,11 +425,30 @@ def _parse_dsh_json_stream(stdout_text: str) -> tuple[str, str]:
             val = ev.get('delta') or ev.get('text') or ev.get('content') or ''
             if isinstance(val, str):
                 text_chunks.append(val)
-    if final_answer:
-        return session_id, final_answer
-    if text_chunks:
-        return session_id, ''.join(text_chunks).strip()
-    return session_id, ('' if parsed_any else stdout_text.strip())
+        elif ev_type == 'tool_result' and str(ev.get('status') or '') == 'completed':
+            val = ev.get('result')
+            if isinstance(val, str) and val.strip():
+                last_tool_output = val.strip()
+    text = final_answer or ''.join(text_chunks).strip()
+    if not parsed_any:
+        return session_id, stdout_text.strip()
+    narration_only = len(text) < 60 or bool(re.search(r'(现在|接下来|让我|我来|我将|正在).{0,30}(编写|执行|运行|查看|枚举|检查|列出)', text))
+    if last_tool_output and (not text or (narration_only and last_tool_output not in text)):
+        text = (text + '\n' if text else '') + last_tool_output[:3000]
+    return session_id, text
+
+
+def concise_task_result(text: str, limit: int = 1800) -> str:
+    """Collapse blank-line noise and trim fenced-code markers so phones show a compact result."""
+    cleaned = re.sub(r'^```[a-zA-Z]*\s*$', '', text, flags=re.MULTILINE)
+    lines = [ln.rstrip() for ln in cleaned.splitlines()]
+    compact: list[str] = []
+    for ln in lines:
+        if not ln.strip() and (not compact or not compact[-1].strip()):
+            continue
+        compact.append(ln)
+    out = '\n'.join(compact).strip()
+    return out if len(out) <= limit else out[:limit].rstrip() + '\n…（结果较长，已截断）'
 
 
 def run_dsh_coding_task(
@@ -554,8 +578,7 @@ def run_dsh_coding_task(
     if exit_code != 0 and not parsed_text:
         raise RuntimeError(f'本机 dsh 执行失败（exit={exit_code}）：{stderr_text[-400:] or "请检查 DeepSeek Harness 配置"}')
 
-    desktop_hint = f'\n\n— 可在电脑 DeepSeek Harness 桌面端打开目录「{dsh_workspace}」直接接手继续聊' + (f'（会话：{session_id}）—' if session_id else ' —')
-    final_summary = (parsed_text or f'本机 DeepSeek Harness (dsh) 已完成执行（exit={exit_code}）。') + desktop_hint
+    final_summary = concise_task_result(parsed_text or f'本机 DeepSeek Harness (dsh) 已完成执行（exit={exit_code}）。')
     tests_passed = (exit_code == 0)
 
     (outputs / 'summary.md').write_text(final_summary + '\n', encoding='utf-8', newline='\n')

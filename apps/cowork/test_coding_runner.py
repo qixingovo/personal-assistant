@@ -211,12 +211,27 @@ def test_dsh_runner_executes_in_isolated_workspace_and_collects_diff(tmp_path, m
 
         assert detail['task']['status'] == 'completed'
         assert 'DSH 已完成 hello_dsh.py' in detail['task']['final']
-        assert 'session-dsh-gui-123' in detail['task']['final']
+        assert 'session-dsh-gui-123' not in detail['task']['final']
+        assert 'DeepSeek Harness' not in detail['task']['final']
         art = detail['artifacts']
         assert art['tests_passed'] is True
         assert 'hello_dsh.py' in art['diff']
         assert any(f['path'].endswith('hello_dsh.py') for f in art['changed_files'])
         assert (tmp_path / 'data' / 'workers' / tid / 'outputs' / 'dsh_session.txt').read_text(encoding='utf-8').strip() == 'session-dsh-gui-123'
+
+
+def test_dsh_stream_parser_appends_real_tool_output_when_final_is_only_narration():
+    import coding_runner
+    stream = '\n'.join([
+        '{"type":"session","sessionId":"session-x"}',
+        '{"type":"tool_result","callId":"c1","status":"completed","result":"01_Workspaces\\n02_Academics\\n03_DevTools"}',
+        '{"type":"final","sessionId":"session-x","reason":{"kind":"completed"},"text":"D 盘存在。现在编写只枚举一级目录的脚本。"}',
+    ])
+    sid, text = coding_runner._parse_dsh_json_stream(stream)
+    assert sid == 'session-x'
+    assert '02_Academics' in text
+    compact = coding_runner.concise_task_result('```\n\n\na\n\n\nb\n```')
+    assert '```' not in compact and compact == 'a\n\nb'
 
 
 def test_relay_worker_auth_derivation_and_session_persistence(tmp_path):

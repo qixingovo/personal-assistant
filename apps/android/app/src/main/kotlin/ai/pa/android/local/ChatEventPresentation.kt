@@ -41,6 +41,19 @@ private val progressEventTypes = setOf("state", "tool_start", "tool_end")
 private val taskCompletedPattern = Regex("^任务「([^」]+)」已完成[：:]")
 private val taskStatusPattern = Regex("^任务「([^」]+)」(等待电脑|尚未运行|失败|已停止)(?:[：:，,]\\s*(.*))?$", RegexOption.DOT_MATCHES_ALL)
 
+/** Compact, phone-friendly preview of a task result body: no fences, no footers, at most 6 lines / 240 chars. */
+internal fun compactTaskResultPreview(raw: String): String {
+    val cleaned = raw
+        .replace(Regex("(?m)^```[A-Za-z]*\\s*$"), "")
+        .replace(Regex("\\n+—\\s*可在电脑[\\s\\S]*$"), "")
+        .replace(Regex("\\n+完整结果与代码差异可在工作页查看。?\\s*$"), "")
+        .trim()
+    val lines = cleaned.lines().map { it.trimEnd() }.filter { it.isNotBlank() }
+    val head = lines.take(6).joinToString("\n")
+    val clipped = if (head.length > 240) head.take(240).trimEnd() + "…" else head
+    return if (lines.size > 6 || head.length > 240) "$clipped\n（共 ${lines.size} 行，完整结果点「查看任务」）" else clipped
+}
+
 /** Presentation-only projection: old stored events and result bytes stay intact. */
 internal fun chatNotice(content: String, tasks: List<JsonObject>): ChatNotice {
     val completion = taskCompletedPattern.find(content)
@@ -48,10 +61,11 @@ internal fun chatNotice(content: String, tasks: List<JsonObject>): ChatNotice {
         val title = completion.groupValues[1]
         // Only navigate when identity is unambiguous. A title is not a durable ID.
         val matches = tasks.filter { it.str("title") == title }
+        val preview = compactTaskResultPreview(content.substring(completion.range.last + 1))
         return ChatNotice(
             title = "任务完成 · $title",
-            detail = if (matches.size == 1) "完整结果在任务页阅读" else content,
-            taskId = matches.singleOrNull()?.str("id"),
+            detail = preview.ifBlank { "完整结果在任务页阅读" },
+            taskId = matches.singleOrNull()?.str("id") ?: matches.lastOrNull()?.str("id"),
             kind = ChatNoticeKind.RESULT,
             statusBadge = "已完成",
             displayTitle = title,

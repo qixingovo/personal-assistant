@@ -793,7 +793,7 @@ class LocalRuntime(context: Context, val store: LocalStore, val settings: ModelS
                                     if (!taskCurrent(id, generation)) return@synchronized
                                     store.updateTask(id, "completed", result = finalText, error = "")
                                     store.appendTaskEvent(id, "tool_end", finalText)
-                                    store.appendChat("state", "任务「$title」已完成：\n${finalText.take(800)}\n完整结果与代码差异可在工作页查看。")
+                                    store.appendChat("state", "任务「$title」已完成：\n${finalText.take(1200)}")
                                     taskJobs.remove(id)
                                 }
                                 return@launch
