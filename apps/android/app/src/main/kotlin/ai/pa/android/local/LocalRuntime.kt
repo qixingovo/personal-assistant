@@ -756,9 +756,14 @@ class LocalRuntime(context: Context, val store: LocalStore, val settings: ModelS
         val kind = TaskRouting.kind(task.text("kind"), task.text("prompt") + "\n" + ownHistory)
         val domain = task.text("domain").takeIf { it in DOMAINS } ?: "projects"
         if (kind == "coding") {
-            store.updateTask(id, "waiting_computer", result = "尚未连接电脑，尚未在电脑执行。可手动导出此任务提示词，连接电脑运行时后再处理。")
+            val readyMsg = if (computer.isReady) {
+                "已绑定电脑工作台，请到「工作」页点「确认发送到电脑」开始执行。"
+            } else {
+                "尚未连接电脑，尚未在电脑执行。可手动导出此任务提示词，连接电脑运行时后再处理。"
+            }
+            store.updateTask(id, "waiting_computer", result = readyMsg)
             store.appendTaskEvent(id, "state", "手机不执行 Shell。任务提示词已保留，等待电脑运行时或手动导出。")
-            store.appendChat("state", "任务「$title」等待电脑：尚未连接电脑，尚未在电脑执行。")
+            store.appendChat("state", "任务「$title」等待电脑：$readyMsg")
             taskJobs.remove(id)
             return@synchronized
         }

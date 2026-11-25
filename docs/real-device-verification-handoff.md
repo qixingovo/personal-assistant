@@ -2,18 +2,18 @@
 
 ## 1. 当前目标
 
-**当前目标是 `0.10.3 / versionCode 64`（CR-038 主对话实时感知电脑在线状态 + R6 同账号自动连接电脑 DSH 工作台）的真机应用内升级与 G2/G5/G6 复测**：安卓 `0.10.3` 已发布至自有 HTTPS 更新通道（`latest.json` 已切换至 `0.10.3 / 64`，同正式签名可直接从 `0.7.7`～`0.10.2` 应用内覆盖升级）。模拟器与桌面测试通过不等于真机结果。
+**当前目标是 `0.10.4 / versionCode 65`（CR-039 电脑任务完成自动回传对话卡片 + 电脑端本机 `dsh` 权限适配 + R6 同账号自动连接）的真机应用内升级与 G2/G5/G6 复测**：安卓 `0.10.4` 已发布至自有 HTTPS 更新通道（`latest.json` 已切换至 `0.10.4 / 65`，同正式签名可直接从 `0.7.7`～`0.10.3` 应用内覆盖升级）。模拟器与桌面测试通过不等于真机结果。
 
-当前已发布正式签名 Release APK（`https://photo.qixingovo.cn/app-updates/personal-assistant/personal-assistant-0.10.3.apk`）：
+当前已发布正式签名 Release APK（`https://photo.qixingovo.cn/app-updates/personal-assistant/personal-assistant-0.10.4.apk`）：
 
-- 文件：`trials/personal-assistant-0.10.3-release-r8.apk`（已发布至 `latest.json`）
+- 文件：`trials/personal-assistant-0.10.4-release-r8.apk`（已发布至 `latest.json`）
 - 包名：`ai.pa.android.cowork`
-- 版本：`0.10.3`（`DEBUGGABLE=False`，`isMinifyEnabled=true`，`isShrinkResources=true`）
-- `versionCode`：`64`
-- SHA-256：`97894ED28D46EB69079E4563CD70422BFF8527DCB7A39600BFFAA922CC3FD2E0`
+- 版本：`0.10.4`（`DEBUGGABLE=False`，`isMinifyEnabled=true`，`isShrinkResources=true`）
+- `versionCode`：`65`
+- SHA-256：`9FD18A9CAFA06FD5A14A330E6B195045FF65F61B446C47B520D34D34195A9A24`
 - 文件大小：19,844,247 字节
-- 正式签名证书：`CN=Personal Assistant, OU=Android, O=Qixing, L=Shanghai, ST=Shanghai, C=CN`（RSA 4096，v2+v3），SHA-256 `81c5d9a67cce60ffc8a5ea6329d299659d3148225154cecf9b214c0fe71da785`（与 `0.7.7`～`0.10.2` 一致，发布后可直接应用内覆盖升级）
-- 含最新能力：CR-038 主对话实时注入电脑在线状态（11/11 回归通过，证据 `trials/cr038-0103-chat-pc-status-tests.txt`）+ R6 同账号云中继 + CR-036 + R5 + R2
+- 正式签名证书：`CN=Personal Assistant, OU=Android, O=Qixing, L=Shanghai, ST=Shanghai, C=CN`（RSA 4096，v2+v3），SHA-256 `81c5d9a67cce60ffc8a5ea6329d299659d3148225154cecf9b214c0fe71da785`（与 `0.7.7`～`0.10.3` 一致，发布后可直接应用内覆盖升级）
+- 含最新能力：CR-039 电脑任务完成自动发「任务已完成」卡片与本机 `dsh` 参数适配（桌面 `5/5` + 安卓 `11/11` 通过，证据 `trials/cr039-0104-auto-complete-card-tests.txt`）+ CR-038 + R6 同账号云中继 + CR-036 + R5 + R2
 - Play Protect 状态：在模拟器带 GMS 环境下仍返回 `POTENTIALLY_UNWANTED / generic_malware`（见 `trials/protect-077-r8-logcat.txt` 与 `trials/protect-077-r8-result.png`）；在无 GMS 的国行手机上不走 Play Protect，具体以国产 ROM 实装表现为准。
 
 ### 后续可发布版本的六项优先复测（待确认迁移或发布路径后执行）

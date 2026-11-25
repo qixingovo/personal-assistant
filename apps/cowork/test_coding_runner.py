@@ -179,7 +179,6 @@ def test_dsh_runner_executes_in_isolated_workspace_and_collects_diff(tmp_path, m
         'import json, re, sys, pathlib\n'
         'prompt = sys.stdin.read()\n'
         'assert "--profile" in sys.argv and "headless" in sys.argv and "--json" in sys.argv\n'
-        'assert "workspace-write" in sys.argv\n'
         'm = re.search(r"tasks/(task-[a-z0-9]+)", prompt)\n'
         'sub = pathlib.Path("tasks") / m.group(1)\n'
         'sub.mkdir(parents=True, exist_ok=True)\n'

@@ -77,24 +77,72 @@ internal class LocalViewModel @JvmOverloads constructor(app: Application, val ru
             }
         }
     }
-    fun dispatchComputer(id: String) = action {
-        val task = store.snapshot().rows("tasks").first { it.str("id") == id }
-        val remote = computer.dispatch(task)
-        store.updateTask(id, "waiting_computer", result = "已发送到电脑：$remote。可点击读取电脑结果。")
-        store.appendTaskEvent(id, "state", "电脑任务已提交：$remote")
-    }
-    fun fetchComputer(id: String) = action {
-        val detail = computer.read(id)
+    private val computerWatchJobs = mutableMapOf<String, Job>()
+
+    private suspend fun applyComputerDetail(id: String, detail: JsonObject): Boolean {
         val remote = detail["task"] as? JsonObject ?: error("电脑任务响应格式错误")
         val artifacts = ComputerBridge.parseArtifacts(detail)
         if (artifacts != null) {
             withContext(Dispatchers.Main) { codingArtifacts = codingArtifacts + (id to artifacts) }
         }
+        val localTask = store.snapshot().rows("tasks").firstOrNull { it.str("id") == id }
+        val title = localTask?.str("title").orEmpty().ifBlank { "电脑任务" }
+        val prevStatus = localTask?.str("status").orEmpty()
         val status = remote.str("status")
-        when(status) {
-            "completed" -> store.updateTask(id, "completed", result = remote.str("final"), error = "")
-            "failed", "cancelled" -> store.updateTask(id, status, result = remote.str("final"), error = remote.str("error"))
-            else -> store.updateTask(id, "waiting_computer", result = "电脑端状态：$status。结果就绪后再读取。")
+        val finalText = remote.str("final")
+        val errText = remote.str("error")
+        return when (status) {
+            "completed" -> {
+                store.updateTask(id, "completed", result = finalText, error = "")
+                if (prevStatus != "completed") {
+                    store.appendChat("state", "任务「$title」已完成：\n${finalText.take(800)}\n完整结果与代码差异可在工作页查看。")
+                }
+                true
+            }
+            "failed", "cancelled" -> {
+                store.updateTask(id, status, result = finalText, error = errText)
+                if (prevStatus != status) {
+                    val label = if (status == "cancelled") "已停止" else "失败"
+                    store.appendChat("state", "任务「$title」$label：${errText.ifBlank { "请在工作页查看详情" }}")
+                }
+                true
+            }
+            else -> {
+                store.updateTask(id, "waiting_computer", result = "电脑端执行中（$status）…完成后会自动在对话里通知你。")
+                false
+            }
+        }
+    }
+
+    private fun startWatchingComputerTask(id: String) {
+        computerWatchJobs.remove(id)?.cancel()
+        computerWatchJobs[id] = viewModelScope.launch(Dispatchers.IO) {
+            try {
+                repeat(90) {
+                    kotlinx.coroutines.delay(4_000L)
+                    val detail = runCatching { computer.read(id) }.getOrNull() ?: return@repeat
+                    val done = runCatching { applyComputerDetail(id, detail) }.getOrDefault(false)
+                    refresh()
+                    if (done) return@launch
+                }
+            } finally {
+                withContext(Dispatchers.Main.immediate) { computerWatchJobs.remove(id) }
+            }
+        }
+    }
+
+    fun dispatchComputer(id: String) = action {
+        val task = store.snapshot().rows("tasks").first { it.str("id") == id }
+        val remote = computer.dispatch(task)
+        store.updateTask(id, "waiting_computer", result = "已发送到电脑：$remote。电脑执行中，完成后会自动在对话里通知你。")
+        store.appendTaskEvent(id, "state", "电脑任务已提交：$remote")
+        withContext(Dispatchers.Main) { startWatchingComputerTask(id) }
+    }
+    fun fetchComputer(id: String) = action {
+        val detail = computer.read(id)
+        val done = applyComputerDetail(id, detail)
+        if (!done) {
+            withContext(Dispatchers.Main) { startWatchingComputerTask(id) }
         }
     }
     fun cancelComputer(id: String) = action {
