@@ -40,6 +40,27 @@ class WebToolsAndRegistryTest : InstrumentationTestCase() {
         val withV1 = okhttp3.HttpUrl.Companion.run { "https://api.deepseek.com/v1".toHttpUrl() }
         assertEquals("https://api.deepseek.com/v1/tools/search", DeepSeekWebTools.resolveToolUrl(withV1, "tools/search").toString())
 
+        // Minimal web_search / web_fetch tool-call JSON without reply/tasks/memory/todos must decode cleanly
+        val minSearch = ChatPlanCodec.decode("""{"web_search":"Codeforces upcoming contests"}""")
+        assertEquals("Codeforces upcoming contests", minSearch.webSearch)
+        val minFetch = ChatPlanCodec.decode("""{"reply":"","web_fetch":"https://codeforces.com/contests"}""")
+        assertEquals("https://codeforces.com/contests", minFetch.webFetch)
+
+        // Sources footer deduplicates fragment/query mirrors, caps at 4, and splits cleanly for collapsible UI
+        val footer = DeepSeekWebTools.formatSourcesFooter(
+            "2026-11-25 14:12",
+            listOf(
+                ToolSource("CF Mirror", "https://codeforces.com/topic/159805/en6?locale=en"),
+                ToolSource("CF Mirror Dup", "https://codeforces.com/topic/159805/en6#comments"),
+                ToolSource("CF Contests", "https://codeforces.com/contests"),
+            ),
+        )
+        val parsed = DeepSeekWebTools.splitSourcesFooter("近期有 1 场比赛。$footer")
+        assertTrue(parsed.hasFooter)
+        assertEquals("近期有 1 场比赛。", parsed.body)
+        assertEquals("2026-11-25 14:12", parsed.fetchedAt)
+        assertEquals(2, parsed.sources.size)
+
         // Non-write summary answers must never be stripped into empty/fallback text
         val summaryReply = "已为你整理 DeepSeek 官方文档重点如下：\n1. 支持联网工具。"
         assertEquals(summaryReply, ExecutionPolicy.replyContent(summaryReply))
@@ -199,7 +220,12 @@ class WebToolsAndRegistryTest : InstrumentationTestCase() {
                                 sendJson("""{"title":"DeepSeek Fetch 示例页","content":"# 示例正文\n这是从网页提取的只读 Markdown 内容。"}""")
                             }
                             "/v1/chat/completions" -> {
-                                sendJson("""{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"根据刚刚联网检索的结果，DeepSeek 官方提供 /v1/tools/search 和 /v1/tools/fetch 两个网页工具接口。"}}]}""")
+                                val reqBody = bodyBytes.toString(Charsets.UTF_8)
+                                if (reqBody.contains("codeforces") && !reqBody.contains("实时联网抓取资料")) {
+                                    sendJson("""{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"{\"reply\":\"\",\"tasks\":[],\"memory\":[],\"todos\":[],\"web_search\":\"Codeforces upcoming contests\"}"}}]}""")
+                                } else {
+                                    sendJson("""{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"根据刚刚联网检索的结果，已获取最新公开网页信息。"}}]}""")
+                                }
                             }
                             else -> sendJson("""{"error":"not_found"}""")
                         }
@@ -233,12 +259,21 @@ class WebToolsAndRegistryTest : InstrumentationTestCase() {
             val reply2 = store.snapshot().rows("events").last { it.str("type") == "reply" }.str("content")
             assertTrue(reply2.contains("https://example.com/article"))
 
-            // 3. Disabling WEB_SEARCH permission blocks new search calls cleanly
+            // 3. Model-initiated web_search for natural real-time queries (no regex hit required)
+            runtime.send("最近有什么codeforces的比赛吗")
+            val deadline2b = System.currentTimeMillis() + 8_000L
+            while (System.currentTimeMillis() < deadline2b && runtime.isChatBusy()) Thread.sleep(40)
+            assertEquals(2, searchHits.get())
+            val reply2b = store.snapshot().rows("events").last { it.str("type") == "reply" }.str("content")
+            assertTrue(reply2b.contains("实时联网来源"))
+            assertTrue(reply2b.contains("https://api-docs.deepseek.com/"))
+
+            // 4. Disabling WEB_SEARCH permission blocks new search calls cleanly
             runtime.toolSettings.setPermission(ToolPermission.WEB_SEARCH, false)
             runtime.send("上网查一下今天新闻", forceWebSearch = true)
             val deadline3 = System.currentTimeMillis() + 5_000L
             while (System.currentTimeMillis() < deadline3 && runtime.isChatBusy()) Thread.sleep(40)
-            assertEquals(1, searchHits.get())
+            assertEquals(2, searchHits.get())
             assertEquals("failed", store.snapshot().str("chatStatus"))
             assertEquals(ToolExecutionStatus.DENIED, runtime.toolSettings.recentRecords(1).single().status)
         } finally {

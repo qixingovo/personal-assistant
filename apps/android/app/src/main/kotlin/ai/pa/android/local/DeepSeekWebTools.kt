@@ -21,6 +21,13 @@ import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
+internal data class ParsedWebReply(
+    val body: String,
+    val hasFooter: Boolean = false,
+    val fetchedAt: String = "",
+    val sources: List<ToolSource> = emptyList(),
+)
+
 internal sealed interface WebToolPlan {
     data class Search(val query: String, val originalQuestion: String) : WebToolPlan
     data class Fetch(val urls: List<String>, val originalQuestion: String) : WebToolPlan
@@ -213,14 +220,45 @@ internal class DeepSeekWebTools(
         }
 
         fun formatSourcesFooter(fetchedAt: String, sources: List<ToolSource>): String {
-            if (sources.isEmpty()) return "\n\n— 实时联网检索（DeepSeek 工具 · 抓取时间：$fetchedAt · 未命中外部链接）—"
+            val deduped = sources
+                .filter { it.url.isNotBlank() }
+                .distinctBy { canonicalUrlKey(it.url) }
+                .take(4)
+            if (deduped.isEmpty()) return "\n\n— 实时联网检索（DeepSeek 工具 · 抓取时间：$fetchedAt · 未命中外部链接）—"
             return buildString {
                 append("\n\n— 实时联网来源（DeepSeek 工具 · 抓取时间：").append(fetchedAt).append("）—")
-                sources.distinctBy { it.url }.take(6).forEachIndexed { idx, s ->
+                deduped.forEachIndexed { idx, s ->
                     append("\n").append(idx + 1).append(". ").append(s.title).append(" — ").append(s.url)
                 }
             }
         }
+
+        fun splitSourcesFooter(content: String): ParsedWebReply {
+            val markerRegex = Regex("""\n{1,2}—\s*实时联网(?:来源|检索)（[^）]*抓取时间：([^）·]+)[^）]*）—""")
+            val match = markerRegex.find(content) ?: return ParsedWebReply(body = content)
+            val body = content.substring(0, match.range.first).trimEnd()
+            val fetchedAt = match.groupValues.getOrElse(1) { "" }.trim()
+            val tail = content.substring(match.range.last + 1).trim()
+            val lineRegex = Regex("""^\d+\.\s*(.+?)\s*—\s*(https?://\S+)$""")
+            val sources = tail.lineSequence()
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .mapNotNull { line ->
+                    val m = lineRegex.matchEntire(line) ?: return@mapNotNull null
+                    ToolSource(title = m.groupValues[1].trim(), url = m.groupValues[2].trim())
+                }
+                .distinctBy { canonicalUrlKey(it.url) }
+                .toList()
+            return ParsedWebReply(
+                body = body.ifBlank { content },
+                hasFooter = true,
+                fetchedAt = fetchedAt,
+                sources = sources,
+            )
+        }
+
+        private fun canonicalUrlKey(raw: String): String =
+            raw.trim().substringBefore('#').substringBefore('?').trimEnd('/').lowercase()
 
         private fun isPrivateOrLocalHost(rawHost: String): Boolean {
             val host = rawHost.lowercase().trim('[', ']')

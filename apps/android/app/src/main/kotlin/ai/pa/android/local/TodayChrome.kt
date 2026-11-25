@@ -597,7 +597,79 @@ internal fun TodayMessage(
                                 Text(content, color = TodayPalette.Ink, style = MaterialTheme.typography.bodyLarge)
                             }
                         } else {
-                            ReadableMarkdown(content)
+                            val parsedWeb = remember(content) { DeepSeekWebTools.splitSourcesFooter(content) }
+                            var sourcesExpanded by remember(content) { mutableStateOf(false) }
+                            ReadableMarkdown(parsedWeb.body)
+                            if (parsedWeb.hasFooter) {
+                                val uriHandler = androidx.compose.ui.platform.LocalUriHandler.current
+                                val shortTime = parsedWeb.fetchedAt.substringAfter(' ', parsedWeb.fetchedAt).take(5)
+                                val chipLabel = if (parsedWeb.sources.isNotEmpty()) {
+                                    "联网来源 ${parsedWeb.sources.size} 条" + (if (shortTime.isNotBlank()) " · $shortTime" else "")
+                                } else {
+                                    "已联网检索" + (if (shortTime.isNotBlank()) " · $shortTime" else "")
+                                }
+                                Row(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(Color(0xFFF3F6FA))
+                                        .clickable(enabled = parsedWeb.sources.isNotEmpty()) { sourcesExpanded = !sourcesExpanded }
+                                        .padding(horizontal = 9.dp, vertical = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    Text(
+                                        chipLabel,
+                                        color = TodayPalette.InkSecondary,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Medium,
+                                    )
+                                    if (parsedWeb.sources.isNotEmpty()) {
+                                        Text(
+                                            if (sourcesExpanded) "⌃" else "⌄",
+                                            color = TodayPalette.InkSecondary,
+                                            fontSize = 11.sp,
+                                        )
+                                    }
+                                }
+                                AnimatedVisibility(
+                                    visible = sourcesExpanded && parsedWeb.sources.isNotEmpty(),
+                                    enter = expandVertically(expandFrom = Alignment.Top) + fadeIn(),
+                                    exit = shrinkVertically(shrinkTowards = Alignment.Top) + fadeOut(),
+                                ) {
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(Color(0xFFF3F6FA))
+                                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        parsedWeb.sources.forEachIndexed { idx, src ->
+                                            val host = src.url.substringAfter("://").substringBefore('/')
+                                            Column(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .clickable { runCatching { uriHandler.openUri(src.url) } },
+                                            ) {
+                                                Text(
+                                                    "${idx + 1}. ${src.title}",
+                                                    color = TodayPalette.Ink,
+                                                    fontSize = 12.sp,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                                Text(
+                                                    host.ifBlank { src.url },
+                                                    color = TodayPalette.Primary,
+                                                    fontSize = 11.sp,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                         if (hasAttachments) {
                             Row(

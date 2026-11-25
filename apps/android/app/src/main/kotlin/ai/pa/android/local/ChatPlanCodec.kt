@@ -15,6 +15,8 @@ internal object ChatPlanCodec {
         val todos: List<TodoSpec> = emptyList(),
         val issues: List<String> = emptyList(),
         val schedules: List<ScheduleSpec> = emptyList(),
+        val webSearch: String = "",
+        val webFetch: String = "",
     )
 
     fun decode(raw: String): Plan {
@@ -23,6 +25,17 @@ internal object ChatPlanCodec {
         val wholeFence = Regex("\\A```(?:json)?[ \\t]*\\r?\\n([\\s\\S]*?)\\r?\\n```\\z", RegexOption.IGNORE_CASE).matchEntire(trimmed)
         val candidate = wholeFence?.groupValues?.get(1) ?: trimmed
         val root = runCatching { Json.parseToJsonElement(candidate) as? JsonObject }.getOrNull() ?: throw IllegalArgumentException("MODEL_FORMAT")
+        val webSearch = root.text("web_search").trim().replace('\n', ' ').replace('\r', ' ').take(128)
+        val webFetch = root.text("web_fetch").trim().replace('\n', ' ').replace('\r', ' ').take(2048)
+        val emptyOrAbsent = { key: String ->
+            val v = root[key]
+            v == null || (v is JsonArray && v.isEmpty())
+        }
+        if ((webSearch.isNotEmpty() || webFetch.isNotEmpty()) &&
+            listOf("tasks", "memory", "todos", "schedules").all(emptyOrAbsent)
+        ) {
+            return Plan(reply = root.text("reply"), webSearch = webSearch, webFetch = webFetch)
+        }
         val reply = root.textOrNull("reply") ?: throw IllegalArgumentException("MODEL_FORMAT")
         if (root["tasks"] !is JsonArray || root["memory"] !is JsonArray || root["todos"] !is JsonArray) throw IllegalArgumentException("MODEL_FORMAT")
         if (listOf("tasks", "memory", "todos").any { key -> (root[key] as JsonArray).any { it !is JsonObject } }) throw IllegalArgumentException("MODEL_FORMAT")
@@ -58,7 +71,7 @@ internal object ChatPlanCodec {
             if (title.isEmpty() || schedule.isEmpty() || domain !in DOMAINS) { issues += "定时任务未创建：字段或领域不合法。"; null }
             else ScheduleSpec(title, schedule, prompt, domain)
         }
-        return Plan(reply, tasks, memories, todos, issues, schedules)
+        return Plan(reply, tasks, memories, todos, issues, schedules, webSearch, webFetch)
     }
 
     fun validMemoryPath(path: String): Boolean = path == "profile.md" ||
