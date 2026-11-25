@@ -66,6 +66,13 @@ class DesktopWorkbenchTest : InstrumentationTestCase() {
             val fakeSummary = "D 盘根目录一级文件夹：SecretNuclearCodes、FakeFolder999、MadeUpDir"
             assertTrue(MemoryIntent.groundedInTaskResult(userMsg, taskResult, realSummary))
             assertFalse(MemoryIntent.groundedInTaskResult(userMsg, taskResult, fakeSummary))
+            // Short explicit confirmation ("写入" or "好的" after assistant offered to write) must save directly without re-asking.
+            val offerReply = "你之前说要把 D 盘内容记到记忆资料里，需要我现在把这份列表写进去吗？"
+            assertTrue(MemoryIntent.requested("写入"))
+            assertTrue(MemoryIntent.groundedInTaskResult("写入", taskResult, realSummary, offerReply))
+            assertTrue(MemoryIntent.groundedInTaskResult("好的", taskResult, realSummary, offerReply))
+            assertFalse(MemoryIntent.groundedInTaskResult("好的", taskResult, realSummary, "今天天气不错"))
+            assertFalse(MemoryIntent.groundedInTaskResult("不要写入", taskResult, realSummary, offerReply))
         } finally {
             runtime.close()
             real.deleteSharedPreferences("$prefix-local_model")

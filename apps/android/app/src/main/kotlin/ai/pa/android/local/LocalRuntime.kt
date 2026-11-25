@@ -325,7 +325,7 @@ class LocalRuntime(context: Context, val store: LocalStore, val settings: ModelS
         val combined = (recentCompleted + recentFive).filter { seenIds.add(it.text("id")) }
         val lastCompletedId = recentCompleted.firstOrNull()?.text("id")
         val qLower = query.lowercase()
-        val wantsDetails = Regex("任务|结果|刚才|上面|目录|文件|盘|存|记到|记入|记住|记忆|资料|总结|读取|查看|内容").containsMatchIn(query)
+        val wantsDetails = Regex("任务|结果|刚才|上面|目录|文件|盘|存|写入|写进|记到|记入|记住|记忆|资料|总结|读取|查看|内容|好的|可以|需要|确认|写吧|存吧").containsMatchIn(query)
         return buildString {
             combined.forEach { t ->
                 val title = t.text("title").take(80)
@@ -641,14 +641,16 @@ class LocalRuntime(context: Context, val store: LocalStore, val settings: ModelS
                     receipts += "资料已包含这条内容，无需重复追加：${memory.path}。"
                     continue
                 }
-                val taskEvidence = if (MemoryIntent.requested(userMessage)) {
+                val lastPriorReply = priorReplies.lastOrNull()
+                val memoryAuthorized = MemoryIntent.requestedWithContext(userMessage, lastPriorReply)
+                val taskEvidence = if (memoryAuthorized) {
                     store.snapshot().objects("tasks")
                         .filter { it.text("status") == "completed" && it.text("result").isNotBlank() }
                         .takeLast(3)
                         .joinToString("\n") { it.text("result").take(2500) }
                 } else ""
                 val explicitAllowed = ExecutionPolicy.explicitMemory(authority.evidence, delta) ||
-                    (taskEvidence.isNotBlank() && MemoryIntent.groundedInTaskResult(userMessage, taskEvidence, delta))
+                    (taskEvidence.isNotBlank() && MemoryIntent.groundedInTaskResult(userMessage, taskEvidence, delta, lastPriorReply))
                 if(explicitAllowed) {
                     val id = store.applyExplicitMemory(memory.path, delta, revision, source, "$operation:memory:$index", memory.category)
                     val saved = store.snapshot().objects("proposals").first { it.text("id") == id }

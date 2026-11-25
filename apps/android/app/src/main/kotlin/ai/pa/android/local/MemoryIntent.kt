@@ -2,7 +2,9 @@ package ai.pa.android.local
 
 /** Bounded references use only recent USER text, never assistant claims or task output. */
 internal object MemoryIntent {
-    private val request = Regex("记住|记下|记一下|记录|保存|(?:计入|记入|记到|存入|存到|写入|写进).{0,6}(?:记忆|资料)|remember", RegexOption.IGNORE_CASE)
+    private val request = Regex("记住|记下|记一下|记录|保存|写入|写进|写进去|存进去|记进去|存下来|记下来|(?:计入|记入|记到|存入|存到|写入|写进).{0,6}(?:记忆|资料)|remember", RegexOption.IGNORE_CASE)
+    private val shortAffirmation = Regex("^(?:好|好的|好吧|嗯|嗯嗯|行|可以|要|需要|确认|是的|对|写|写吧|存|存吧|记|记吧|直接写|直接写入|直接保存|直接存|写入吧|写进去吧|保存吧)[。！!~～]*$")
+    private val assistantMemoryOffer = Regex("(?:写入|写进|记入|记到|存入|存到|保存|记录).{0,16}(?:记忆|资料|列表|内容|信息|进去).{0,6}(?:吗|？|\\?)|需要.*(?:写入|写进|保存|记入|记录)")
     private val veto = Regex("不要|别记|先别|不必|不用|别保存|别记录|猜测|假设|例如|举例|测试数据|他说|她说|小说|故事|台词|引用|如果")
     private val reference = Regex("^(?:(?:请|帮我|麻烦|你|把|将|再|也)*)?(?:(?:这(?:个|条|些)?|刚才(?:的)?|上面(?:的)?)?(?:记住|记下|记一下|记录(?:下|一下)?|保存(?:下|一下)?)(?:(?:这(?:个|条|些)?|刚才(?:的)?|上面(?:的)?)|(?:到|进|入|在)?(?:个人)?资料)?|(?:计入|记入|存入)(?:个人)?资料)$")
     private val todoReminderSignal = Regex("提醒|待办|todo|remind", RegexOption.IGNORE_CASE)
@@ -10,6 +12,17 @@ internal object MemoryIntent {
     data class Authority(val evidence: String, val antecedent: String? = null)
 
     fun requested(message: String): Boolean = request.containsMatchIn(message) && !veto.containsMatchIn(message)
+
+    /** True when user explicitly asks to write/save, OR sends a short affirmative ("写入"/"好的"/"可以") right after the assistant offered to write to memory. */
+    fun requestedWithContext(message: String, priorReply: String?): Boolean {
+        if (veto.containsMatchIn(message)) return false
+        if (requested(message)) return true
+        val clean = message.trim()
+        return clean.length <= 12 &&
+            shortAffirmation.matches(clean) &&
+            !priorReply.isNullOrBlank() &&
+            assistantMemoryOffer.containsMatchIn(priorReply)
+    }
 
     /** True when words like "记住/记录" are clearly requesting a reminder/todo (e.g. "记住等一下提醒我"), not a personal fact memory. */
     fun isPureTodoOrReminderRequest(message: String): Boolean =
@@ -72,8 +85,8 @@ internal object MemoryIntent {
     }
 
     /** Explicit user request to save completed task results into memory: verify content is grounded in real task output. */
-    fun groundedInTaskResult(userMessage: String, taskEvidence: String, content: String): Boolean {
-        if (!requested(userMessage) || groundingVeto.containsMatchIn(userMessage) || taskEvidence.isBlank()) return false
+    fun groundedInTaskResult(userMessage: String, taskEvidence: String, content: String, priorReply: String? = null): Boolean {
+        if (!requestedWithContext(userMessage, priorReply) || groundingVeto.containsMatchIn(userMessage) || taskEvidence.isBlank()) return false
         val corpus = (userMessage + "\n" + taskEvidence).lowercase()
         val corpusCompact = corpus.replace(Regex("[\\s\\p{P}]"), "")
         val lines = content.lines().map { it.trim() }.filter { it.isNotBlank() && !it.startsWith("#") }
@@ -84,6 +97,6 @@ internal object MemoryIntent {
         }.distinct()
         if (tokens.isEmpty()) return false
         val matched = tokens.count { tok -> tok in corpus || tok.replace(Regex("[\\s\\p{P}]"), "") in corpusCompact }
-        return matched >= 2 && matched * 100 / tokens.size >= 60
+        return matched >= 2 && matched * 100 / tokens.size >= 50
     }
 }
