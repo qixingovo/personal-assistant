@@ -513,44 +513,47 @@ def run_dsh_coding_task(
 
     on_event('tool_start', {'tool': 'dsh_headless', 'arguments': f'cwd={dsh_workspace.name} sub={task_rel_dir}'})
     start = time.monotonic()
-    proc = subprocess.Popen(
-        full_cmd,
-        cwd=str(dsh_workspace),
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding='utf-8',
-        errors='replace',
-        env={**os.environ, 'PYTHONUTF8': '1'},
-    )
-    assert proc.stdin is not None
-    try:
-        proc.stdin.write(full_prompt)
-        proc.stdin.close()
-    except OSError:
-        pass
+    stdout_file = outputs / 'dsh_stdout.log'
+    stderr_file = outputs / 'dsh_stderr.log'
+    with stdout_file.open('w', encoding='utf-8', newline='\n') as out_f, stderr_file.open('w', encoding='utf-8', newline='\n') as err_f:
+        proc = subprocess.Popen(
+            full_cmd,
+            cwd=str(dsh_workspace),
+            stdin=subprocess.PIPE,
+            stdout=out_f,
+            stderr=err_f,
+            text=True,
+            encoding='utf-8',
+            errors='replace',
+            env={**os.environ, 'PYTHONUTF8': '1'},
+        )
+        assert proc.stdin is not None
+        try:
+            proc.stdin.write(full_prompt)
+            proc.stdin.close()
+        except OSError:
+            pass
 
-    deadline = start + timeout_seconds
-    while proc.poll() is None:
-        if is_cancelled():
-            proc.terminate()
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-            raise RuntimeError('用户已停止任务')
-        if time.monotonic() > deadline:
-            proc.terminate()
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-            raise RuntimeError(f'本机 dsh 执行超时（超过 {timeout_seconds} 秒）')
-        time.sleep(0.25)
+        deadline = start + timeout_seconds
+        while proc.poll() is None:
+            if is_cancelled():
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                raise RuntimeError('用户已停止任务')
+            if time.monotonic() > deadline:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                raise RuntimeError(f'本机 dsh 执行超时（超过 {timeout_seconds} 秒）')
+            time.sleep(0.25)
 
-    stdout_text = (proc.stdout.read() if proc.stdout else '').strip()
-    stderr_text = (proc.stderr.read() if proc.stderr else '').strip()
+    stdout_text = stdout_file.read_text(encoding='utf-8', errors='replace').strip() if stdout_file.is_file() else ''
+    stderr_text = stderr_file.read_text(encoding='utf-8', errors='replace').strip() if stderr_file.is_file() else ''
     elapsed = time.monotonic() - start
     exit_code = proc.returncode
 
