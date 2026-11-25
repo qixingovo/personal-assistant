@@ -481,6 +481,7 @@ def run_dsh_coding_task(
         *cmd_prefix,
         '--profile', 'headless',
         '--json',
+        '--approval-policy', 'never',
     ]
     if existing_session_id:
         full_cmd += ['--session-id', existing_session_id]
