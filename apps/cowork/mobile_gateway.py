@@ -45,11 +45,13 @@ async def proxy(path: str, request: Request):
             return JSONResponse({'error': '手机连接入口仅供本机和局域网使用'}, status_code=403)
     except ValueError:
         return JSONResponse({'error': '请使用电脑的局域网 IP 地址'}, status_code=403)
-    expected = 'Bearer ' + mobile_token()
-    if not hmac.compare_digest(request.headers.get('authorization', '').encode(), expected.encode()):
-        return JSONResponse({'error': '请检查手机设置中的电脑连接令牌'}, status_code=401)
     import re
-    if not re.fullmatch(r'(health|state|chat(?:/(?:cancel|reconcile))?|tasks(?:/[a-z0-9-]+(?:/(?:run|cancel|reconcile|file))?)?|library(?:/file)?)', path):
+    is_pair_claim = (request.method == 'POST' and path == 'pair/claim')
+    if not is_pair_claim:
+        expected = 'Bearer ' + mobile_token()
+        if not hmac.compare_digest(request.headers.get('authorization', '').encode(), expected.encode()):
+            return JSONResponse({'error': '请检查手机设置中的电脑连接令牌'}, status_code=401)
+    if not re.fullmatch(r'(health|state|pair/claim|chat(?:/(?:cancel|reconcile))?|tasks(?:/[a-z0-9-]+(?:/(?:run|cancel|reconcile|file))?)?|library(?:/file)?)', path):
         return JSONResponse({'error': '手机入口不支持此路径'}, status_code=403)
     if request.headers.get('origin') or request.headers.get('sec-fetch-site') == 'cross-site':
         return JSONResponse({'error': '此入口供原生安卓客户端连接'}, status_code=403)

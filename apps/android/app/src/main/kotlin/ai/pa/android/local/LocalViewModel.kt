@@ -46,9 +46,29 @@ internal class LocalViewModel @JvmOverloads constructor(app: Application, val ru
     val settings get() = runtime.settings
     val computer = ComputerBridge(app)
     var computerAddress by mutableStateOf(computer.address); private set
+    var computerStatus by mutableStateOf(""); private set
+    var codingArtifacts by mutableStateOf<Map<String, CodingArtifacts>>(emptyMap()); private set
+
     fun saveComputer(address: String, token: String, clear: Boolean) = action {
         computer.save(address, token, clear)
-        withContext(Dispatchers.Main) { computerAddress = computer.address }
+        withContext(Dispatchers.Main) {
+            computerAddress = computer.address
+            computerStatus = "已保存电脑连接配置，可点击「测试连接」核验。"
+        }
+    }
+    fun pairComputer(address: String, code: String, onPaired: () -> Unit = {}) = action {
+        val info = computer.pairWithCode(address, code)
+        withContext(Dispatchers.Main) {
+            computerAddress = computer.address
+            computerStatus = "配对成功：${info.host}（执行器：${info.codingRunner}）"
+            onPaired()
+        }
+    }
+    fun checkComputerHealth() = action {
+        val info = computer.healthCheck()
+        withContext(Dispatchers.Main) {
+            computerStatus = "连接正常：${info.host} · 执行器 ${info.codingRunner}"
+        }
     }
     fun dispatchComputer(id: String) = action {
         val task = store.snapshot().rows("tasks").first { it.str("id") == id }
@@ -57,7 +77,12 @@ internal class LocalViewModel @JvmOverloads constructor(app: Application, val ru
         store.appendTaskEvent(id, "state", "电脑任务已提交：$remote")
     }
     fun fetchComputer(id: String) = action {
-        val remote = computer.read(id)["task"] as? JsonObject ?: error("电脑任务响应格式错误")
+        val detail = computer.read(id)
+        val remote = detail["task"] as? JsonObject ?: error("电脑任务响应格式错误")
+        val artifacts = ComputerBridge.parseArtifacts(detail)
+        if (artifacts != null) {
+            withContext(Dispatchers.Main) { codingArtifacts = codingArtifacts + (id to artifacts) }
+        }
         val status = remote.str("status")
         when(status) {
             "completed" -> store.updateTask(id, "completed", result = remote.str("final"), error = "")

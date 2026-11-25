@@ -294,17 +294,21 @@ class Workbench:
             if t['status'] in ('draft', 'queued'):
                 self.update(task_id, status='cancelled')
             elif t['status'] in ('running', 'cancelling', 'needs_review'):
-                # Keep a running slot until CowAgent reaches a checkpoint.
+                # Keep a running slot until executor reaches a checkpoint.
                 self.update(task_id, status='cancelling')
-                try:
-                    self.cow.post('/cancel', {'session_id': t['session_id'], 'request_id': t['request_id'] or '', 'agent_id': t['agent_id']})
-                    if t['status'] == 'needs_review':
-                        self.update(task_id, status='needs_review', error='已请求取消，但尚无终止回执；保持占位，请到原版核对。')
-                except Exception:
-                    self.update(task_id, status='needs_review', error='取消结果待确认，请在 CowAgent 原版核对。')
+                if not self.use_local_coding(t):
+                    try:
+                        self.cow.post('/cancel', {'session_id': t['session_id'], 'request_id': t['request_id'] or '', 'agent_id': t['agent_id']})
+                        if t['status'] == 'needs_review':
+                            self.update(task_id, status='needs_review', error='已请求取消，但尚无终止回执；保持占位，请到原版核对。')
+                    except Exception:
+                        self.update(task_id, status='needs_review', error='取消结果待确认，请在 CowAgent 原版核对。')
             self.event(task_id, 'state', content='收到停止请求；已产生的文件和外部操作保留')
         self.wake.set()
         return self.get(task_id)
+
+    def use_local_coding(self, task):
+        return task['kind'] == 'coding' and os.environ.get('COWORK_CODING_RUNNER', 'local').lower() == 'local'
 
     def reconcile(self, task_id, confirmed=False):
         with self.lock:
@@ -414,6 +418,23 @@ class Workbench:
                     self.update(task_id, **values)
         try:
             t = self.get(task_id)
+            if self.use_local_coding(t):
+                from coding_runner import run_local_coding_task
+                worker_dir = self.data / 'workers' / task_id
+                llm_override = getattr(self, 'coding_llm_call', None)
+                outcome = run_local_coding_task(
+                    task_id=task_id,
+                    title=t['title'],
+                    prompt=t['message'],
+                    worker_dir=worker_dir,
+                    on_event=lambda kind, payload: self.event(task_id, kind, **payload),
+                    is_cancelled=lambda: self.stopping.is_set() or self.get(task_id)['status'] == 'cancelling' or self.get(task_id)['run_token'] != generation,
+                    llm_call=llm_override,
+                )
+                state = 'cancelled' if self.get(task_id)['status'] == 'cancelling' else 'completed'
+                self.event(task_id, 'reply', content=outcome.summary)
+                finish(status=state, final=outcome.summary)
+                return
             self.event(task_id, 'state', content='正在连接主助理' if t['kind'] == 'chat' else '正在准备独立执行上下文')
             self.prepare(t)
             current = self.get(task_id)
@@ -506,7 +527,29 @@ class Workbench:
         files = list_files(self.data / 'workers' / task_id / 'outputs')
         for f in files:
             f['path'] = 'outputs/' + f['path']
-        return {'task': t, 'events': list(reversed(events)), 'files': files}
+        artifacts = self.read_coding_artifacts(task_id)
+        return {'task': t, 'events': list(reversed(events)), 'files': files, 'artifacts': artifacts}
+
+    def read_coding_artifacts(self, task_id):
+        outputs = self.data / 'workers' / task_id / 'outputs'
+        meta_path = outputs / 'artifacts.json'
+        if not meta_path.is_file():
+            return None
+        try:
+            meta = json.loads(meta_path.read_text(encoding='utf-8'))
+        except Exception:
+            meta = {}
+        diff_path = outputs / 'changes.diff'
+        log_path = outputs / 'test.log'
+        diff_text = diff_path.read_text(encoding='utf-8', errors='replace')[:80_000] if diff_path.is_file() else ''
+        test_log = log_path.read_text(encoding='utf-8', errors='replace')[:40_000] if log_path.is_file() else ''
+        return {
+            'workspace': meta.get('workspace', f'workers/{task_id}/workspace'),
+            'changed_files': meta.get('changed_files', []),
+            'tests_passed': meta.get('tests_passed'),
+            'diff': diff_text.strip(),
+            'test_log': test_log.strip(),
+        }
 
     def file_path(self, task_id, rel):
         self.get(task_id)
@@ -558,6 +601,10 @@ class SaveFile(BaseModel):
     path: str
     content: str = Field(max_length=MAX_TEXT)
     revision: str | None = None
+
+
+class PairClaim(BaseModel):
+    code: str = Field(min_length=6, max_length=12)
 
 
 def make_app(service=None, lan=False, token=None):
@@ -617,22 +664,73 @@ def make_app(service=None, lan=False, token=None):
     def connect_page():
         return FileResponse(APP_ROOT / 'static' / 'connect.html')
 
-    @app.get('/api/connection')
-    def connection():
-        # Only loopback workbench exposes pairing information. The LAN gateway
-        # deliberately blocks this endpoint and never forwards its own token.
-        from mobile_gateway import mobile_token
+    pair_lock = threading.Lock()
+    pair_state = {'code': '', 'expires_at': 0.0, 'attempts': 0}
+
+    def lan_addresses():
         import socket
         ips = set()
         for entry in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
             ip = entry[4][0]
             if ipaddress.ip_address(ip).is_private and not ip.startswith('127.'):
                 ips.add(ip)
-        return JSONResponse({'token': mobile_token(), 'addresses': ['http://' + ip + ':9901' for ip in sorted(ips)], 'note': '选择电脑当前 Wi-Fi 对应地址；仅同一局域网。'}, headers={'Cache-Control': 'no-store'})
+        return ['http://' + ip + ':9901' for ip in sorted(ips)]
+
+    @app.get('/api/connection')
+    def connection():
+        # Only loopback workbench exposes pairing information. The LAN gateway
+        # deliberately blocks this endpoint and never forwards its own token.
+        from mobile_gateway import mobile_token
+        return JSONResponse({'token': mobile_token(), 'addresses': lan_addresses(), 'note': '选择电脑当前 Wi-Fi 对应地址；仅同一局域网。'}, headers={'Cache-Control': 'no-store'})
+
+    @app.post('/api/pair/start')
+    def pair_start():
+        import secrets
+        code = f'{secrets.randbelow(1_000_000):06d}'
+        with pair_lock:
+            pair_state['code'] = code
+            pair_state['expires_at'] = time.monotonic() + 300.0
+            pair_state['attempts'] = 0
+        return JSONResponse({'code': code, 'expires_in': 300, 'addresses': lan_addresses()}, headers={'Cache-Control': 'no-store'})
+
+    @app.post('/api/pair/claim')
+    def pair_claim(body: PairClaim):
+        import socket
+        from mobile_gateway import mobile_token
+        candidate = body.code.strip()
+        with pair_lock:
+            active_code = pair_state['code']
+            if not active_code or time.monotonic() > pair_state['expires_at']:
+                pair_state['code'] = ''
+                raise HTTPException(401, '配对码不存在或已过期，请在电脑端重新生成')
+            if pair_state['attempts'] >= 5:
+                pair_state['code'] = ''
+                raise HTTPException(429, '配对码尝试次数过多已失效，请在电脑端重新生成')
+            if not hmac.compare_digest(candidate.encode(), active_code.encode()):
+                pair_state['attempts'] += 1
+                raise HTTPException(401, '配对码错误')
+            pair_state['code'] = ''
+            pair_state['expires_at'] = 0.0
+            pair_state['attempts'] = 0
+        return JSONResponse(
+            {
+                'token': mobile_token(),
+                'host': socket.gethostname(),
+                'coding_runner': os.environ.get('COWORK_CODING_RUNNER', 'local'),
+            },
+            headers={'Cache-Control': 'no-store'},
+        )
 
     @app.get('/api/health')
     def health():
-        return {'status': 'ok', 'execution': 'cowagent', 'isolation': 'per-task agent; not OS sandbox'}
+        import socket
+        return {
+            'status': 'ok',
+            'host': socket.gethostname(),
+            'execution': 'local-coding+cowagent',
+            'coding_runner': os.environ.get('COWORK_CODING_RUNNER', 'local'),
+            'isolation': 'per-task git workspace; not OS sandbox',
+        }
 
     @app.get('/api/chat')
     def chat(request: Request):

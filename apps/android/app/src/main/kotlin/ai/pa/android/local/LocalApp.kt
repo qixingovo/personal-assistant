@@ -1328,21 +1328,91 @@ internal fun Work(
                 }
                 if(showTaskHistory) items(taskDisplayEvents(task)) { Bubble(it) }
                 if(task.str("kind") == "coding") item {
+                    val taskId = task.str("id")
+                    val art = m.codingArtifacts[taskId]
+                    var showDiff by remember(taskId) { mutableStateOf(false) }
+                    var showTestLog by remember(taskId) { mutableStateOf(false) }
                     Surface(
                         color = TodayPalette.Warning.container,
                         shape = RoundedCornerShape(14.dp),
                         border = BorderStroke(1.dp, TodayPalette.Warning.border),
                         modifier = Modifier.fillMaxWidth(),
                     ) {
-                        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Text("此任务默认留在手机等待。可选连接电脑后，由你确认发送；日常对话不依赖此连接。", style = MaterialTheme.typography.bodySmall, color = TodayPalette.Warning.text)
+                        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text("电脑编程工作台（隔离工作区）", style = MaterialTheme.typography.titleSmall, color = TodayPalette.Ink)
+                            Text("此任务默认留在手机等待。连接电脑后由你确认发送；断线后先核对原状态，不盲目重发。", style = MaterialTheme.typography.bodySmall, color = TodayPalette.Warning.text)
                             if(m.computerAddress.isBlank()) {
-                                Text("需要时在模型设置底部填写可选电脑连接。", style = MaterialTheme.typography.bodySmall, color = TodayPalette.InkSecondary)
+                                Text("请到「设置 → 模型服务」底部用 6 位配对码一键连接电脑。", style = MaterialTheme.typography.bodySmall, color = TodayPalette.InkSecondary)
                             } else {
-                                TextButton(onClick = { m.dispatchComputer(task.str("id")) }, enabled = !m.busy) { Text("确认发送到电脑执行") }
-                                if(m.computer.mapped(task.str("id"))) Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    TextButton(onClick = { m.fetchComputer(task.str("id")) }, enabled = !m.busy) { Text("读取电脑结果") }
-                                    TextButton(onClick = { m.cancelComputer(task.str("id")) }, enabled = !m.busy) { Text("请求电脑停止") }
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    TextButton(onClick = { m.dispatchComputer(taskId) }, enabled = !m.busy) { Text("确认发送到电脑") }
+                                    if(m.computer.mapped(taskId)) {
+                                        TextButton(onClick = { m.fetchComputer(taskId) }, enabled = !m.busy) { Text("读取状态与产物") }
+                                        TextButton(onClick = { m.cancelComputer(taskId) }, enabled = !m.busy) { Text("请求停止") }
+                                    }
+                                }
+                            }
+                            if (art != null) {
+                                HorizontalDivider()
+                                val testBadge = when (art.testsPassed) {
+                                    true -> "测试通过"
+                                    false -> "测试未通过"
+                                    null -> "未运行测试"
+                                }
+                                Text(
+                                    "$testBadge · 变更文件 ${art.changedFiles.size} 个" + (if (art.workspace.isNotBlank()) " · ${art.workspace}" else ""),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = if (art.testsPassed == true) TodayPalette.Primary else TodayPalette.Ink,
+                                )
+                                if (art.changedFiles.isNotEmpty()) {
+                                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        art.changedFiles.take(12).forEach { f ->
+                                            Text(
+                                                "${f.status}  ${f.path} (${f.size} B)",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
+                                                color = TodayPalette.InkSecondary,
+                                            )
+                                        }
+                                    }
+                                }
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    if (art.diff.isNotBlank()) {
+                                        OutlinedButton(onClick = { showDiff = !showDiff }) {
+                                            Text(if (showDiff) "收起代码差异" else "查看代码差异 (Diff)")
+                                        }
+                                    }
+                                    if (art.testLog.isNotBlank()) {
+                                        OutlinedButton(onClick = { showTestLog = !showTestLog }) {
+                                            Text(if (showTestLog) "收起测试日志" else "查看测试日志")
+                                        }
+                                    }
+                                }
+                                if (showDiff && art.diff.isNotBlank()) {
+                                    Surface(color = TodayPalette.CardPure, shape = RoundedCornerShape(10.dp), border = BorderStroke(1.dp, TodayPalette.BorderSubtle)) {
+                                        SelectionContainer {
+                                            Text(
+                                                art.diff.take(8000),
+                                                modifier = Modifier.padding(10.dp),
+                                                style = MaterialTheme.typography.bodySmall,
+                                                fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
+                                                color = TodayPalette.Ink,
+                                            )
+                                        }
+                                    }
+                                }
+                                if (showTestLog && art.testLog.isNotBlank()) {
+                                    Surface(color = TodayPalette.CardPure, shape = RoundedCornerShape(10.dp), border = BorderStroke(1.dp, TodayPalette.BorderSubtle)) {
+                                        SelectionContainer {
+                                            Text(
+                                                art.testLog.take(8000),
+                                                modifier = Modifier.padding(10.dp),
+                                                style = MaterialTheme.typography.bodySmall,
+                                                fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
+                                                color = TodayPalette.Ink,
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1705,7 +1775,7 @@ private fun Settings(m: LocalViewModel, dismiss: () -> Unit) {
     var name by rememberSaveable { mutableStateOf(m.modelName.ifBlank { "deepseek-chat" }) }
     var visionName by rememberSaveable { mutableStateOf(m.visionModelName) }
     var key by remember { mutableStateOf("") }; var clear by remember { mutableStateOf(false) }
-    var pc by rememberSaveable { mutableStateOf(m.computerAddress) }; var pcToken by remember { mutableStateOf("") }; var pcClear by remember { mutableStateOf(false) }
+    var pc by rememberSaveable { mutableStateOf(m.computerAddress) }; var pcPairCode by remember { mutableStateOf("") }; var pcToken by remember { mutableStateOf("") }; var pcClear by remember { mutableStateOf(false) }
     AlertDialog(onDismissRequest = { key = ""; dismiss() }, title = { Text("云端模型设置") }, text = {
         Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Text("不用填写电脑服务器。资料、待办和记忆在手机；模型服务负责联网推理。")
@@ -1733,12 +1803,26 @@ private fun Settings(m: LocalViewModel, dismiss: () -> Unit) {
             if(m.modelDiagnostic.isNotBlank()) SelectionContainer { Text(m.modelDiagnostic, style = MaterialTheme.typography.bodySmall) }
             Text("诊断结果仅保留在本次应用内存中，不写入聊天、任务或日志。", style = MaterialTheme.typography.labelSmall, color = TodayPalette.Muted)
             HorizontalDivider()
-            Text("可选：电脑执行端", fontWeight = FontWeight.SemiBold)
-            Text("只用于编程和电脑文件任务。留空不影响本地资料、待办、对话及云端分工。", style = MaterialTheme.typography.bodySmall)
-            OutlinedTextField(pc, { pc = it }, label = { Text("电脑地址（可留空）") }, singleLine = true)
-            OutlinedTextField(pcToken, { pcToken = it }, label = { Text("电脑连接令牌，非模型 Key") }, visualTransformation = PasswordVisualTransformation())
+            Text("可选：Windows 电脑工作台（R6）", fontWeight = FontWeight.SemiBold)
+            Text("仅用于编程和电脑文件任务；日常对话、资料、待办与云备份完全不依赖电脑。", style = MaterialTheme.typography.bodySmall)
+            OutlinedTextField(pc, { pc = it }, label = { Text("电脑局域网地址（如 http://192.168.1.x:9901）") }, singleLine = true)
+            OutlinedTextField(pcPairCode, { pcPairCode = it.filter(Char::isDigit).take(6) }, label = { Text("6 位一次性配对码（推荐，电脑启动时显示）") }, singleLine = true)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                TextButton(
+                    onClick = { m.pairComputer(pc, pcPairCode) { pcPairCode = "" } },
+                    enabled = pc.isNotBlank() && pcPairCode.length == 6 && !m.busy,
+                ) { Text("一键配对") }
+                TextButton(
+                    onClick = { m.checkComputerHealth() },
+                    enabled = m.computerAddress.isNotBlank() && !m.busy,
+                ) { Text("测试连接") }
+            }
+            if (m.computerStatus.isNotBlank()) {
+                Text(m.computerStatus, style = MaterialTheme.typography.bodySmall, color = TodayPalette.Primary)
+            }
+            OutlinedTextField(pcToken, { pcToken = it }, label = { Text("或手动填写电脑连接令牌（可选）") }, visualTransformation = PasswordVisualTransformation())
             Row { Checkbox(pcClear, { pcClear = it }); Text("清除旧电脑令牌", Modifier.padding(top = 12.dp)) }
-            TextButton(onClick = { m.saveComputer(pc, pcToken, pcClear); pcToken = "" }, enabled = pc.isNotBlank() && !m.busy) { Text("单独保存电脑连接") }
+            TextButton(onClick = { m.saveComputer(pc, pcToken, pcClear); pcToken = "" }, enabled = pc.isNotBlank() && !m.busy) { Text("手动保存电脑连接") }
         }
     }, confirmButton = { TextButton(onClick = { m.saveModel(endpoint, name, key, clear, visionName) { key = ""; dismiss() } }, enabled = !m.busy && !m.diagnosing) { Text("保存设置") } }, dismissButton = { TextButton(onClick = { key = ""; dismiss() }) { Text("返回") } })
 }
