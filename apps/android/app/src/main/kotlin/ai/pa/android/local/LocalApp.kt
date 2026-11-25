@@ -1,5 +1,7 @@
 package ai.pa.android.local
 
+import android.Manifest
+import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
@@ -65,6 +67,7 @@ internal fun LocalApp(
 ) {
     var settings by rememberSaveable { mutableStateOf(false) }
     var settingsHome by rememberSaveable { mutableStateOf(false) }
+    var connectorsHub by rememberSaveable { mutableStateOf(false) }
     var newItem by rememberSaveable { mutableStateOf("") }
     var discard by remember { mutableStateOf<(() -> Unit)?>(null) }
     var searching by rememberSaveable { mutableStateOf(false) }
@@ -76,6 +79,7 @@ internal fun LocalApp(
     LaunchedEffect(navTarget) {
         if (navTarget != null) {
             settingsHome = false
+            connectorsHub = false
             searching = false
             m.tab = navTarget.tab
             if (navTarget.tab == 2) {
@@ -241,11 +245,27 @@ internal fun LocalApp(
         val asset = viewingAttachment
         if(uri != null && asset != null) m.exportAttachment(asset, uri)
     }
+    val calendarPermissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+        m.refreshConnectors()
+    }
+    val activityPermissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
+        m.refreshConnectors()
+    }
+    val healthPermissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+        m.refreshConnectors()
+    }
+    val importXiaomiHealthLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) m.importXiaomiHealthUri(uri)
+    }
+    LaunchedEffect(m.tab) {
+        if (m.tab == 1) m.refreshConnectors()
+    }
     MaterialTheme(typography = readingTypography, colorScheme = todayColorScheme) {
         Box(Modifier.fillMaxSize().background(TodayPalette.pageBrush)) {
         Scaffold(modifier = Modifier.fillMaxSize().imePadding(), containerColor = Color.Transparent,
             topBar = { Box(Modifier.statusBarsPadding()) {
                 when {
+                    connectorsHub -> Unit
                     !settingsHome && m.tab in setOf(3, 4) -> Unit // These pages own their titles; keep only the status-bar inset.
                     !settingsHome && m.tab == 1 -> PageTitleHeader("Today", "编辑早晚报", "adjust", { briefingEditor = true })
                     !settingsHome && m.tab == 2 && m.selectedTask != null -> TaskReaderHeader { m.selectedTask = null }
@@ -257,17 +277,17 @@ internal fun LocalApp(
                     }
                     else -> TodayHeader(
                         status = if(settingsHome) "设置" else if(m.tab == 0) label(m.data.str("chatStatus", "idle")) else "记忆在手机 · 电脑可选",
-                        onSettings = { settingsHome = !settingsHome },
+                        onSettings = { connectorsHub = false; settingsHome = !settingsHome },
                         onSearch = if(!settingsHome) ({ searching = true }) else null,
                     )
                 }
             } }, bottomBar = { TodayDock(
                 tab = m.tab,
-                onTab = { i -> val move = { settingsHome = false; if(i == 3 && m.tab == 3) m.openMemoryHub = false; m.tab = i }; if(m.dirty) discard = move else move() },
+                onTab = { i -> val move = { settingsHome = false; connectorsHub = false; if(i == 3 && m.tab == 3) m.openMemoryHub = false; m.tab = i }; if(m.dirty) discard = move else move() },
                 input = m.input, onInput = { m.input = it }, onSend = m::send,
                 composerMode = m.composerMode, onComposerModeChange = m::changeComposerMode,
                 sendEnabled = !m.busy && !m.diagnosing && (m.input.isNotBlank() || m.pendingAttachments.isNotEmpty()) && m.data.str("chatStatus", "idle") !in active,
-                showComposer = !settingsHome && m.tab == 0,
+                showComposer = !settingsHome && !connectorsHub && m.tab == 0,
                 attachments = m.pendingAttachments,
                 onAddAttachments = { attachmentPicker = true },
                 onOpenAttachment = { viewingAttachment = it },
@@ -290,13 +310,40 @@ internal fun LocalApp(
                         }
                     }
                 }
-                if(settingsHome) SettingsHome(m, { settingsHome = false }, { settings = true }, { if(!backupBusy) export.launch("personal-assistant-backup.zip") }, { if(!backupBusy) inspectBackup.launch(arrayOf("application/zip", "application/octet-stream")) }, requestNotificationPermission) else when(m.tab) {
+                if(connectorsHub) ConnectorsHubScreen(
+                    m = m,
+                    back = { connectorsHub = false },
+                    onRequestCalendarPermission = { write ->
+                        val perms = if (write) arrayOf(Manifest.permission.READ_CALENDAR, Manifest.permission.WRITE_CALENDAR) else arrayOf(Manifest.permission.READ_CALENDAR)
+                        calendarPermissionLauncher.launch(perms)
+                    },
+                    onRequestActivityPermission = {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                            activityPermissionLauncher.launch(Manifest.permission.ACTIVITY_RECOGNITION)
+                        } else m.refreshConnectors()
+                    },
+                    onRequestHealthConnectPermission = {
+                        if (Build.VERSION.SDK_INT >= 34) {
+                            healthPermissionLauncher.launch(arrayOf(
+                                "android.permission.health.READ_STEPS",
+                                "android.permission.health.READ_SLEEP",
+                                "android.permission.health.READ_HEART_RATE",
+                                "android.permission.health.READ_EXERCISE",
+                            ))
+                        } else {
+                            XiaomiHealthConnector.openHealthConnectSettings(context)
+                        }
+                    },
+                    onImportXiaomiHealthFile = {
+                        importXiaomiHealthLauncher.launch(arrayOf("text/csv", "text/comma-separated-values", "application/json", "text/plain", "*/*"))
+                    },
+                ) else if(settingsHome) SettingsHome(m, { settingsHome = false }, { settings = true }, { if(!backupBusy) export.launch("personal-assistant-backup.zip") }, { if(!backupBusy) inspectBackup.launch(arrayOf("application/zip", "application/octet-stream")) }, requestNotificationPermission, { connectorsHub = true }) else when(m.tab) {
                     4 -> DiaryPage(m.store) { m.error = it }
                     0 -> Chat(m, { settings = true }, { m.selectedTask = null; workTab = 1; m.tab = 2 }, chatItems, chatList, chatPositioned || chatItems.isEmpty(),
                         onOpenAttachment = { viewingAttachment = it }, onViewportHeight = { chatViewportHeight = it }) { revealBottomToken++ }
-                    1 -> Today(m, { newItem = "todo" }, { briefingEditor = true }, briefingVersion, requestNotificationPermission)
+                    1 -> Today(m, { newItem = "todo" }, { briefingEditor = true }, briefingVersion, requestNotificationPermission, { connectorsHub = true })
                     2 -> Work(m, workTab, { workTab = it }, requestNotificationPermission)
-                    else -> Library(m, { newItem = "file" }, { export.launch("personal-assistant-backup.zip") }, { if(m.dirty) discard = { m.closeFile() } else m.closeFile() }, { move -> if(m.dirty) discard = move else move() }, { searching = true }, { reviewingPersonalDraft = it }, { m.tab = 0 })
+                    else -> Library(m, { newItem = "file" }, { export.launch("personal-assistant-backup.zip") }, { if(m.dirty) discard = { m.closeFile() } else m.closeFile() }, { move -> if(m.dirty) discard = move else move() }, { searching = true }, { reviewingPersonalDraft = it }, { m.tab = 0 }, { connectorsHub = true })
                 }
             } }
             AnimatedVisibility(
@@ -680,6 +727,7 @@ private fun Today(
     editBriefing: () -> Unit,
     briefingVersion: Int,
     onRequestNotificationPermission: () -> Unit = {},
+    onOpenConnectors: () -> Unit = {},
 ) {
     val allTodos = m.data.rows("todos")
     val orderedTodos = TodoDates.currentTodos(allTodos)
@@ -739,6 +787,11 @@ private fun Today(
     )
     Column(Modifier.fillMaxSize()) {
         LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            if (m.connectorsSnapshot.enabledCount > 0) {
+                item(key = "today_connectors") {
+                    TodayConnectorsCard(m.connectorsSnapshot, onOpenConnectors)
+                }
+            }
             if (!reminderSummary.systemStatus.notificationsEnabled && reminderSummary.blockedCount > 0) {
                 item(key = "notif_warning") {
                     Surface(
@@ -1579,7 +1632,7 @@ internal fun Work(
 }
 
 @Composable
-internal fun Library(m: LocalViewModel, add: () -> Unit, export: () -> Unit, back: () -> Unit, navigate: (() -> Unit) -> Unit, search: () -> Unit, reviewDraft: (String) -> Unit, chat: () -> Unit) {
+internal fun Library(m: LocalViewModel, add: () -> Unit, export: () -> Unit, back: () -> Unit, navigate: (() -> Unit) -> Unit, search: () -> Unit, reviewDraft: (String) -> Unit, chat: () -> Unit, openConnectors: () -> Unit = {}) {
     var deleting by remember { mutableStateOf(false) }
     var duplicatePreview by remember(m.path) { mutableStateOf<Triple<String, String, String>?>(null) }
     duplicatePreview?.let { preview -> AlertDialog(
@@ -1675,7 +1728,7 @@ internal fun Library(m: LocalViewModel, add: () -> Unit, export: () -> Unit, bac
         val heading = when { allFiles -> "全部文件"; folder != null -> if(folder == category?.id) category?.title.orEmpty() else folder.orEmpty().substringAfterLast('/'); else -> "资料" }
         val currentTodoPaths = TodoDates.currentTodos(m.data.rows("todos")).map { it.str("path") }.toSet()
         val currentLibraryDocuments = m.libraryDocuments.filter { !it.path.startsWith("todo/active/") || it.path in currentTodoPaths }
-        LibraryHeader(heading, add, search, { navigate(chat) }, export)
+        LibraryHeader(heading, add, search, { navigate(chat) }, export, openConnectors)
         Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp), verticalAlignment = Alignment.CenterVertically) {
             if(allFiles || folder != null) TextButton(onClick = {
                 if(allFiles) allFiles = false

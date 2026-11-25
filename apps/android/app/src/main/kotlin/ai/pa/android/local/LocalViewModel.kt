@@ -199,6 +199,74 @@ internal class LocalViewModel @JvmOverloads constructor(app: Application, val ru
 
     var toolPermissions by mutableStateOf(ToolPermissionsView()); private set
     var toolAuditRecords by mutableStateOf<List<ToolAuditRecord>>(emptyList()); private set
+    var connectorsSnapshot by mutableStateOf(PhoneConnectorsSnapshot()); private set
+    var connectorMessage by mutableStateOf<String?>(null)
+
+    fun refreshConnectors() {
+        viewModelScope.launch {
+            val snap = withContext(Dispatchers.IO) {
+                runtime.connectors.refresh(store.snapshot().rows("todos"))
+            }
+            connectorsSnapshot = snap
+        }
+    }
+
+    fun setCalendarConnector(enabled: Boolean, writeEnabled: Boolean? = null) {
+        viewModelScope.launch {
+            val snap = withContext(Dispatchers.IO) {
+                runtime.connectors.settings.setCalendar(enabled, writeEnabled)
+                runtime.connectors.refresh(store.snapshot().rows("todos"))
+            }
+            connectorsSnapshot = snap
+            connectorMessage = if (!enabled) "已断开系统日历连接，停止读取日程。" else null
+        }
+    }
+
+    fun setUsageStatsConnector(enabled: Boolean) {
+        viewModelScope.launch {
+            val snap = withContext(Dispatchers.IO) {
+                runtime.connectors.settings.setUsageStats(enabled)
+                runtime.connectors.refresh(store.snapshot().rows("todos"))
+            }
+            connectorsSnapshot = snap
+            connectorMessage = if (!enabled) "已断开应用使用统计，停止本地汇总。" else null
+        }
+    }
+
+    fun setXiaomiHealthConnector(enabled: Boolean) {
+        viewModelScope.launch {
+            val snap = withContext(Dispatchers.IO) {
+                runtime.connectors.settings.setXiaomiHealth(enabled)
+                runtime.connectors.refresh(store.snapshot().rows("todos"))
+            }
+            connectorsSnapshot = snap
+            connectorMessage = if (!enabled) "已断开小米运动健康连接，并已清空导入缓存。" else null
+        }
+    }
+
+    fun writeCalendarEvent(title: String, startMillis: Long, endMillis: Long) = action {
+        val id = SystemCalendarConnector.writeEvent(getApplication(), title, startMillis, endMillis, "由个人助理经用户确认写入")
+        val snap = runtime.connectors.refresh(store.snapshot().rows("todos"))
+        withContext(Dispatchers.Main) {
+            connectorsSnapshot = snap
+            connectorMessage = "已写入系统日历：「$title」（事件 #$id）。"
+        }
+    }
+
+    fun importXiaomiHealthUri(uri: Uri) = action {
+        val app = getApplication<Application>()
+        val name = uri.lastPathSegment?.substringAfterLast('/') ?: "xiaomi-health.csv"
+        val raw = app.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
+            ?: throw IllegalStateException("无法读取所选健康数据文件")
+        val metrics = XiaomiHealthConnector.parseXiaomiHealthExport(name, raw)
+        runtime.connectors.settings.setXiaomiHealth(true)
+        runtime.connectors.settings.saveImportedHealth(metrics)
+        val snap = runtime.connectors.refresh(store.snapshot().rows("todos"))
+        withContext(Dispatchers.Main) {
+            connectorsSnapshot = snap
+            connectorMessage = "已导入小米健康数据（${metrics.date}：步数 ${metrics.steps}、睡眠 ${AppUsageConnector.formatMinutes(metrics.sleepMinutes)}）。"
+        }
+    }
 
     fun setToolPermission(permission: ToolPermission, enabled: Boolean) {
         viewModelScope.launch {

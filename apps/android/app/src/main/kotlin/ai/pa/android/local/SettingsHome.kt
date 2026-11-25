@@ -31,6 +31,7 @@ internal fun SettingsHome(
     export: () -> Unit,
     previewBackup: () -> Unit,
     onRequestNotificationPermission: () -> Unit = {},
+    openConnectors: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val version = runCatching { context.packageManager.getPackageInfo(context.packageName, 0).versionName }.getOrNull().orEmpty()
@@ -86,6 +87,11 @@ internal fun SettingsHome(
             Text("当前模型：${m.modelName.ifBlank { "尚未配置" }}", style = MaterialTheme.typography.bodyMedium, color = TodayPalette.Ink)
             Text("使用你配置的云端服务。额度与费用以服务商账单为准，本应用暂未统计。", style = MaterialTheme.typography.bodySmall, color = TodayPalette.InkSecondary)
             TextButton(onClick = model, contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp)) { Text("配置模型与电脑地址 ›") }
+        }
+        SettingsSection("连接应用（R7）") {
+            Text("已开启 ${m.connectorsSnapshot.enabledCount} / 3 个连接（系统日历 · 应用使用统计 · 小米运动健康）", style = MaterialTheme.typography.bodyMedium, color = TodayPalette.Ink)
+            Text("每项连接默认关闭，独立授权、独立查看读取范围，随时一键断开。", style = MaterialTheme.typography.bodySmall, color = TodayPalette.InkSecondary)
+            TextButton(onClick = openConnectors, contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp)) { Text("管理连接应用 ›") }
         }
         SettingsSection("数据与隐私") {
             TextButton(onClick = export, contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp)) { Text("导出 Markdown 与状态备份 ZIP ›") }
