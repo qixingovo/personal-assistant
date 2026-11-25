@@ -18,16 +18,31 @@ import kotlin.concurrent.thread
 @Suppress("DEPRECATION")
 class WebToolsAndRegistryTest : InstrumentationTestCase() {
     fun testUrlValidationSsrfGuardAndIntentDetection() {
-        // Ordinary chat stays offline-first (no unsolicited web search)
+        // Ordinary chat and local personal-data search stay offline-first (no unsolicited web search)
         assertNull(DeepSeekWebTools.detectPlan("你好，帮我写一首关于春天的短诗"))
         assertNull(DeepSeekWebTools.detectPlan("记住我喜欢吃抹茶蛋糕"))
+        assertNull(DeepSeekWebTools.detectPlan("搜索我的资料里关于奖学金的记录"))
+        assertNull(DeepSeekWebTools.detectPlan("帮我查一下本地待办"))
 
-        // Explicit cues & forceWebSearch trigger Search
+        // Explicit cues, natural "搜索..." phrasing, & forceWebSearch trigger Search
         val p1 = DeepSeekWebTools.detectPlan("帮我上网查一下今天的天气")
         assertTrue(p1 is WebToolPlan.Search)
+        val p1b = DeepSeekWebTools.detectPlan("搜索deepseek的官方文档给我总结重点")
+        assertTrue(p1b is WebToolPlan.Search)
+        assertEquals("deepseek的官方文档给我总结重点", (p1b as WebToolPlan.Search).query)
         val p2 = DeepSeekWebTools.detectPlan("DeepSeek API 定价", forceWebSearch = true)
         assertTrue(p2 is WebToolPlan.Search)
         assertEquals("DeepSeek API 定价", (p2 as WebToolPlan.Search).query)
+
+        // Base URL normalization without /v1 still targets /v1/tools/search
+        val noV1 = okhttp3.HttpUrl.Companion.run { "https://api.deepseek.com".toHttpUrl() }
+        assertEquals("https://api.deepseek.com/v1/tools/search", DeepSeekWebTools.resolveToolUrl(noV1, "tools/search").toString())
+        val withV1 = okhttp3.HttpUrl.Companion.run { "https://api.deepseek.com/v1".toHttpUrl() }
+        assertEquals("https://api.deepseek.com/v1/tools/search", DeepSeekWebTools.resolveToolUrl(withV1, "tools/search").toString())
+
+        // Non-write summary answers must never be stripped into empty/fallback text
+        val summaryReply = "已为你整理 DeepSeek 官方文档重点如下：\n1. 支持联网工具。"
+        assertEquals(summaryReply, ExecutionPolicy.replyContent(summaryReply))
 
         // Public URL triggers Fetch
         val p3 = DeepSeekWebTools.detectPlan("请总结这篇文章 https://docs.deepseek.com/api/tools")

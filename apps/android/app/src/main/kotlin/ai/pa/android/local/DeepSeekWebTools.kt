@@ -54,7 +54,7 @@ internal class DeepSeekWebTools(
         val config = settings.load()
         if (!config.hasKey) throw WebToolException("请先在「设置 → 模型服务」中配置 DeepSeek API Key，再使用联网搜索。")
         val baseUrl = settings.validate(config)
-        val searchUrl = baseUrl.newBuilder().addPathSegments("tools/search").build()
+        val searchUrl = resolveToolUrl(baseUrl, "tools/search")
         val payload = buildJsonObject {
             put("query", cleanQuery)
             put("count", count.coerceIn(1, 10))
@@ -91,7 +91,7 @@ internal class DeepSeekWebTools(
         val config = settings.load()
         if (!config.hasKey) throw WebToolException("请先在「设置 → 模型服务」中配置 DeepSeek API Key，再使用网页读取。")
         val baseUrl = settings.validate(config)
-        val fetchUrl = baseUrl.newBuilder().addPathSegments("tools/fetch").build()
+        val fetchUrl = resolveToolUrl(baseUrl, "tools/fetch")
         val payload = buildJsonObject {
             put("url", cleanUrl)
         }.toString()
@@ -156,10 +156,22 @@ internal class DeepSeekWebTools(
 
     companion object {
         private val urlPattern = Regex("""https?://[^\s<>"{}|\\^`\[\]（）【】，。；！？]+""", RegexOption.IGNORE_CASE)
+        private val localDataTargetPattern = Regex(
+            """(?:我的|本地|手机里|资料库里?的?)(?:资料|个人资料|笔记|待办|日记|记忆|文档|文件|日程|提醒|获奖|档案|记录)""",
+        )
         private val explicitSearchPattern = Regex(
-            """(?:上网|联网|在线|网页)(?:查|搜|检索|看看)|(?:搜一下|搜索一下|查一下最新|帮我搜|查一下网)|(?:今天|今日|当前|实时|最新)(?:的)?(?:天气|新闻|汇率|股价|金价|价格|油价|热搜|公告|政策|比分|赛程|版本)""",
+            """(?:上网|联网|在线|网页|网上)(?:查|搜|检索|看看|找)|(?:搜一下|搜索一下|搜一搜|查一下最新|帮我搜|帮我搜索|请搜索|查一下网)|^(?:请|帮我|给我|去)?(?:搜索|检索|查一下|查一查|查查|查找|查询)(?!我的|本地)|(?:今天|今日|当前|实时|最新)(?:的)?(?:天气|新闻|汇率|股价|金价|价格|油价|热搜|公告|政策|比分|赛程|版本)""",
             RegexOption.IGNORE_CASE,
         )
+
+        internal fun resolveToolUrl(baseUrl: okhttp3.HttpUrl, toolSegment: String): okhttp3.HttpUrl {
+            val path = baseUrl.encodedPath.trimEnd('/')
+            return if (path.isEmpty() || path == "/") {
+                baseUrl.newBuilder().addPathSegments("v1/$toolSegment").build()
+            } else {
+                baseUrl.newBuilder().addPathSegments(toolSegment).build()
+            }
+        }
 
         fun validatePublicWebUrl(raw: String): String {
             val clean = raw.trim().trimEnd('.', ',', ';', ')', ']', '，', '。', '；', '）', '】')
@@ -188,10 +200,10 @@ internal class DeepSeekWebTools(
             if (urls.isNotEmpty()) {
                 return WebToolPlan.Fetch(urls, clean)
             }
-            if (forceWebSearch || explicitSearchPattern.containsMatchIn(clean)) {
+            if (forceWebSearch || (explicitSearchPattern.containsMatchIn(clean) && !localDataTargetPattern.containsMatchIn(clean))) {
                 val query = clean
                     .removePrefix("联网搜索：").removePrefix("联网搜索:")
-                    .replace(Regex("^(?:请|帮我)?(?:上网|联网)?(?:搜索|搜一下|查一下|查询|检索)[：:，,\\s]*"), "")
+                    .replace(Regex("^(?:请|帮我|给我|去)?(?:上网|联网|网上)?(?:搜索|搜一下|搜一搜|查一下|查一查|查查|查找|查询|检索)[：:，,\\s]*"), "")
                     .trim()
                     .ifBlank { clean }
                     .take(128)

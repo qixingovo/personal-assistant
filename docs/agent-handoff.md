@@ -2,9 +2,9 @@
 
 > 快照日期：2026-11-25
 >
-> 当前工作项：`R5.5 / R5.6 / CR-030 / LOG-115`
+> 当前工作项：`CR-031 / LOG-116`
 >
-> 当前开发版本：`0.9.0 / versionCode 56`（R5.5 DeepSeek 网页检索与读取 + R5.6 统一工具权限/超时/取消/审计 + R2 多账号云备份；**已发布至 `latest.json`** 并完成私有分支里程碑 Git 备份）
+> 当前开发版本：`0.9.1 / versionCode 57`（CR-031 修复「搜索…」自动联网与总结正文被误吞为「我在听」+ 兼容无 `/v1` 模型地址；含 R5.5/R5.6 + R2；**已发布至 `latest.json`** 并完成私有分支 Git 备份）
 > 本文优先描述当前现场。早期路线、日志和旧 APK 仅作历史证据，不代表最新发布状态。
 
 ## 1. 接手后先看这里
@@ -30,8 +30,8 @@
   - 凭据：`apps/android/keystore.properties`（已被 `.gitignore:26` 忽略）
   - 主题：`CN=Personal Assistant, OU=Android, O=Qixing, L=Shanghai, ST=Shanghai, C=CN`（RSA 4096，v2+v3）
   - 证书 SHA-256：`81c5d9a67cce60ffc8a5ea6329d299659d3148225154cecf9b214c0fe71da785`
-- 默认清单 `latest.json` **已发布切换为 `0.9.0 / versionCode 56`**（`https://photo.qixingovo.cn/app-updates/personal-assistant/personal-assistant-0.9.0.apk`，大小 `19,827,863` 字节，SHA-256 `3faafa5caa08073385b49e30144b33bad647f6c684b40efc24e5fa083d936dea`，实时 HTTPS 与服务器 `sha256sum` 已核对一致，见 `trials/r55-090-publish.txt`、`trials/r55-090-https.txt`）。
-- 与 `0.7.7`～`0.8.1` 沿用同一把 `CN=Personal Assistant` RSA-4096 正式签名证书，用户真机可直接应用内覆盖升级至 `0.9.0` 并保留本地数据。等待用户真机实测反馈（G2 / G5）。
+- 默认清单 `latest.json` **已发布切换为 `0.9.1 / versionCode 57`**（`https://photo.qixingovo.cn/app-updates/personal-assistant/personal-assistant-0.9.1.apk`，大小 `19,827,859` 字节，SHA-256 `0fa2816355429f11405551b5865ed60dbe3d50773da9598d479af566d7b4d614`，实时 HTTPS 与服务器 `sha256sum` 已核对一致，见 `trials/cr031-091-publish.txt`、`trials/cr031-091-https.txt`）。
+- 与 `0.7.7`～`0.9.0` 沿用同一把 `CN=Personal Assistant` RSA-4096 正式签名证书，用户真机可直接应用内覆盖升级至 `0.9.1` 并保留本地数据。等待用户真机实测反馈（G2 / G5）。
 - 模拟器 `emulator-5554` 当前安装的是用于 R8 冷启动冒烟的 `0.7.7 / 52` R8 正式签名版（非 Debug），无遗留测试包或临时诊断脚本。
 
 ## 2. 下一步建议与授权边界

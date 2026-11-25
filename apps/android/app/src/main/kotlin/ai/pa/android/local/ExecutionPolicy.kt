@@ -188,8 +188,8 @@ internal object ExecutionPolicy {
         !Regex("复杂|详细|长篇|调研|研究|代码|编程|并行|独立任务|项目|分析报告").containsMatchIn(source)
     fun replyContent(reply: String): String {
         // Legacy model replies often pre-announce writes. Keep narrative before the first claim,
-        // without leaving a broken mid-sentence fragment like "好，这条待办".
-        val marker = Regex("(?:另外[，,]?\\s*)?(?:我已|已帮你|已为你|已经帮你|已记下|已记为|已记录|已保存|已加入|已添加|已创建|已建好|已列入|已设置|已整理)|(?:^|[。！!\\n])\\s*(?:(?:好(?:的)?|行|嗯|明白|收到)[，,。！!：:\\s]*)?(?:(?:我)?(?:已经|已)?(?:记下(?:了)?|记为|记录(?:好|了)|保存(?:好|了)|记住(?:了)|计入|记入)(?:[：:，,。！!\\s]|个人资料|资料|待办|$)|把[\\s\\S]{0,160}(?:计入|记入|保存到)(?:个人)?资料)").find(reply)
+        // without stripping ordinary non-write answers like "已为你整理重点如下：...".
+        val marker = Regex("(?:另外[，,]?\\s*)?(?:(?:我)?(?:已经|已)(?:帮你|为你)?(?:记下|记为|记录|保存|加入|添加|创建|建好|列入|设置|写入|计入|记入|更新(?:了)?(?:你的)?(?:资料|记忆|待办|定时)|整理(?:并)?(?:保存|写入|存入|加入)(?:到)?(?:资料|记忆))|(?:我已|已帮你|已为你|已经帮你)(?:将|把)[\\s\\S]{0,60}(?:记下|记为|记录|保存|加入|添加|创建|列入|设置|写入|计入|记入|存(?:入|到)))|(?:^|[。！!\\n])\\s*(?:(?:好(?:的)?|行|嗯|明白|收到)[，,。！!：:\\s]*)?(?:(?:我)?(?:已经|已)?(?:记下(?:了)?|记为|记录(?:好|了)|保存(?:好|了)|记住(?:了)|计入|记入)(?:[：:，,。！!\\s]|个人资料|资料|待办|$)|把[\\s\\S]{0,160}(?:计入|记入|保存到)(?:个人)?资料)").find(reply)
         if (marker == null) return reply.trim()
         val rawBefore = reply.substring(0, marker.range.first).trim().trimEnd('—', '-', '；', ';', '，', ',', '：', ':').trim()
         if (rawBefore.isEmpty()) return ""
