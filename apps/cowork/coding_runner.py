@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
 import time
 from dataclasses import dataclass, field
@@ -28,6 +29,31 @@ MAX_STEPS = 8
 MAX_FILE_BYTES = 128 * 1024
 MAX_CMD_OUTPUT = 16 * 1024
 CMD_TIMEOUT_SECONDS = 45
+DSH_TIMEOUT_SECONDS = 300
+
+DEFAULT_DSH_CANDIDATES = [
+    Path(r'D:\04_Software\Productivity\DeepSeek Harness\resources\app\dsh\node_modules\@deepseek-ai\dsh\lib\bin.js'),
+    Path(os.environ.get('LOCALAPPDATA', '')) / 'Programs' / 'DeepSeek Harness' / 'resources' / 'app' / 'dsh' / 'node_modules' / '@deepseek-ai' / 'dsh' / 'lib' / 'bin.js',
+    Path(os.environ.get('ProgramFiles', '')) / 'DeepSeek Harness' / 'resources' / 'app' / 'dsh' / 'node_modules' / '@deepseek-ai' / 'dsh' / 'lib' / 'bin.js',
+]
+
+
+def detect_dsh_command() -> list[str] | None:
+    """Detect local DeepSeek Harness (dsh) CLI command without downloading anything."""
+    env_bin = (os.environ.get('COWORK_DSH_BIN') or '').strip()
+    if env_bin:
+        p = Path(env_bin)
+        if p.is_file():
+            return ['node', str(p)] if p.suffix.lower() in ('.js', '.mjs', '.cjs') else [str(p)]
+    which_dsh = shutil.which('dsh')
+    if which_dsh:
+        return [which_dsh]
+    node = shutil.which('node')
+    if node:
+        for cand in DEFAULT_DSH_CANDIDATES:
+            if cand.is_file():
+                return [node, str(cand)]
+    return None
 
 BLOCKED_COMMAND_PATTERNS = [
     re.compile(r'\bgit\s+(?:push|remote\s+add|remote\s+set-url|clean\s+-fd?x)\b', re.I),
@@ -74,16 +100,16 @@ def _init_git_baseline(workspace: Path) -> None:
                    cwd=str(workspace), env=env, check=False, timeout=15)
 
 
-def collect_workspace_diff(workspace: Path) -> tuple[str, list[dict]]:
+def collect_workspace_diff(workspace: Path, subpath: str = '.') -> tuple[str, list[dict]]:
     """Return (unified_diff, changed_files_list) without mutating HEAD."""
     if not workspace.exists():
         return '', []
     _init_git_baseline(workspace)
     # Mark untracked files with intent-to-add (-N) so `git diff` includes newly created files too!
-    subprocess.run(['git', 'add', '-N', '.'], cwd=str(workspace), check=False, timeout=15,
+    subprocess.run(['git', 'add', '-N', '--', subpath], cwd=str(workspace), check=False, timeout=15,
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     diff_proc = subprocess.run(
-        ['git', 'diff', '--no-color', '--', '.'],
+        ['git', 'diff', '--no-color', '--', subpath],
         cwd=str(workspace),
         capture_output=True,
         text=True,
@@ -93,7 +119,7 @@ def collect_workspace_diff(workspace: Path) -> tuple[str, list[dict]]:
     )
     diff_text = (diff_proc.stdout or '').strip()
     status_proc = subprocess.run(
-        ['git', 'status', '--porcelain'],
+        ['git', 'status', '--porcelain', '--', subpath],
         cwd=str(workspace),
         capture_output=True,
         text=True,
@@ -360,6 +386,204 @@ def run_local_coding_task(
         summary=final_summary,
         diff=diff_text,
         test_log=combined_test_log,
+        changed_files=changed_files,
+        tests_passed=tests_passed,
+    )
+
+
+def _parse_dsh_json_stream(stdout_text: str) -> tuple[str, str]:
+    """Parse NDJSON output from `dsh --profile headless --json`. Returns (session_id, final_text)."""
+    session_id = ''
+    text_chunks: list[str] = []
+    final_answer = ''
+    parsed_any = False
+    for raw_line in stdout_text.splitlines():
+        line = raw_line.strip()
+        if not line or not line.startswith('{'):
+            continue
+        try:
+            ev = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(ev, dict):
+            continue
+        parsed_any = True
+        sid = ev.get('sessionId') or ev.get('session_id')
+        if isinstance(sid, str) and sid.strip():
+            session_id = sid.strip()
+        ev_type = str(ev.get('type') or '')
+        if ev_type in ('done', 'final', 'result', 'assistant_message', 'turn/end'):
+            val = ev.get('text') or ev.get('content') or ev.get('message') or ''
+            if isinstance(val, str) and val.strip():
+                final_answer = val.strip()
+        elif ev_type in ('text', 'text_delta', 'assistant/delta', 'message/delta'):
+            val = ev.get('delta') or ev.get('text') or ev.get('content') or ''
+            if isinstance(val, str):
+                text_chunks.append(val)
+    if final_answer:
+        return session_id, final_answer
+    if text_chunks:
+        return session_id, ''.join(text_chunks).strip()
+    return session_id, ('' if parsed_any else stdout_text.strip())
+
+
+def run_dsh_coding_task(
+    task_id: str,
+    title: str,
+    prompt: str,
+    worker_dir: Path,
+    on_event: Callable[[str, dict], None],
+    is_cancelled: Callable[[], bool],
+    dsh_command: list[str] | None = None,
+    timeout_seconds: int = DSH_TIMEOUT_SECONDS,
+) -> CodingOutcome:
+    """Execute a coding task using the user's local DeepSeek Harness (dsh) headless CLI.
+
+    Runs inside a shared fixed workspace (`COWORK_DSH_WORKSPACE`, default `cowork-data/dsh-inbox`)
+    with a per-task isolated subdirectory `tasks/<task_id>/`, so:
+    - Opening `dsh-inbox` once in DeepSeek Harness Desktop GUI shows EVERY phone-dispatched task
+      in the desktop sidebar and lets the user click and continue chatting seamlessly!
+    - Two concurrent phone tasks write to separate subdirectories and never overwrite each other.
+    - Follow-up turns from phone pass `--session-id` to resume the exact same DSH session.
+    """
+    cmd_prefix = dsh_command or detect_dsh_command()
+    if not cmd_prefix:
+        raise RuntimeError('未在本机检测到 DeepSeek Harness (dsh)，请安装 DeepSeek Harness 或设置 COWORK_DSH_BIN。')
+
+    data_root = worker_dir.parent.parent
+    shared_env = (os.environ.get('COWORK_DSH_WORKSPACE') or '').strip()
+    dsh_workspace = Path(shared_env).resolve() if shared_env else (data_root / 'dsh-inbox').resolve()
+    task_rel_dir = f'tasks/{task_id}'
+    task_dir = dsh_workspace / 'tasks' / task_id
+    task_dir.mkdir(parents=True, exist_ok=True)
+    outputs = worker_dir / 'outputs'
+    outputs.mkdir(parents=True, exist_ok=True)
+    _init_git_baseline(dsh_workspace)
+
+    session_file = outputs / 'dsh_session.txt'
+    existing_session_id = session_file.read_text(encoding='utf-8').strip() if session_file.is_file() else ''
+
+    on_event('state', {
+        'content': f'已启动本机 DeepSeek Harness (dsh)，共享目录 {dsh_workspace.name}/{task_rel_dir}'
+                   + (f'（续接会话 {existing_session_id}）' if existing_session_id else '（桌面端打开该目录即可直接接手继续聊）'),
+    })
+
+    full_prompt = (
+        f'任务标题：{title}\n\n'
+        f'具体需求：\n{prompt}\n\n'
+        '执行约束：\n'
+        f'1. 请把本任务新建和修改的文件放在子目录 `{task_rel_dir}/` 内，避免与其他任务互相覆盖。\n'
+        '2. 写完代码后请运行真实测试并确认通过。\n'
+        '3. 禁止执行 git push、部署或破坏性系统命令。\n'
+        '4. 最后请用简明中文总结：改了哪些文件、运行了什么测试、结果如何。'
+    )
+    full_cmd = [
+        *cmd_prefix,
+        '--profile', 'headless',
+        '--json',
+        '--permission-mode', 'workspace-write',
+        '--approval-policy', 'never',
+    ]
+    if existing_session_id:
+        full_cmd += ['--session-id', existing_session_id]
+    full_cmd.append('-')
+
+    on_event('tool_start', {'tool': 'dsh_headless', 'arguments': f'cwd={dsh_workspace.name} sub={task_rel_dir}'})
+    start = time.monotonic()
+    proc = subprocess.Popen(
+        full_cmd,
+        cwd=str(dsh_workspace),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding='utf-8',
+        errors='replace',
+        env={**os.environ, 'PYTHONUTF8': '1'},
+    )
+    assert proc.stdin is not None
+    try:
+        proc.stdin.write(full_prompt)
+        proc.stdin.close()
+    except OSError:
+        pass
+
+    deadline = start + timeout_seconds
+    while proc.poll() is None:
+        if is_cancelled():
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+            raise RuntimeError('用户已停止任务')
+        if time.monotonic() > deadline:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+            raise RuntimeError(f'本机 dsh 执行超时（超过 {timeout_seconds} 秒）')
+        time.sleep(0.25)
+
+    stdout_text = (proc.stdout.read() if proc.stdout else '').strip()
+    stderr_text = (proc.stderr.read() if proc.stderr else '').strip()
+    elapsed = time.monotonic() - start
+    exit_code = proc.returncode
+
+    parsed_sid, parsed_text = _parse_dsh_json_stream(stdout_text)
+    session_id = parsed_sid or existing_session_id
+    if session_id:
+        session_file.write_text(session_id, encoding='utf-8')
+
+    on_event('tool_end', {
+        'tool': 'dsh_headless',
+        'status': 'ok' if exit_code == 0 else 'error',
+        'content': f'dsh exit={exit_code} ({elapsed:.1f}s)' + (f' session={session_id}' if session_id else '') + f'\n{(parsed_text or stderr_text)[:1500]}',
+    })
+
+    diff_text, changed_files = collect_workspace_diff(dsh_workspace, subpath=task_rel_dir)
+    log_parts = [f'$ dsh --profile headless --json --permission-mode workspace-write (exit={exit_code}, {elapsed:.1f}s)']
+    if session_id:
+        log_parts.append(f'DSH Session ID: {session_id}\nDSH 桌面端打开目录即可接手：{dsh_workspace}')
+    if stderr_text:
+        log_parts.append('[dsh diagnostics]\n' + stderr_text[-MAX_CMD_OUTPUT:])
+    if stdout_text and exit_code != 0:
+        log_parts.append('[dsh stdout]\n' + stdout_text[-MAX_CMD_OUTPUT:])
+    combined_log = '\n\n'.join(log_parts).strip()
+
+    if exit_code != 0 and not parsed_text:
+        raise RuntimeError(f'本机 dsh 执行失败（exit={exit_code}）：{stderr_text[-400:] or "请检查 DeepSeek Harness 配置"}')
+
+    desktop_hint = f'\n\n— 可在电脑 DeepSeek Harness 桌面端打开目录「{dsh_workspace}」直接接手继续聊' + (f'（会话：{session_id}）—' if session_id else ' —')
+    final_summary = (parsed_text or f'本机 DeepSeek Harness (dsh) 已完成执行（exit={exit_code}）。') + desktop_hint
+    tests_passed = (exit_code == 0)
+
+    (outputs / 'summary.md').write_text(final_summary + '\n', encoding='utf-8', newline='\n')
+    (outputs / 'changes.diff').write_text((diff_text or '(无代码改动)') + '\n', encoding='utf-8', newline='\n')
+    (outputs / 'test.log').write_text((combined_log or '(无诊断输出)') + '\n', encoding='utf-8', newline='\n')
+    (outputs / 'artifacts.json').write_text(
+        json.dumps(
+            {
+                'workspace': str(dsh_workspace),
+                'task_subpath': task_rel_dir,
+                'runner': 'dsh',
+                'dsh_session_id': session_id,
+                'changed_files': changed_files,
+                'tests_passed': tests_passed,
+                'has_diff': bool(diff_text),
+                'has_test_log': bool(combined_log),
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding='utf-8',
+        newline='\n',
+    )
+    return CodingOutcome(
+        summary=final_summary,
+        diff=diff_text,
+        test_log=combined_log,
         changed_files=changed_files,
         tests_passed=tests_passed,
     )

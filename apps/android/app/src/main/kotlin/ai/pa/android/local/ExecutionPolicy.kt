@@ -14,7 +14,7 @@ internal object ExecutionPolicy {
     /** True when the user's message is a short follow-up referring to a just-mentioned event (e.g. "记录这场等会提醒我", "提醒我"). */
     fun isTodoFollowupReference(source: String): Boolean =
         todoAllowed(source) &&
-            (Regex("这场|这个|这条|这件事|那场|那个|刚才|上面|等会|等一下|记下来|记录下|记为待办|记成待办|提醒我").containsMatchIn(source) ||
+            (Regex("这场|这个|这条|这件事|那场|那个|刚才|上面|等会|等一下|记下来|记录下|记为待办|记成待办|提醒我|最近|官方|比赛|赛程|时间表").containsMatchIn(source) ||
                 isBareTodoConfirmation(source))
 
     fun isBareTodoConfirmation(source: String): Boolean =
@@ -178,7 +178,25 @@ internal object ExecutionPolicy {
         }
         return ""
     }
-    fun reminderText(source: String): String = Regex("提前\\s*\\d+\\s*(?:分钟|分|小时|天)|(?:当天|当时|到时|准时)提醒").find(source)?.value.orEmpty()
+    fun reminderText(source: String): String {
+        Regex("(?:当天|当时|到时|准时)提醒").find(source)?.let { return it.value }
+        val match = Regex("提前\\s*(\\d+|[零一二三四五六七八九十两]+|半)\\s*个?\\s*(分钟|分|小时|钟头|天|日)").find(source)
+            ?: return ""
+        val rawNumber = match.groupValues[1]
+        val unit = match.groupValues[2]
+        return if (rawNumber == "半" && unit in setOf("小时", "钟头")) {
+            "提前30分钟"
+        } else {
+            val number = parseReminderNumber(rawNumber) ?: return ""
+            val normalizedUnit = when (unit) {
+                "分" -> "分钟"
+                "钟头" -> "小时"
+                "日" -> "天"
+                else -> unit
+            }
+            "提前$number$normalizedUnit"
+        }
+    }
     fun scheduleAllowed(source: String): Boolean =
         !Regex("不要(?:创建|设置|安排|定时)|别(?:创建|设置|安排|定时)|只是举例|测试数据").containsMatchIn(source) &&
             Regex("定时|每天|每日|每周|每晚|每早|每月|定期|周期|循环|every\\s+day|daily|weekly|monthly|schedule", RegexOption.IGNORE_CASE).containsMatchIn(source)

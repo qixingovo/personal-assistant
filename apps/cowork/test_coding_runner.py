@@ -170,3 +170,52 @@ def test_isolated_concurrent_coding_tasks_produce_real_diff_and_test_logs(tmp_pa
         assert 'beta.py' in art2['diff'] and 'alpha.py' not in art2['diff']
         assert any(f['path'] == 'alpha.py' for f in art1['changed_files'])
         assert any(f['path'] == 'beta.py' for f in art2['changed_files'])
+
+
+def test_dsh_runner_executes_in_isolated_workspace_and_collects_diff(tmp_path, monkeypatch):
+    # Create a tiny deterministic python stub acting as `dsh --profile headless --json ... -`
+    stub = tmp_path / 'fake_dsh.py'
+    stub.write_text(
+        'import json, re, sys, pathlib\n'
+        'prompt = sys.stdin.read()\n'
+        'assert "--profile" in sys.argv and "headless" in sys.argv and "--json" in sys.argv\n'
+        'assert "workspace-write" in sys.argv\n'
+        'm = re.search(r"tasks/(task-[a-z0-9]+)", prompt)\n'
+        'sub = pathlib.Path("tasks") / m.group(1)\n'
+        'sub.mkdir(parents=True, exist_ok=True)\n'
+        '(sub / "hello_dsh.py").write_text("def greet(): return \'dsh-ok\'\\n", encoding="utf-8")\n'
+        'print(json.dumps({"type": "done", "sessionId": "session-dsh-gui-123", "text": "DSH 已完成 hello_dsh.py 编写并验证通过。"}, ensure_ascii=False))\n',
+        encoding='utf-8',
+    )
+    monkeypatch.setenv('COWORK_CODING_RUNNER', 'dsh')
+    svc = server.Workbench(data=tmp_path / 'data', library=tmp_path / 'lib')
+    svc.dsh_command_override = [sys.executable, str(stub)]
+    app = server.make_app(service=svc)
+
+    with TestClient(app, base_url='http://127.0.0.1:9900') as client:
+        h = client.get('/api/health').json()
+        assert h['coding_runner'] == 'dsh'
+
+        t = client.post('/api/tasks', json={
+            'title': 'DSH 测试', 'prompt': '写 hello_dsh.py', 'kind': 'coding', 'domain': 'projects', 'request_id': 'req-dsh-1'
+        }).json()
+        tid = t['id']
+        assert client.post(f'/api/tasks/{tid}/run', json={'request_id': 'run-dsh-1'}).status_code == 200
+
+        deadline = time.monotonic() + 15.0
+        detail = None
+        while time.monotonic() < deadline:
+            detail = client.get(f'/api/tasks/{tid}').json()
+            if detail['task']['status'] == 'completed':
+                break
+            time.sleep(0.2)
+
+        assert detail['task']['status'] == 'completed'
+        assert 'DSH 已完成 hello_dsh.py' in detail['task']['final']
+        assert 'session-dsh-gui-123' in detail['task']['final']
+        art = detail['artifacts']
+        assert art['tests_passed'] is True
+        assert 'hello_dsh.py' in art['diff']
+        assert any(f['path'].endswith('hello_dsh.py') for f in art['changed_files'])
+        assert (tmp_path / 'data' / 'workers' / tid / 'outputs' / 'dsh_session.txt').read_text(encoding='utf-8').strip() == 'session-dsh-gui-123'
+

@@ -2,18 +2,18 @@
 
 ## 1. 当前目标
 
-**当前目标是 `0.10.0 / versionCode 61`（R6 第一轮 Windows 电脑工作台最小闭环 + CR-031～CR-034 + R5.5/R5.6 + R2 多账号云备份）的真机应用内升级与 G2/G5/G6 复测**：安卓 `0.10.0` 已发布至自有 HTTPS 更新通道（`latest.json` 已切换至 `0.10.0 / 61`，同正式签名可直接从 `0.7.7`～`0.9.4` 应用内覆盖升级）。模拟器与桌面 pytest 测试通过不等于真机结果。
+**当前目标是 `0.10.1 / versionCode 62`（CR-036 待办继承助手时间与中文提前量 + R6 本机 DeepSeek Harness 桌面端同屏接手）的真机应用内升级与 G2/G5/G6 复测**：安卓 `0.10.1` 已发布至自有 HTTPS 更新通道（`latest.json` 已切换至 `0.10.1 / 62`，同正式签名可直接从 `0.7.7`～`0.10.0` 应用内覆盖升级）。模拟器与桌面 pytest 测试通过不等于真机结果。
 
-当前已发布正式签名 Release APK（`https://photo.qixingovo.cn/app-updates/personal-assistant/personal-assistant-0.10.0.apk`）：
+当前已发布正式签名 Release APK（`https://photo.qixingovo.cn/app-updates/personal-assistant/personal-assistant-0.10.1.apk`）：
 
-- 文件：`trials/personal-assistant-0.10.0-release-r8.apk`（已发布至 `latest.json`）
+- 文件：`trials/personal-assistant-0.10.1-release-r8.apk`（已发布至 `latest.json`）
 - 包名：`ai.pa.android.cowork`
-- 版本：`0.10.0`（`DEBUGGABLE=False`，`isMinifyEnabled=true`，`isShrinkResources=true`）
-- `versionCode`：`61`
-- SHA-256：`494F10EEF63024F146D7875DE9E0CB7593B5CEDCE5C8388CA71A4A3C0F64A1AF`
-- 文件大小：19,827,863 字节
-- 正式签名证书：`CN=Personal Assistant, OU=Android, O=Qixing, L=Shanghai, ST=Shanghai, C=CN`（RSA 4096，v2+v3），SHA-256 `81c5d9a67cce60ffc8a5ea6329d299659d3148225154cecf9b214c0fe71da785`（与 `0.7.7`～`0.9.4` 一致，发布后可直接应用内覆盖升级）
-- 含最新能力：R6 第一轮 Windows 电脑工作台（`coding_runner.py` 隔离 Git 工作区 + 6 位一次性配对码 + 断线核对防重发 + 手机端变更文件/Diff/测试日志视图；桌面 `3/3` + 安卓 `12/12` 通过，证据 `trials/r6-desktop-runner-tests.txt`、`trials/r6-0100-android-tests.txt`）+ R5 + R2
+- 版本：`0.10.1`（`DEBUGGABLE=False`，`isMinifyEnabled=true`，`isShrinkResources=true`）
+- `versionCode`：`62`
+- SHA-256：`2810D4E93504E050A308212D51DC708A5BA510192C74AC70E52E55CD0C2E6642`
+- 文件大小：19,844,247 字节
+- 正式签名证书：`CN=Personal Assistant, OU=Android, O=Qixing, L=Shanghai, ST=Shanghai, C=CN`（RSA 4096，v2+v3），SHA-256 `81c5d9a67cce60ffc8a5ea6329d299659d3148225154cecf9b214c0fe71da785`（与 `0.7.7`～`0.10.0` 一致，发布后可直接应用内覆盖升级）
+- 含最新能力：CR-036 待办继承上一条助手时间与中文提醒提前量 + R6 本机官方 `dsh` 同屏接手与开机静默自启（桌面 `4/4` + 安卓 `12/12` 通过，证据 `trials/r6-dsh-runner-tests.txt`、`trials/cr036-0101-todo-context-tests.txt`）+ R5 + R2
 - Play Protect 状态：在模拟器带 GMS 环境下仍返回 `POTENTIALLY_UNWANTED / generic_malware`（见 `trials/protect-077-r8-logcat.txt` 与 `trials/protect-077-r8-result.png`）；在无 GMS 的国行手机上不走 Play Protect，具体以国产 ROM 实装表现为准。
 
 ### 后续可发布版本的六项优先复测（待确认迁移或发布路径后执行）

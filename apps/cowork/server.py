@@ -307,8 +307,15 @@ class Workbench:
         self.wake.set()
         return self.get(task_id)
 
+    def coding_runner_mode(self):
+        mode = os.environ.get('COWORK_CODING_RUNNER', 'auto').strip().lower()
+        if mode == 'auto':
+            from coding_runner import detect_dsh_command
+            return 'dsh' if (getattr(self, 'dsh_command_override', None) or detect_dsh_command()) else 'local'
+        return mode
+
     def use_local_coding(self, task):
-        return task['kind'] == 'coding' and os.environ.get('COWORK_CODING_RUNNER', 'local').lower() == 'local'
+        return task['kind'] == 'coding' and self.coding_runner_mode() in ('dsh', 'local')
 
     def reconcile(self, task_id, confirmed=False):
         with self.lock:
@@ -419,18 +426,31 @@ class Workbench:
         try:
             t = self.get(task_id)
             if self.use_local_coding(t):
-                from coding_runner import run_local_coding_task
+                from coding_runner import run_dsh_coding_task, run_local_coding_task
                 worker_dir = self.data / 'workers' / task_id
                 llm_override = getattr(self, 'coding_llm_call', None)
-                outcome = run_local_coding_task(
-                    task_id=task_id,
-                    title=t['title'],
-                    prompt=t['message'],
-                    worker_dir=worker_dir,
-                    on_event=lambda kind, payload: self.event(task_id, kind, **payload),
-                    is_cancelled=lambda: self.stopping.is_set() or self.get(task_id)['status'] == 'cancelling' or self.get(task_id)['run_token'] != generation,
-                    llm_call=llm_override,
-                )
+                dsh_override = getattr(self, 'dsh_command_override', None)
+                use_dsh = (self.coding_runner_mode() == 'dsh' and llm_override is None)
+                if use_dsh:
+                    outcome = run_dsh_coding_task(
+                        task_id=task_id,
+                        title=t['title'],
+                        prompt=t['message'],
+                        worker_dir=worker_dir,
+                        on_event=lambda kind, payload: self.event(task_id, kind, **payload),
+                        is_cancelled=lambda: self.stopping.is_set() or self.get(task_id)['status'] == 'cancelling' or self.get(task_id)['run_token'] != generation,
+                        dsh_command=dsh_override,
+                    )
+                else:
+                    outcome = run_local_coding_task(
+                        task_id=task_id,
+                        title=t['title'],
+                        prompt=t['message'],
+                        worker_dir=worker_dir,
+                        on_event=lambda kind, payload: self.event(task_id, kind, **payload),
+                        is_cancelled=lambda: self.stopping.is_set() or self.get(task_id)['status'] == 'cancelling' or self.get(task_id)['run_token'] != generation,
+                        llm_call=llm_override,
+                    )
                 state = 'cancelled' if self.get(task_id)['status'] == 'cancelling' else 'completed'
                 self.event(task_id, 'reply', content=outcome.summary)
                 finish(status=state, final=outcome.summary)
@@ -694,7 +714,7 @@ def make_app(service=None, lan=False, token=None):
         return JSONResponse({'code': code, 'expires_in': 300, 'addresses': lan_addresses()}, headers={'Cache-Control': 'no-store'})
 
     @app.post('/api/pair/claim')
-    def pair_claim(body: PairClaim):
+    def pair_claim(body: PairClaim, request: Request):
         import socket
         from mobile_gateway import mobile_token
         candidate = body.code.strip()
@@ -716,20 +736,21 @@ def make_app(service=None, lan=False, token=None):
             {
                 'token': mobile_token(),
                 'host': socket.gethostname(),
-                'coding_runner': os.environ.get('COWORK_CODING_RUNNER', 'local'),
+                'coding_runner': svc(request).coding_runner_mode(),
             },
             headers={'Cache-Control': 'no-store'},
         )
 
     @app.get('/api/health')
-    def health():
+    def health(request: Request):
         import socket
+        mode = svc(request).coding_runner_mode()
         return {
             'status': 'ok',
             'host': socket.gethostname(),
-            'execution': 'local-coding+cowagent',
-            'coding_runner': os.environ.get('COWORK_CODING_RUNNER', 'local'),
-            'isolation': 'per-task git workspace; not OS sandbox',
+            'execution': f'{mode}+cowagent',
+            'coding_runner': mode,
+            'isolation': 'dsh workspace-write + per-task git workspace' if mode == 'dsh' else 'per-task git workspace; not OS sandbox',
         }
 
     @app.get('/api/chat')

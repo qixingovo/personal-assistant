@@ -65,6 +65,12 @@ class WebToolsAndRegistryTest : InstrumentationTestCase() {
         val summaryReply = "已为你整理 DeepSeek 官方文档重点如下：\n1. 支持联网工具。"
         assertEquals(summaryReply, ExecutionPolicy.replyContent(summaryReply))
 
+        // Chinese reminder lead-time ("提前半个小时" / "提前半小时" / "提前一小时") normalizes to schedulable format
+        assertEquals("提前30分钟", ExecutionPolicy.reminderText("记为待办：你按照官方比赛时间提前半个小时提醒我"))
+        assertEquals("提前30分钟", ExecutionPolicy.reminderText("提前半小时提醒我"))
+        assertEquals("提前1小时", ExecutionPolicy.reminderText("提前一小时提醒"))
+        assertTrue(ExecutionPolicy.isTodoFollowupReference("记为待办：给我做最近cf比赛的提醒"))
+
         // Public URL triggers Fetch
         val p3 = DeepSeekWebTools.detectPlan("请总结这篇文章 https://docs.deepseek.com/api/tools")
         assertTrue(p3 is WebToolPlan.Fetch)
