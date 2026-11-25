@@ -2,7 +2,7 @@ package ai.pa.android.local
 
 /** Bounded references use only recent USER text, never assistant claims or task output. */
 internal object MemoryIntent {
-    private val request = Regex("记住|记下|记一下|记录|保存|计入.{0,4}资料|记入.{0,4}资料|存入.{0,4}资料|remember", RegexOption.IGNORE_CASE)
+    private val request = Regex("记住|记下|记一下|记录|保存|(?:计入|记入|记到|存入|存到|写入|写进).{0,6}(?:记忆|资料)|remember", RegexOption.IGNORE_CASE)
     private val veto = Regex("不要|别记|先别|不必|不用|别保存|别记录|猜测|假设|例如|举例|测试数据|他说|她说|小说|故事|台词|引用|如果")
     private val reference = Regex("^(?:(?:请|帮我|麻烦|你|把|将|再|也)*)?(?:(?:这(?:个|条|些)?|刚才(?:的)?|上面(?:的)?)?(?:记住|记下|记一下|记录(?:下|一下)?|保存(?:下|一下)?)(?:(?:这(?:个|条|些)?|刚才(?:的)?|上面(?:的)?)|(?:到|进|入|在)?(?:个人)?资料)?|(?:计入|记入|存入)(?:个人)?资料)$")
     private val todoReminderSignal = Regex("提醒|待办|todo|remind", RegexOption.IGNORE_CASE)
@@ -69,5 +69,21 @@ internal object MemoryIntent {
         val facts = content.lines().filter { it.isNotBlank() && !it.trim().startsWith("#") }.map(::key).filter { it.isNotEmpty() }
         val proof = key(authorized)
         return facts.isNotEmpty() && facts.all { it.length >= 2 && proof.contains(it) }
+    }
+
+    /** Explicit user request to save completed task results into memory: verify content is grounded in real task output. */
+    fun groundedInTaskResult(userMessage: String, taskEvidence: String, content: String): Boolean {
+        if (!requested(userMessage) || groundingVeto.containsMatchIn(userMessage) || taskEvidence.isBlank()) return false
+        val corpus = (userMessage + "\n" + taskEvidence).lowercase()
+        val corpusCompact = corpus.replace(Regex("[\\s\\p{P}]"), "")
+        val lines = content.lines().map { it.trim() }.filter { it.isNotBlank() && !it.startsWith("#") }
+        if (lines.isEmpty()) return false
+        val tokenRegex = Regex("[a-z0-9_.-]{2,}|[\\u4e00-\\u9fff]{2,}")
+        val tokens = lines.flatMap { line ->
+            tokenRegex.findAll(line.lowercase()).map { it.value }.toList()
+        }.distinct()
+        if (tokens.isEmpty()) return false
+        val matched = tokens.count { tok -> tok in corpus || tok.replace(Regex("[\\s\\p{P}]"), "") in corpusCompact }
+        return matched >= 2 && matched * 100 / tokens.size >= 60
     }
 }

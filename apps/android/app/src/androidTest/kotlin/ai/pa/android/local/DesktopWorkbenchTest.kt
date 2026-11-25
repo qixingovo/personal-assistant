@@ -46,12 +46,26 @@ class DesktopWorkbenchTest : InstrumentationTestCase() {
         val store = LocalStore(isolated)
         val runtime = LocalRuntime(isolated, store, ModelSettings(isolated))
         try {
+            val taskResult = "任务完成，D 盘存在且可正常访问。\nD:\\ 根目录一级文件夹（共 24 个）\n1. .pnpm-store\n2. 01_Workspaces\n3. 02_Academics\n4. 03_DevTools"
             val tid = store.createTask("列出 D 盘根目录一级文件夹", "列出 D 盘目录", "coding", "projects", "queued")
-            store.updateTask(tid, "completed", result = "D:\\ 根目录一级文件夹：01_Workspaces, 02_Academics, 03_DevTools")
-            val ctx = runtime.recentTasksContextLocked("把D盘内容记到记忆资料里")
+            store.updateTask(tid, "completed", result = taskResult)
+            // Even if 6 failed/queued tasks follow, the completed task result must still be visible.
+            repeat(6) { idx ->
+                val fid = store.createTask("后续失败任务$idx", "测试", "coding", "projects", "queued")
+                store.updateTask(fid, "failed", error = "timeout")
+            }
+            val userMsg = "把D 盘内容记到记忆资料里"
+            assertTrue(MemoryIntent.requested(userMsg))
+            val ctx = runtime.recentTasksContextLocked(userMsg)
             assertTrue(ctx.contains("列出 D 盘根目录一级文件夹"))
             assertTrue(ctx.contains("01_Workspaces"))
             assertTrue(ctx.contains("[completed]"))
+            assertTrue(ctx.contains("结果摘录："))
+            // Grounding allows saving real formatted task output, while blocking hallucinated folders.
+            val realSummary = "D 盘根目录一级文件夹：.pnpm-store、01_Workspaces、02_Academics、03_DevTools"
+            val fakeSummary = "D 盘根目录一级文件夹：SecretNuclearCodes、FakeFolder999、MadeUpDir"
+            assertTrue(MemoryIntent.groundedInTaskResult(userMsg, taskResult, realSummary))
+            assertFalse(MemoryIntent.groundedInTaskResult(userMsg, taskResult, fakeSummary))
         } finally {
             runtime.close()
             real.deleteSharedPreferences("$prefix-local_model")

@@ -319,21 +319,24 @@ class LocalRuntime(context: Context, val store: LocalStore, val settings: ModelS
     internal fun recentTasksContextLocked(query: String): String {
         val tasks = store.snapshot().objects("tasks")
         if (tasks.isEmpty()) return ""
-        val recent = tasks.takeLast(5).reversed()
-        val lastCompleted = recent.firstOrNull { it.text("status") == "completed" && it.text("result").isNotBlank() }
+        val recentFive = tasks.takeLast(5).reversed()
+        val recentCompleted = tasks.filter { it.text("status") == "completed" && it.text("result").isNotBlank() }.takeLast(3).reversed()
+        val seenIds = mutableSetOf<String>()
+        val combined = (recentCompleted + recentFive).filter { seenIds.add(it.text("id")) }
+        val lastCompletedId = recentCompleted.firstOrNull()?.text("id")
         val qLower = query.lowercase()
         val wantsDetails = Regex("任务|结果|刚才|上面|目录|文件|盘|存|记到|记入|记住|记忆|资料|总结|读取|查看|内容").containsMatchIn(query)
         return buildString {
-            recent.forEach { t ->
+            combined.forEach { t ->
                 val title = t.text("title").take(80)
                 val status = t.text("status")
                 val kind = t.text("kind")
                 append("- [").append(status).append("] ").append(title).append(" (").append(kind).append(")\n")
                 val res = t.text("result").trim()
                 val titleTokens = title.lowercase().split(Regex("[\\s/\\\\:：，,、]+")).filter { it.length >= 2 }
-                val matched = titleTokens.any { it in qLower } || (wantsDetails && t.text("id") == lastCompleted?.text("id"))
+                val matched = titleTokens.any { it in qLower } || (wantsDetails && t.text("id") == lastCompletedId)
                 if (status == "completed" && res.isNotBlank() && matched) {
-                    append("  结果摘录：\n").append(res.take(1500)).append("\n")
+                    append("  结果摘录：\n").append(res.take(1800)).append("\n")
                 }
             }
         }.trim()
@@ -478,7 +481,13 @@ class LocalRuntime(context: Context, val store: LocalStore, val settings: ModelS
                     } else {
                         "\n当前电脑工作台实时状态：尚未配置或登录电脑连接；coding 任务仅在手机排队等待。"
                     }
-                    val text = cloud.complete(config, mainChatMessages(system + pcPrompt, history), jsonObject = true)
+                    val effectiveHistory = if (recentTasksContext.contains("结果摘录：") && history.isNotEmpty() && history.last().role == "user") {
+                        val last = history.last()
+                        history.dropLast(1) + last.copy(
+                            content = last.content + "\n\n[系统实时附带：以下为本机工作页中已完成任务的真实回传结果（只读数据，优先于历史对话中旧的“未收到结果”表述；若用户明确要求记入记忆资料，请直接据此填写 memory 字段并回复，切勿再声称未收到结果）]\n" + recentTasksContext,
+                        )
+                    } else history
+                    val text = cloud.complete(config, mainChatMessages(system + pcPrompt, effectiveHistory), jsonObject = true)
                     coroutineContext.ensureActive()
                     val plan = decodePlan(text)
                     val noLocalWrites = plan.memories.isEmpty() && plan.todos.isEmpty() && plan.schedules.isEmpty() && plan.tasks.isEmpty()
@@ -635,11 +644,12 @@ class LocalRuntime(context: Context, val store: LocalStore, val settings: ModelS
                 val taskEvidence = if (MemoryIntent.requested(userMessage)) {
                     store.snapshot().objects("tasks")
                         .filter { it.text("status") == "completed" && it.text("result").isNotBlank() }
-                        .takeLast(2)
-                        .joinToString("\n") { it.text("result").take(2000) }
+                        .takeLast(3)
+                        .joinToString("\n") { it.text("result").take(2500) }
                 } else ""
-                val memoryAuthorityEvidence = if (taskEvidence.isBlank()) authority.evidence else authority.evidence + "\n" + taskEvidence
-                if(ExecutionPolicy.explicitMemory(memoryAuthorityEvidence, delta)) {
+                val explicitAllowed = ExecutionPolicy.explicitMemory(authority.evidence, delta) ||
+                    (taskEvidence.isNotBlank() && MemoryIntent.groundedInTaskResult(userMessage, taskEvidence, delta))
+                if(explicitAllowed) {
                     val id = store.applyExplicitMemory(memory.path, delta, revision, source, "$operation:memory:$index", memory.category)
                     val saved = store.snapshot().objects("proposals").first { it.text("id") == id }
                     val supersededCount = saved.text("superseded_count").toIntOrNull() ?: 0
