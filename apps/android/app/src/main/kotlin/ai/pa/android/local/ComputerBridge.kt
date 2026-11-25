@@ -3,7 +3,14 @@ package ai.pa.android.local
 import android.content.Context
 import ai.pa.android.cowork.CoworkApi
 import ai.pa.android.cowork.normalizedServer
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.*
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import java.util.concurrent.TimeUnit
 
 internal data class CodingChangedFile(
     val path: String,
@@ -23,13 +30,38 @@ internal data class ComputerHealth(
     val host: String,
     val codingRunner: String,
     val isolation: String,
+    val online: Boolean = true,
+    val viaCloudAccount: Boolean = false,
+    val accountUsername: String = "",
 )
 
-/** Optional computer connection. Never required by local files, todos, chat or cloud workers. */
+/** Optional computer connection. Supports zero-config same-account cloud relay AND LAN fallback. */
 internal class ComputerBridge(context: Context) {
-    private val prefs = context.applicationContext.getSharedPreferences("cowork_connection", Context.MODE_PRIVATE)
+    private val appContext = context.applicationContext
+    private val prefs = appContext.getSharedPreferences("cowork_connection", Context.MODE_PRIVATE)
+    private val cloudSettings = CloudBackupSettings(appContext)
+    private val json = Json { ignoreUnknownKeys = true }
+    private val jsonMedia = "application/json; charset=utf-8".toMediaType()
+    private val relayClient = OkHttpClient.Builder()
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(30, TimeUnit.SECONDS)
+        .writeTimeout(20, TimeUnit.SECONDS)
+        .followRedirects(false)
+        .followSslRedirects(false)
+        .retryOnConnectionFailure(false)
+        .build()
+
     val address get() = prefs.getString("server", "").orEmpty()
     val hasToken get() = prefs.getString("token", "").orEmpty().isNotBlank()
+
+    private fun activeCloudAccount(): CloudBackupConfig? {
+        val cfg = runCatching { cloudSettings.load() }.getOrNull() ?: return null
+        return cfg.takeIf { it.endpoint.isNotBlank() && it.token.isNotBlank() && it.username.isNotBlank() }
+    }
+
+    val isCloudRelayMode: Boolean get() = activeCloudAccount() != null
+    val cloudUsername: String get() = runCatching { cloudSettings.view().username }.getOrDefault("")
+    val isReady: Boolean get() = isCloudRelayMode || address.isNotBlank()
 
     fun save(server: String, newToken: String, clear: Boolean) {
         val normalized = normalizedServer(server)
@@ -52,28 +84,91 @@ internal class ComputerBridge(context: Context) {
         check(prefs.edit().putString("server", normalized).putString("token", token).commit()) { "保存配对令牌失败" }
         return ComputerHealth(
             host = res.str("host").ifBlank { normalized },
-            codingRunner = res.str("coding_runner").ifBlank { "local" },
+            codingRunner = res.str("coding_runner").ifBlank { "dsh" },
             isolation = "per-task git workspace",
+            online = true,
+            viaCloudAccount = false,
         )
     }
 
     suspend fun healthCheck(): ComputerHealth {
+        val cloud = activeCloudAccount()
+        if (cloud != null) {
+            val res = relayRequest(cloud, "GET", "workbench/status")
+            val online = (res["online"] as? JsonPrimitive)?.booleanOrNull ?: false
+            return ComputerHealth(
+                host = res.str("host").ifBlank { "未检测到在线电脑" },
+                codingRunner = res.str("coding_runner").ifBlank { "dsh" },
+                isolation = "同账号云中继（支持 5G）",
+                online = online,
+                viaCloudAccount = true,
+                accountUsername = res.str("username").ifBlank { cloud.username },
+            )
+        }
         val res = client().get("api", "health")
         return ComputerHealth(
             host = res.str("host").ifBlank { address },
             codingRunner = res.str("coding_runner").ifBlank { res.str("execution").ifBlank { "unknown" } },
             isolation = res.str("isolation"),
+            online = true,
+            viaCloudAccount = false,
         )
     }
 
     private fun client(): CoworkApi {
-        require(address.isNotBlank()) { "先填写可选电脑地址" }
+        require(address.isNotBlank()) { "请先在「设置 → 账号云备份」登录账号，或在底部配置电脑局域网地址" }
         return CoworkApi(address, prefs.getString("token", "").orEmpty())
     }
 
-    /** Disconnect-safe idempotent dispatch: checks existing remote status before triggering /run. */
+    private suspend fun relayRequest(cfg: CloudBackupConfig, method: String, relPath: String, body: JsonObject? = null): JsonObject =
+        withContext(Dispatchers.IO) {
+            val url = cfg.endpoint.trimEnd('/') + "/" + relPath.trimStart('/')
+            val builder = Request.Builder()
+                .url(url)
+                .header("Accept", "application/json")
+                .header("Authorization", "Bearer ${cfg.token}")
+            if (method == "POST") {
+                builder.post((body ?: buildJsonObject {}).toString().toRequestBody(jsonMedia))
+            } else {
+                builder.get()
+            }
+            relayClient.newCall(builder.build()).execute().use { resp ->
+                val raw = resp.body?.string().orEmpty()
+                val obj = runCatching { json.parseToJsonElement(raw) as? JsonObject }.getOrNull()
+                if (!resp.isSuccessful) {
+                    val msg = obj?.str("message")?.ifBlank { null } ?: "云中继请求失败（HTTP ${resp.code}）"
+                    error(msg)
+                }
+                obj ?: error("云中继未返回有效 JSON")
+            }
+        }
+
+    /** Disconnect-safe idempotent dispatch: uses same-account cloud relay automatically when signed in. */
     suspend fun dispatch(task: JsonObject): String {
         val id = task.str("id")
+        val cloud = activeCloudAccount()
+        if (cloud != null) {
+            val existingRemote = prefs.getString("remote-cloud-$id", null)
+            if (existingRemote != null) {
+                val cur = runCatching { relayRequest(cloud, "GET", "workbench/tasks/$existingRemote")["task"] as? JsonObject }.getOrNull()
+                val status = cur?.str("status").orEmpty()
+                if (status in setOf("queued", "running", "cancelling", "completed")) {
+                    return existingRemote
+                }
+            }
+            val created = relayRequest(cloud, "POST", "workbench/tasks", buildJsonObject {
+                put("title", task.str("title"))
+                put("prompt", task.str("prompt"))
+                put("kind", task.str("kind"))
+                put("domain", task.str("domain"))
+                put("request_id", "phone-cloud-$id")
+            })
+            val remote = created.str("id").takeIf { it.matches(Regex("[A-Za-z0-9_-]{4,100}")) }
+                ?: error("云中继返回的任务编号格式错误")
+            check(prefs.edit().putString("remote-cloud-$id", remote).commit()) { "保存云中继任务编号失败" }
+            return remote
+        }
+
         val api = client()
         var remote = prefs.getString("remote-$id", null)
         if (remote != null) {
@@ -99,16 +194,27 @@ internal class ComputerBridge(context: Context) {
     }
 
     suspend fun read(id: String): JsonObject {
+        val cloudRemote = prefs.getString("remote-cloud-$id", null)
+        val cloud = activeCloudAccount()
+        if (cloudRemote != null && cloud != null) {
+            return relayRequest(cloud, "GET", "workbench/tasks/$cloudRemote")
+        }
         val remote = prefs.getString("remote-$id", null) ?: error("此任务尚未发送到电脑")
         return client().get("api", "tasks", remote)
     }
 
     suspend fun cancel(id: String) {
+        val cloudRemote = prefs.getString("remote-cloud-$id", null)
+        val cloud = activeCloudAccount()
+        if (cloudRemote != null && cloud != null) {
+            relayRequest(cloud, "POST", "workbench/tasks/$cloudRemote/cancel")
+            return
+        }
         val remote = prefs.getString("remote-$id", null) ?: return
         client().post("api", "tasks", remote, "cancel")
     }
 
-    fun mapped(id: String) = prefs.contains("remote-$id")
+    fun mapped(id: String) = prefs.contains("remote-cloud-$id") || prefs.contains("remote-$id")
 
     companion object {
         fun parseArtifacts(detail: JsonObject): CodingArtifacts? {

@@ -274,6 +274,50 @@ async function readJsonBody(req, maxBytes = 16 * 1024) {
   return JSON.parse(buf.toString('utf8'));
 }
 
+function userWorkbenchDir(userId) {
+  const { root } = userDirs(userId);
+  const wb = path.join(root, 'workbench');
+  const tasks = path.join(wb, 'tasks');
+  fs.mkdirSync(tasks, { recursive: true, mode: 0o700 });
+  return { wb, tasks, deviceFile: path.join(wb, 'device.json') };
+}
+
+function loadWorkbenchDevice(userId) {
+  const { deviceFile } = userWorkbenchDir(userId);
+  const data = readJsonOrDefault(deviceFile, null);
+  if (!data || typeof data !== 'object') return null;
+  const ageMs = Date.now() - Date.parse(data.lastSeenAt || 0);
+  return {
+    host: String(data.host || ''),
+    codingRunner: String(data.codingRunner || 'dsh'),
+    workspace: String(data.workspace || ''),
+    lastSeenAt: String(data.lastSeenAt || ''),
+    online: Number.isFinite(ageMs) && ageMs >= 0 && ageMs <= 45_000,
+  };
+}
+
+function listWorkbenchTasks(userId) {
+  const { tasks } = userWorkbenchDir(userId);
+  const out = [];
+  for (const name of fs.readdirSync(tasks)) {
+    if (!name.endsWith('.json')) continue;
+    const item = readJsonOrDefault(path.join(tasks, name), null);
+    if (item && typeof item === 'object' && item.id) out.push(item);
+  }
+  return out.sort((a, b) => String(a.createdAt || '').localeCompare(String(b.createdAt || '')));
+}
+
+function loadWorkbenchTask(userId, taskId) {
+  if (!/^[a-zA-Z0-9_-]{4,80}$/.test(taskId)) return null;
+  const { tasks } = userWorkbenchDir(userId);
+  return readJsonOrDefault(path.join(tasks, `${taskId}.json`), null);
+}
+
+function saveWorkbenchTaskAtomic(userId, task) {
+  const { tasks } = userWorkbenchDir(userId);
+  writeJsonAtomic(path.join(tasks, `${task.id}.json`), task);
+}
+
 function makeBackupId() {
   const stamp = new Date().toISOString().replace(/[-:T.Z]/g, '').slice(0, 14);
   const rand = crypto.randomBytes(6).toString('hex');
@@ -532,6 +576,157 @@ const server = http.createServer(async (req, res) => {
           return sendJson(res, 404, { error: 'NOT_FOUND', message: 'Backup snapshot not found' });
         }
         return sendJson(res, 200, { ok: true, deletedId: id });
+      }
+    }
+
+    // --- Same-Account Workbench Relay Endpoints (R6.2 / R6.3) ---
+    if (method === 'POST' && pathname === '/v1/workbench/heartbeat') {
+      let body;
+      try {
+        body = await readJsonBody(req, 8 * 1024);
+      } catch {
+        return sendJson(res, 400, { error: 'INVALID_JSON', message: '请求体格式错误' });
+      }
+      const record = await withLock(async () => {
+        const { deviceFile } = userWorkbenchDir(principal.userId);
+        const rec = {
+          host: sanitizeHeader(body.host || 'Windows-PC', 80),
+          codingRunner: sanitizeHeader(body.coding_runner || body.codingRunner || 'dsh', 32),
+          workspace: sanitizeHeader(body.workspace || '', 240),
+          lastSeenAt: new Date().toISOString(),
+        };
+        writeJsonAtomic(deviceFile, rec);
+        return rec;
+      });
+      return sendJson(res, 200, { ok: true, device: { ...record, online: true } });
+    }
+
+    if (method === 'GET' && pathname === '/v1/workbench/status') {
+      const device = await withLock(async () => loadWorkbenchDevice(principal.userId));
+      return sendJson(res, 200, {
+        ok: true,
+        username: principal.username,
+        online: Boolean(device && device.online),
+        host: device ? device.host : '',
+        coding_runner: device ? device.codingRunner : '',
+        workspace: device ? device.workspace : '',
+        last_seen_at: device ? device.lastSeenAt : '',
+      });
+    }
+
+    if (method === 'POST' && pathname === '/v1/workbench/tasks') {
+      let body;
+      try {
+        body = await readJsonBody(req, 64 * 1024);
+      } catch {
+        return sendJson(res, 400, { error: 'INVALID_JSON', message: '请求体格式错误' });
+      }
+      const title = String(body.title || '').trim().slice(0, 200);
+      const prompt = String(body.prompt || '').trim().slice(0, 16000);
+      const kind = String(body.kind || 'coding').trim();
+      const domain = String(body.domain || 'projects').trim();
+      const requestId = String(body.request_id || '').trim().slice(0, 128);
+      if (!title || !prompt) {
+        return sendJson(res, 400, { error: 'INVALID_TASK', message: '任务标题和需求不能为空' });
+      }
+      const task = await withLock(async () => {
+        const existingList = listWorkbenchTasks(principal.userId);
+        if (requestId) {
+          const hit = existingList.find((t) => t.requestId === requestId);
+          if (hit) return hit;
+        }
+        // Keep last 40 tasks per account to bound disk usage.
+        if (existingList.length >= 40) {
+          const { tasks } = userWorkbenchDir(principal.userId);
+          for (const old of existingList.slice(0, existingList.length - 39)) {
+            if (old.status !== 'queued' && old.status !== 'running') {
+              try { fs.unlinkSync(path.join(tasks, `${old.id}.json`)); } catch {}
+            }
+          }
+        }
+        const nowIso = new Date().toISOString();
+        const created = {
+          id: `wb_${crypto.randomBytes(8).toString('hex')}`,
+          requestId,
+          title,
+          prompt,
+          kind,
+          domain,
+          status: 'queued',
+          final: '',
+          error: '',
+          artifacts: null,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        };
+        saveWorkbenchTaskAtomic(principal.userId, created);
+        return created;
+      });
+      return sendJson(res, 200, { ok: true, id: task.id, task });
+    }
+
+    if (method === 'POST' && pathname === '/v1/workbench/claim') {
+      const claimed = await withLock(async () => {
+        const all = listWorkbenchTasks(principal.userId);
+        const cancellingIds = all.filter((t) => t.status === 'cancelling').map((t) => t.id);
+        const next = all.find((t) => t.status === 'queued') || null;
+        if (next) {
+          next.status = 'running';
+          next.updatedAt = new Date().toISOString();
+          saveWorkbenchTaskAtomic(principal.userId, next);
+        }
+        return { task: next, cancellingIds };
+      });
+      return sendJson(res, 200, { ok: true, task: claimed.task, cancelling_ids: claimed.cancellingIds });
+    }
+
+    const wbTaskMatch = pathname.match(/^\/v1\/workbench\/tasks\/([a-zA-Z0-9_-]{4,80})(?:\/(cancel|complete))?$/);
+    if (wbTaskMatch) {
+      const taskId = wbTaskMatch[1];
+      const action = wbTaskMatch[2] || '';
+      if (method === 'GET' && !action) {
+        const task = await withLock(async () => loadWorkbenchTask(principal.userId, taskId));
+        if (!task) return sendJson(res, 404, { error: 'NOT_FOUND', message: '未找到该云中继任务' });
+        return sendJson(res, 200, { ok: true, task, artifacts: task.artifacts || null });
+      }
+      if (method === 'POST' && action === 'cancel') {
+        const task = await withLock(async () => {
+          const cur = loadWorkbenchTask(principal.userId, taskId);
+          if (!cur) return null;
+          if (cur.status === 'queued') {
+            cur.status = 'cancelled';
+            cur.error = '用户已取消排队任务';
+          } else if (cur.status === 'running') {
+            cur.status = 'cancelling';
+          }
+          cur.updatedAt = new Date().toISOString();
+          saveWorkbenchTaskAtomic(principal.userId, cur);
+          return cur;
+        });
+        if (!task) return sendJson(res, 404, { error: 'NOT_FOUND', message: '未找到该云中继任务' });
+        return sendJson(res, 200, { ok: true, task });
+      }
+      if (method === 'POST' && action === 'complete') {
+        let body;
+        try {
+          body = await readJsonBody(req, 256 * 1024);
+        } catch {
+          return sendJson(res, 400, { error: 'INVALID_JSON', message: '请求体格式错误或超过 256 KB' });
+        }
+        const task = await withLock(async () => {
+          const cur = loadWorkbenchTask(principal.userId, taskId);
+          if (!cur) return null;
+          const nextStatus = ['completed', 'failed', 'cancelled'].includes(String(body.status)) ? String(body.status) : 'completed';
+          cur.status = nextStatus;
+          cur.final = String(body.final || '').slice(0, 40_000);
+          cur.error = String(body.error || '').slice(0, 2000);
+          cur.artifacts = body.artifacts && typeof body.artifacts === 'object' ? body.artifacts : null;
+          cur.updatedAt = new Date().toISOString();
+          saveWorkbenchTaskAtomic(principal.userId, cur);
+          return cur;
+        });
+        if (!task) return sendJson(res, 404, { error: 'NOT_FOUND', message: '未找到该云中继任务' });
+        return sendJson(res, 200, { ok: true, task });
       }
     }
 

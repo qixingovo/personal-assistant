@@ -8,12 +8,14 @@ $startupDir = [Environment]::GetFolderPath('Startup')
 $vbsPath = Join-Path $startupDir 'PA-Workbench-DSH.vbs'
 $serverPy = Join-Path $coworkDir 'server.py'
 $gatewayPy = Join-Path $coworkDir 'mobile_gateway.py'
+$relayPy = Join-Path $coworkDir 'relay_worker.py'
 
 # Use python.exe (not pythonw.exe) with WScript windowStyle=0 so uvicorn has valid stdio while staying 100% windowless.
 $vbs = @"
 Set sh = CreateObject("WScript.Shell")
 sh.Run """$py"" ""$serverPy""", 0, False
 sh.Run """$py"" ""$gatewayPy""", 0, False
+sh.Run """$py"" ""$relayPy"" daemon", 0, False
 "@
 [System.IO.File]::WriteAllText($vbsPath, $vbs, [System.Text.Encoding]::Default)
 Write-Host "已安装 Windows 开机后台静默自启：$vbsPath" -ForegroundColor Green

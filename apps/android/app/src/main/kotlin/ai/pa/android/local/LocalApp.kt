@@ -1339,17 +1339,26 @@ internal fun Work(
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text("电脑编程工作台（隔离工作区）", style = MaterialTheme.typography.titleSmall, color = TodayPalette.Ink)
-                            Text("此任务默认留在手机等待。连接电脑后由你确认发送；断线后先核对原状态，不盲目重发。", style = MaterialTheme.typography.bodySmall, color = TodayPalette.Warning.text)
-                            if(m.computerAddress.isBlank()) {
-                                Text("请到「设置 → 模型服务」底部用 6 位配对码一键连接电脑。", style = MaterialTheme.typography.bodySmall, color = TodayPalette.InkSecondary)
+                            Text("电脑编程工作台（本机 DSH / 同账号直连）", style = MaterialTheme.typography.titleSmall, color = TodayPalette.Ink)
+                            if (m.computer.isCloudRelayMode) {
+                                Text("已通过账号「${m.computer.cloudUsername}」自动连接（免 IP / 支持 5G）；任务会进入电脑 DeepSeek Harness 的 dsh-inbox 目录。", style = MaterialTheme.typography.bodySmall, color = TodayPalette.Primary)
+                            } else {
+                                Text("此任务默认留在手机等待。在「设置 → 账号云备份」登录账号即可与电脑同账号自动连接，也可手动配置局域网地址。", style = MaterialTheme.typography.bodySmall, color = TodayPalette.Warning.text)
+                            }
+                            if (!m.computer.isReady && m.computerAddress.isBlank()) {
+                                Text("请到「设置 → 账号云备份」登录账号（电脑登录同一账号即自动连），或在模型设置底部配对局域网地址。", style = MaterialTheme.typography.bodySmall, color = TodayPalette.InkSecondary)
                             } else {
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     TextButton(onClick = { m.dispatchComputer(taskId) }, enabled = !m.busy) { Text("确认发送到电脑") }
-                                    if(m.computer.mapped(taskId)) {
+                                    if (m.computer.mapped(taskId)) {
                                         TextButton(onClick = { m.fetchComputer(taskId) }, enabled = !m.busy) { Text("读取状态与产物") }
                                         TextButton(onClick = { m.cancelComputer(taskId) }, enabled = !m.busy) { Text("请求停止") }
+                                    } else {
+                                        TextButton(onClick = { m.checkComputerHealth() }, enabled = !m.busy) { Text("查电脑在线") }
                                     }
+                                }
+                                if (m.computerStatus.isNotBlank()) {
+                                    Text(m.computerStatus, style = MaterialTheme.typography.bodySmall, color = TodayPalette.InkSecondary)
                                 }
                             }
                             if (art != null) {
@@ -1803,10 +1812,18 @@ private fun Settings(m: LocalViewModel, dismiss: () -> Unit) {
             if(m.modelDiagnostic.isNotBlank()) SelectionContainer { Text(m.modelDiagnostic, style = MaterialTheme.typography.bodySmall) }
             Text("诊断结果仅保留在本次应用内存中，不写入聊天、任务或日志。", style = MaterialTheme.typography.labelSmall, color = TodayPalette.Muted)
             HorizontalDivider()
-            Text("可选：Windows 电脑工作台（R6）", fontWeight = FontWeight.SemiBold)
-            Text("仅用于编程和电脑文件任务；日常对话、资料、待办与云备份完全不依赖电脑。", style = MaterialTheme.typography.bodySmall)
-            OutlinedTextField(pc, { pc = it }, label = { Text("电脑局域网地址（如 http://192.168.1.x:9901）") }, singleLine = true)
-            OutlinedTextField(pcPairCode, { pcPairCode = it.filter(Char::isDigit).take(6) }, label = { Text("6 位一次性配对码（推荐，电脑启动时显示）") }, singleLine = true)
+            Text("可选：Windows 电脑工作台（R6 · 本机 DSH）", fontWeight = FontWeight.SemiBold)
+            if (m.computer.isCloudRelayMode) {
+                Text("已通过账号「${m.computer.cloudUsername}」自动连接电脑工作台（免填 IP 与配对码，5G 也可直连）。在电脑运行 login-account.cmd 登录同一账号即可自动上线。", style = MaterialTheme.typography.bodySmall, color = TodayPalette.Primary)
+                TextButton(onClick = { m.checkComputerHealth() }, enabled = !m.busy) { Text("检查电脑在线状态") }
+            } else {
+                Text("推荐直接在「设置 → 云端加密备份」登录账号，电脑登录同一账号即自动直连；也可在下方手动填写局域网地址。", style = MaterialTheme.typography.bodySmall)
+            }
+            if (m.computerStatus.isNotBlank()) {
+                Text(m.computerStatus, style = MaterialTheme.typography.bodySmall, color = TodayPalette.Primary)
+            }
+            OutlinedTextField(pc, { pc = it }, label = { Text("备用局域网地址（同账号已连时可留空）") }, singleLine = true)
+            OutlinedTextField(pcPairCode, { pcPairCode = it.filter(Char::isDigit).take(6) }, label = { Text("6 位一次性配对码（仅局域网直连需要）") }, singleLine = true)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 TextButton(
                     onClick = { m.pairComputer(pc, pcPairCode) { pcPairCode = "" } },
@@ -1814,11 +1831,8 @@ private fun Settings(m: LocalViewModel, dismiss: () -> Unit) {
                 ) { Text("一键配对") }
                 TextButton(
                     onClick = { m.checkComputerHealth() },
-                    enabled = m.computerAddress.isNotBlank() && !m.busy,
+                    enabled = (m.computer.isReady || m.computerAddress.isNotBlank()) && !m.busy,
                 ) { Text("测试连接") }
-            }
-            if (m.computerStatus.isNotBlank()) {
-                Text(m.computerStatus, style = MaterialTheme.typography.bodySmall, color = TodayPalette.Primary)
             }
             OutlinedTextField(pcToken, { pcToken = it }, label = { Text("或手动填写电脑连接令牌（可选）") }, visualTransformation = PasswordVisualTransformation())
             Row { Checkbox(pcClear, { pcClear = it }); Text("清除旧电脑令牌", Modifier.padding(top = 12.dp)) }

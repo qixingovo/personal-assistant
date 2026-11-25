@@ -219,3 +219,17 @@ def test_dsh_runner_executes_in_isolated_workspace_and_collects_diff(tmp_path, m
         assert any(f['path'].endswith('hello_dsh.py') for f in art['changed_files'])
         assert (tmp_path / 'data' / 'workers' / tid / 'outputs' / 'dsh_session.txt').read_text(encoding='utf-8').strip() == 'session-dsh-gui-123'
 
+
+def test_relay_worker_auth_derivation_and_session_persistence(tmp_path):
+    import relay_worker
+    u, v1 = relay_worker.derive_auth_verifier('  Alice_01 ', 'MySecret99')
+    u2, v2 = relay_worker.derive_auth_verifier('alice_01', 'MySecret99')
+    assert u == 'alice_01' and u2 == 'alice_01'
+    assert v1 == v2 and len(v1) == 43 and '=' not in v1
+    sess_file = tmp_path / 'account-session.json'
+    relay_worker.save_session('https://photo.qixingovo.cn/pa-backup/v1/', u, 'tok_abc123456789012345', sess_file)
+    loaded = relay_worker.load_session(sess_file)
+    assert loaded['username'] == 'alice_01'
+    assert loaded['endpoint'] == 'https://photo.qixingovo.cn/pa-backup/v1'
+    assert loaded['token'] == 'tok_abc123456789012345'
+

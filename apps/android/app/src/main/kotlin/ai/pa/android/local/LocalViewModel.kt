@@ -67,7 +67,14 @@ internal class LocalViewModel @JvmOverloads constructor(app: Application, val ru
     fun checkComputerHealth() = action {
         val info = computer.healthCheck()
         withContext(Dispatchers.Main) {
-            computerStatus = "连接正常：${info.host} · 执行器 ${info.codingRunner}"
+            computerStatus = when {
+                info.viaCloudAccount && info.online ->
+                    "同账号已自动连接：${info.host}（在线 · 执行器 ${info.codingRunner} · 支持 5G）"
+                info.viaCloudAccount && !info.online ->
+                    "已绑定同账号（${info.accountUsername}），但电脑端当前离线；在电脑登录同一账号后自动上线。"
+                else ->
+                    "局域网连接正常：${info.host} · 执行器 ${info.codingRunner}"
+            }
         }
     }
     fun dispatchComputer(id: String) = action {
