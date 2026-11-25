@@ -2,9 +2,9 @@
 
 > 快照日期：2026-11-25
 >
-> 当前工作项：`R6-Relay / CR-037 / LOG-123`
+> 当前工作项：`CR-038 / LOG-124`
 >
-> 当前开发版本：`0.10.2 / versionCode 63`（R6 同账号云中继自动连接本机 DSH 工作台，免 IP/免配对码/支持 5G + Windows 后台静默自启；**已发布至 `latest.json`** 并完成私有分支 Git 备份）
+> 当前开发版本：`0.10.3 / versionCode 64`（CR-038 主对话实时注入电脑工作台在线状态；含 R6 同账号自动连接本机 DSH 工作台 + CR-036 + R5 + R2；**已发布至 `latest.json`** 并完成私有分支 Git 备份）
 > 本文优先描述当前现场。早期路线、日志和旧 APK 仅作历史证据，不代表最新发布状态。
 
 ## 1. 接手后先看这里
@@ -30,8 +30,8 @@
   - 凭据：`apps/android/keystore.properties`（已被 `.gitignore:26` 忽略）
   - 主题：`CN=Personal Assistant, OU=Android, O=Qixing, L=Shanghai, ST=Shanghai, C=CN`（RSA 4096，v2+v3）
   - 证书 SHA-256：`81c5d9a67cce60ffc8a5ea6329d299659d3148225154cecf9b214c0fe71da785`
-- 默认清单 `latest.json` **已发布切换为 `0.10.2 / versionCode 63`**（`https://photo.qixingovo.cn/app-updates/personal-assistant/personal-assistant-0.10.2.apk`，大小 `19,844,247` 字节，SHA-256 `5d49b36a86615604007ee22f87dc6b3f1a0525b06d1889ee46de2a7a942a590e`，实时 HTTPS 与服务器 `sha256sum` 已核对一致，见 `trials/r6-0102-publish.txt`、`trials/r6-0102-https.txt`）。
-- 与 `0.7.7`～`0.10.1` 沿用同一把 `CN=Personal Assistant` RSA-4096 正式签名证书，用户真机可直接应用内覆盖升级至 `0.10.2` 并保留本地数据。等待用户真机实测反馈（G2 / G5 / G6）。
+- 默认清单 `latest.json` **已发布切换为 `0.10.3 / versionCode 64`**（`https://photo.qixingovo.cn/app-updates/personal-assistant/personal-assistant-0.10.3.apk`，大小 `19,844,247` 字节，SHA-256 `97894ed28d46eb69079e4563cd70422bff8527dcb7a39600bffaa922cc3fd2e0`，实时 HTTPS 与服务器 `sha256sum` 已核对一致，见 `trials/cr038-0103-publish.txt`、`trials/cr038-0103-https.txt`）。
+- 与 `0.7.7`～`0.10.2` 沿用同一把 `CN=Personal Assistant` RSA-4096 正式签名证书，用户真机可直接应用内覆盖升级至 `0.10.3` 并保留本地数据。等待用户真机实测反馈（G2 / G5 / G6）。
 - 模拟器 `emulator-5554` 当前安装的是用于 R8 冷启动冒烟的 `0.7.7 / 52` R8 正式签名版（非 Debug），无遗留测试包或临时诊断脚本。
 
 ## 2. 下一步建议与授权边界
