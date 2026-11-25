@@ -33,6 +33,33 @@ class DesktopWorkbenchTest : InstrumentationTestCase() {
         assertEquals("t2", notice.taskId)
     }
 
+    fun testMainChatCanReadCompletedTaskResultsForR67() {
+        val real = instrumentation.targetContext
+        val root = java.io.File(real.cacheDir, "r67-task-read-${UUID.randomUUID()}").apply { mkdirs() }
+        val prefix = root.name
+        val isolated = object : ContextWrapper(real) {
+            override fun getApplicationContext(): Context = this
+            override fun getFilesDir(): java.io.File = root
+            override fun getSharedPreferences(name: String, mode: Int) =
+                real.getSharedPreferences("$prefix-$name", mode)
+        }
+        val store = LocalStore(isolated)
+        val runtime = LocalRuntime(isolated, store, ModelSettings(isolated))
+        try {
+            val tid = store.createTask("列出 D 盘根目录一级文件夹", "列出 D 盘目录", "coding", "projects", "queued")
+            store.updateTask(tid, "completed", result = "D:\\ 根目录一级文件夹：01_Workspaces, 02_Academics, 03_DevTools")
+            val ctx = runtime.recentTasksContextLocked("把D盘内容记到记忆资料里")
+            assertTrue(ctx.contains("列出 D 盘根目录一级文件夹"))
+            assertTrue(ctx.contains("01_Workspaces"))
+            assertTrue(ctx.contains("[completed]"))
+        } finally {
+            runtime.close()
+            real.deleteSharedPreferences("$prefix-local_model")
+            real.deleteSharedPreferences("$prefix-tool_registry_v1")
+            root.deleteRecursively()
+        }
+    }
+
     fun testPairingHealthDisconnectSafeDispatchAndArtifactsParsing() = runBlocking {
         val real = instrumentation.targetContext
         val prefix = "r6-pc-${UUID.randomUUID()}"
