@@ -258,13 +258,14 @@ internal class LocalViewModel @JvmOverloads constructor(app: Application, val ru
         val name = uri.lastPathSegment?.substringAfterLast('/') ?: "xiaomi-health.csv"
         val raw = app.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
             ?: throw IllegalStateException("无法读取所选健康数据文件")
-        val metrics = XiaomiHealthConnector.parseXiaomiHealthExport(name, raw)
+        val days = XiaomiHealthConnector.parseXiaomiHealthExportMultiDay(name, raw)
         runtime.connectors.settings.setXiaomiHealth(true)
-        runtime.connectors.settings.saveImportedHealth(metrics)
+        runtime.connectors.settings.saveHealthHistory(days)
+        val latest = days.last()
         val snap = runtime.connectors.refresh(store.snapshot().rows("todos"))
         withContext(Dispatchers.Main) {
             connectorsSnapshot = snap
-            connectorMessage = "已导入小米健康数据（${metrics.date}：步数 ${metrics.steps}、睡眠 ${AppUsageConnector.formatMinutes(metrics.sleepMinutes)}）。"
+            connectorMessage = "已导入小米健康 ${days.size} 天数据（最新 ${latest.date}：步数 ${latest.steps}、睡眠 ${AppUsageConnector.formatMinutes(latest.sleepMinutes)}）。"
         }
     }
 

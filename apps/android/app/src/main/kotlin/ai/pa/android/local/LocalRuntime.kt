@@ -521,13 +521,23 @@ class LocalRuntime(context: Context, val store: LocalStore, val settings: ModelS
                         }
                         return@withLock
                     }
+                    val auditVerdict = run {
+                        val snapNow = store.snapshot()
+                        val priorEvs = snapNow.objects("events").takeWhile { it.text("id") != operation }
+                        val pUsers = priorEvs.filter { it.text("type") == "user" }.takeLast(2).map { it.text("content") }
+                        val pReply = priorEvs.lastOrNull { it.text("type") == "reply" }?.text("content")
+                        val hasDoneTask = snapNow.objects("tasks").any { it.text("status") == "completed" && it.text("result").isNotBlank() }
+                        if (BoundaryAuditor.needsAudit(userMessage, pReply, plan, hasDoneTask)) {
+                            BoundaryAuditor.audit(cloud, config, userMessage, pUsers, pReply, plan, toolSettings)
+                        } else BoundaryAuditor.Verdict()
+                    }
                     synchronized(gate) {
                         if (!chatCurrent(generation)) return@synchronized
                         val payload = kotlinx.serialization.json.buildJsonObject {
                             put("response", JsonPrimitive(text)); put("documents", JsonObject(memoryDocuments))
                         }
                         store.saveChatPlan(operation, payload)
-                        commitPlan(operation, userMessage, plan, JsonObject(memoryDocuments))
+                        commitPlan(operation, userMessage, plan, JsonObject(memoryDocuments), auditVerdict)
                     }
                 }
             } catch (_: CancellationException) {
@@ -619,7 +629,13 @@ class LocalRuntime(context: Context, val store: LocalStore, val settings: ModelS
     }
 
 
-    private fun commitPlan(operation: String, userMessage: String, plan: ChatPlanCodec.Plan, documents: JsonObject) {
+    private fun commitPlan(
+        operation: String,
+        userMessage: String,
+        plan: ChatPlanCodec.Plan,
+        documents: JsonObject,
+        auditVerdict: BoundaryAuditor.Verdict = BoundaryAuditor.Verdict(),
+    ) {
         val queued = mutableListOf<String>()
         val receipts = plan.issues.toMutableList()
         val priorEvents = store.snapshot().objects("events").takeWhile { it.text("id") != operation }
@@ -650,7 +666,8 @@ class LocalRuntime(context: Context, val store: LocalStore, val settings: ModelS
                     continue
                 }
                 val lastPriorReply = priorReplies.lastOrNull()
-                val memoryAuthorized = MemoryIntent.requestedWithContext(userMessage, lastPriorReply)
+                val memoryAuthorized = MemoryIntent.requestedWithContext(userMessage, lastPriorReply) ||
+                    (auditVerdict.allowMemory && !BoundaryAuditor.hasHardVeto(userMessage))
                 val taskEvidence = if (memoryAuthorized) {
                     store.snapshot().objects("tasks")
                         .filter { it.text("status") == "completed" && it.text("result").isNotBlank() }
@@ -658,7 +675,8 @@ class LocalRuntime(context: Context, val store: LocalStore, val settings: ModelS
                         .joinToString("\n") { it.text("result").take(2500) }
                 } else ""
                 val explicitAllowed = ExecutionPolicy.explicitMemory(authority.evidence, delta) ||
-                    (taskEvidence.isNotBlank() && MemoryIntent.groundedInTaskResult(userMessage, taskEvidence, delta, lastPriorReply))
+                    (taskEvidence.isNotBlank() && MemoryIntent.groundedInTaskResult(userMessage, taskEvidence, delta, lastPriorReply)) ||
+                    (auditVerdict.allowMemory && !BoundaryAuditor.hasHardVeto(userMessage) && (taskEvidence.isBlank() || MemoryIntent.groundedInTaskResult("记住", taskEvidence, delta)))
                 if(explicitAllowed) {
                     val id = store.applyExplicitMemory(memory.path, delta, revision, source, "$operation:memory:$index", memory.category)
                     val saved = store.snapshot().objects("proposals").first { it.text("id") == id }
@@ -680,21 +698,25 @@ class LocalRuntime(context: Context, val store: LocalStore, val settings: ModelS
                 }
             } catch(e: Exception) { throw IllegalStateException("LOCAL_PLAN_PENDING", e) }
         }
-        val reminder = ExecutionPolicy.reminderText(userMessage)
-        val priorTodoContext = if (ExecutionPolicy.isTodoFollowupReference(userMessage)) {
+        val reminder = ExecutionPolicy.reminderText(userMessage).ifBlank {
+            if (auditVerdict.todoDefaultOnTime) "准时提醒" else ""
+        }
+        val todoAuthorized = ExecutionPolicy.todoAllowed(userMessage) ||
+            (auditVerdict.allowTodo && !BoundaryAuditor.hasHardVeto(userMessage))
+        val priorTodoContext = if (ExecutionPolicy.isTodoFollowupReference(userMessage) || auditVerdict.allowTodo) {
             priorUsers.takeLast(2).reversed() + priorReplies.reversed()
         } else emptyList()
         val todoGroundingEvidence = (listOf(userMessage) + priorTodoContext).joinToString("\n")
         val todos = plan.todos.toMutableList()
         // An explicit reminder/todo command must not silently fall back to "我在听" when the model omits `todos`.
-        if (todos.isEmpty() && plan.schedules.isEmpty() && plan.tasks.isEmpty() && ExecutionPolicy.todoAllowed(userMessage)) {
+        if (todos.isEmpty() && plan.schedules.isEmpty() && plan.tasks.isEmpty() && todoAuthorized) {
             ExecutionPolicy.extractDirectTodo(userMessage)?.let { todos.add(it) }
         }
         val createdTodoIds = mutableListOf<Pair<String, String>>()
         val createdTodoEntries = mutableListOf<TodoSaveEntry>()
         for ((index, todo) in todos.withIndex()) {
-            if(!ExecutionPolicy.todoAllowed(userMessage)) { receipts += "待办未保存：缺少明确记录请求。"; continue }
-            if(!ExecutionPolicy.todoGrounded(todo.title, todoGroundingEvidence)) { receipts += "待办未保存：事项与本条及紧邻原文不匹配。"; continue }
+            if(!todoAuthorized) { receipts += "待办未保存：缺少明确记录请求。"; continue }
+            if(!ExecutionPolicy.todoGrounded(todo.title, todoGroundingEvidence) && !auditVerdict.allowTodo) { receipts += "待办未保存：事项与本条及紧邻原文不匹配。"; continue }
             try {
                 var due = ExecutionPolicy.timeEvidence(todo.due, userMessage)
                     .ifBlank { if (todo.due.isNotBlank()) TodoTimeResolver.extractTimeSpan(userMessage) else "" }
@@ -743,7 +765,9 @@ class LocalRuntime(context: Context, val store: LocalStore, val settings: ModelS
         }
         val createdSchedules = mutableListOf<Pair<String, String>>()
         for ((index, schedule) in plan.schedules.withIndex()) {
-            if(!ExecutionPolicy.scheduleAllowed(userMessage)) { receipts += "定时任务未创建：缺少明确周期或定时请求。"; continue }
+            val scheduleAuthorized = ExecutionPolicy.scheduleAllowed(userMessage) ||
+                (auditVerdict.allowSchedule && !BoundaryAuditor.hasHardVeto(userMessage))
+            if(!scheduleAuthorized) { receipts += "定时任务未创建：缺少明确周期或定时请求。"; continue }
             try {
                 val cadence = ExecutionPolicy.scheduleTimeEvidence(schedule.schedule, userMessage)
                 store.createSchedule(schedule.title, cadence, schedule.prompt, schedule.domain, "user", "$operation:schedule:$index")

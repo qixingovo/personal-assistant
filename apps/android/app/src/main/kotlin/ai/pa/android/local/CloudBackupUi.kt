@@ -51,20 +51,18 @@ internal fun CloudBackupSection(m: LocalViewModel) {
                     if (view.configured) TodayPalette.Success else TodayPalette.Neutral,
                 )
             }
-            Text(
-                if (view.loggedIn) {
-                    "已自动绑定专属访问 Token 与本机 AES-256 加密密钥（服务器只存密文并保留最近 10 份，不存密码与密钥）；换新机登录同一账号即可恢复。"
-                } else {
-                    "登录或注册账号后，自动签发专属访问 Token 并按账号密码在手机本地派生 AES-256 加密密钥，无需手动复制 Token 或另记口令；备份含个人资料、待办、聊天与任务，不含 API Key。"
-                },
-                style = MaterialTheme.typography.bodySmall,
-                color = TodayPalette.InkSecondary,
-            )
+            if (!view.loggedIn) {
+                Text(
+                    "登录同一账号可云端加密备份，并免 IP 自动直连电脑工作台。",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = TodayPalette.Muted,
+                )
+            }
             if (view.lastBackupAt.isNotBlank() || view.lastBackupStatus.isNotBlank()) {
                 val timeLabel = LibraryPresentation.formatCompactTime(view.lastBackupAt)
                 Text(
                     buildString {
-                        if (timeLabel.isNotBlank()) append("最近成功：$timeLabel")
+                        if (timeLabel.isNotBlank()) append("最近备份：$timeLabel")
                         if (view.lastBackupStatus.isNotBlank()) {
                             if (isNotEmpty()) append(" · ")
                             append(view.lastBackupStatus)
@@ -101,10 +99,7 @@ internal fun CloudBackupSection(m: LocalViewModel) {
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Column(Modifier.weight(1f)) {
-                        Text("Wi-Fi 每日自动备份", style = MaterialTheme.typography.bodyMedium, color = TodayPalette.Ink)
-                        Text("默认关闭；开启后仅在连接 Wi-Fi 时每日自动加密上传", style = MaterialTheme.typography.labelSmall, color = TodayPalette.Muted)
-                    }
+                    Text("Wi-Fi 每日自动备份", style = MaterialTheme.typography.bodyMedium, color = TodayPalette.Ink)
                     Switch(
                         checked = view.autoWifiEnabled,
                         onCheckedChange = m::setCloudAutoWifi,

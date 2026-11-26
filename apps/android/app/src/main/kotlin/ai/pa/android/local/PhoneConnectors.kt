@@ -91,24 +91,45 @@ internal class ConnectorSettings(context: Context) {
     }
 
     fun saveImportedHealth(metrics: HealthDayMetrics) {
-        prefs.edit().putString(KEY_MI_IMPORT_JSON, json.encodeToString(metrics)).apply()
+        saveHealthHistory(listOf(metrics))
     }
 
-    fun loadImportedHealth(): HealthDayMetrics? {
-        val raw = prefs.getString(KEY_MI_IMPORT_JSON, null) ?: return null
-        return runCatching { json.decodeFromString<HealthDayMetrics>(raw) }.getOrNull()
+    fun saveHealthHistory(days: List<HealthDayMetrics>) {
+        val merged = (loadHealthHistory() + days)
+            .filter { it.date.isNotBlank() }
+            .associateBy { it.date }
+            .values
+            .sortedBy { it.date }
+            .takeLast(14)
+        prefs.edit().putString(KEY_MI_IMPORT_JSON, json.encodeToString(merged)).apply()
     }
+
+    fun loadHealthHistory(): List<HealthDayMetrics> {
+        val raw = prefs.getString(KEY_MI_IMPORT_JSON, null) ?: return emptyList()
+        return runCatching { json.decodeFromString<List<HealthDayMetrics>>(raw) }.getOrNull()
+            ?: runCatching { listOf(json.decodeFromString<HealthDayMetrics>(raw)) }.getOrDefault(emptyList())
+    }
+
+    fun loadImportedHealth(): HealthDayMetrics? = loadHealthHistory().lastOrNull()
 
     fun computeTodayStepsFromSensor(totalSinceBoot: Float): Int {
         val today = LocalDate.now().toString()
         val savedDate = prefs.getString(KEY_STEP_BASE_DATE, "")
         val savedBase = prefs.getFloat(KEY_STEP_BASE_COUNT, -1f)
         val total = totalSinceBoot.toInt().coerceAtLeast(0)
-        if (savedDate != today || savedBase < 0f || total < savedBase.toInt()) {
+        val steps = if (savedDate != today || savedBase < 0f || total < savedBase.toInt()) {
             prefs.edit().putString(KEY_STEP_BASE_DATE, today).putFloat(KEY_STEP_BASE_COUNT, total.toFloat()).apply()
-            return 0
+            0
+        } else {
+            (total - savedBase.toInt()).coerceAtLeast(0)
         }
-        return (total - savedBase.toInt()).coerceAtLeast(0)
+        if (steps > 0) {
+            val existingToday = loadHealthHistory().firstOrNull { it.date == today }
+            val updated = (existingToday ?: HealthDayMetrics(date = today, source = "本机步数传感器"))
+                .let { cur -> if (steps > cur.steps) cur.copy(steps = steps) else cur }
+            saveHealthHistory(listOf(updated))
+        }
+        return steps
     }
 
     companion object {
@@ -206,6 +227,7 @@ internal data class XiaomiHealthSnapshot(
     val hasHealthConnectPermission: Boolean = false,
     val hasActivityPermission: Boolean = false,
     val metrics: HealthDayMetrics? = null,
+    val recentDays: List<HealthDayMetrics> = emptyList(),
     val note: String = "",
 )
 
@@ -398,6 +420,51 @@ internal object SystemCalendarConnector {
 }
 
 internal object AppUsageConnector {
+    internal data class RawUsageEvent(val packageName: String, val eventType: Int, val timestamp: Long)
+
+    private val IGNORED_PACKAGES = setOf(
+        "android",
+        "com.android.systemui",
+        "com.miui.home",
+        "com.miui.aod",
+        "com.miui.securitycenter",
+        "com.android.launcher",
+        "com.android.launcher3",
+        "com.google.android.apps.nexuslauncher",
+        "com.huawei.android.launcher",
+        "com.oppo.launcher",
+        "com.bbk.launcher2",
+    )
+
+    private val KNOWN_APP_LABELS = mapOf(
+        "com.tencent.mm" to "微信",
+        "com.tencent.mobileqq" to "QQ",
+        "tv.danmaku.bili" to "哔哩哔哩",
+        "com.ss.android.ugc.aweme" to "抖音",
+        "com.xingin.xhs" to "小红书",
+        "com.eg.android.AlipayGphone" to "支付宝",
+        "com.taobao.taobao" to "淘宝",
+        "com.jingdong.app.mall" to "京东",
+        "com.xunmeng.pinduoduo" to "拼多多",
+        "com.sina.weibo" to "微博",
+        "com.zhihu.android" to "知乎",
+        "com.netease.cloudmusic" to "网易云音乐",
+        "com.tencent.qqmusic" to "QQ音乐",
+        "com.autonavi.minimap" to "高德地图",
+        "com.baidu.BaiduMap" to "百度地图",
+        "com.sankuai.meituan" to "美团",
+        "com.miui.gallery" to "小米相册",
+        "com.google.android.apps.photos" to "Google 相册",
+        "com.mi.health" to "小米运动健康",
+        "com.netease.uu.remote" to "UU远程",
+        "com.netease.uuremote" to "UU远程",
+        "com.android.chrome" to "Chrome",
+        "com.microsoft.emmx" to "Edge",
+        "com.deepseek.chat" to "DeepSeek",
+        "com.openai.chatgpt" to "ChatGPT",
+        "com.larus.nova" to "豆包",
+    )
+
     fun hasPermission(context: Context): Boolean {
         val appOps = context.getSystemService(Context.APP_OPS_SERVICE) as? AppOpsManager ?: return false
         val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -417,6 +484,95 @@ internal object AppUsageConnector {
         true
     }.getOrDefault(false)
 
+    private fun isIgnoredPackage(pkg: String): Boolean =
+        pkg in IGNORED_PACKAGES ||
+            pkg.contains("systemui") ||
+            pkg.contains("launcher") ||
+            pkg.contains("inputmethod") ||
+            pkg.contains(".ime") ||
+            pkg.endsWith(".aod")
+
+    internal fun resolveAppLabel(pm: PackageManager?, pkg: String): String {
+        val fromPm = pm?.let {
+            runCatching {
+                val info = it.getApplicationInfo(pkg, 0)
+                it.getApplicationLabel(info)?.toString().orEmpty().trim()
+            }.getOrNull()
+        }.orEmpty()
+        if (fromPm.isNotBlank() && !fromPm.contains('.') && fromPm != pkg) return fromPm
+        KNOWN_APP_LABELS[pkg]?.let { return it }
+        if (fromPm.isNotBlank() && fromPm != pkg) return fromPm
+        return pkg.substringAfterLast('.')
+    }
+
+    /**
+     * Exact single-foreground session accumulator over UsageEvents strictly within [windowStart, windowEnd].
+     * Prevents INTERVAL_DAILY rolling-bucket double counting and yesterday bleed.
+     */
+    internal fun computeForegroundMillis(
+        events: List<RawUsageEvent>,
+        windowStart: Long,
+        windowEnd: Long,
+    ): Map<String, Long> {
+        val resumedTypes = setOf(
+            android.app.usage.UsageEvents.Event.ACTIVITY_RESUMED, // 1 (same as MOVE_TO_FOREGROUND)
+        )
+        val pausedTypes = setOf(
+            android.app.usage.UsageEvents.Event.ACTIVITY_PAUSED, // 2 (same as MOVE_TO_BACKGROUND)
+            android.app.usage.UsageEvents.Event.ACTIVITY_STOPPED, // 23
+        )
+        val screenOffTypes = setOf(
+            android.app.usage.UsageEvents.Event.SCREEN_NON_INTERACTIVE, // 16
+            android.app.usage.UsageEvents.Event.KEYGUARD_SHOWN, // 17
+            android.app.usage.UsageEvents.Event.DEVICE_SHUTDOWN, // 26
+        )
+        val totals = mutableMapOf<String, Long>()
+        var activePkg: String? = null
+        var activeStart = 0L
+
+        fun closeActive(endTs: Long) {
+            val pkg = activePkg ?: return
+            val clampedStart = activeStart.coerceIn(windowStart, windowEnd)
+            val clampedEnd = endTs.coerceIn(windowStart, windowEnd)
+            val delta = clampedEnd - clampedStart
+            if (delta in 1L..(windowEnd - windowStart)) {
+                if (!isIgnoredPackage(pkg)) {
+                    totals[pkg] = (totals[pkg] ?: 0L) + delta
+                }
+            }
+            activePkg = null
+            activeStart = 0L
+        }
+
+        for (ev in events.sortedBy { it.timestamp }) {
+            val ts = ev.timestamp.coerceIn(windowStart, windowEnd)
+            when {
+                ev.eventType in resumedTypes -> {
+                    if (activePkg != null && activePkg != ev.packageName) {
+                        closeActive(ts)
+                    }
+                    if (activePkg == null) {
+                        activePkg = ev.packageName
+                        activeStart = ts
+                    }
+                }
+                ev.eventType in pausedTypes -> {
+                    if (activePkg == ev.packageName) {
+                        closeActive(ts)
+                    }
+                }
+                ev.eventType in screenOffTypes -> {
+                    closeActive(ts)
+                }
+            }
+        }
+        // Close currently-open foreground session (bounded cleanly to now).
+        if (activePkg != null) {
+            closeActive(windowEnd)
+        }
+        return totals
+    }
+
     fun readSnapshot(context: Context, enabled: Boolean): AppUsageSnapshot {
         val granted = hasPermission(context)
         if (!enabled) return AppUsageSnapshot(enabled = false, hasPermission = granted)
@@ -432,27 +588,24 @@ internal object AppUsageConnector {
             val zone = ZoneId.systemDefault()
             val start = LocalDate.now(zone).atStartOfDay(zone).toInstant().toEpochMilli()
             val now = System.currentTimeMillis()
-            val stats = usm.queryUsageStats(UsageStatsManager.INTERVAL_DAILY, start, now).orEmpty()
-            val pm = context.packageManager
-            val byPkg = mutableMapOf<String, Long>()
-            for (s in stats) {
-                val fg = s.totalTimeInForeground
-                if (fg <= 0L) continue
-                val pkg = s.packageName ?: continue
-                if (pkg == "android" || pkg.contains("systemui") || pkg.contains("launcher") || pkg.contains("inputmethod")) continue
-                byPkg[pkg] = (byPkg[pkg] ?: 0L) + fg
+            val rawEvents = mutableListOf<RawUsageEvent>()
+            val ue = usm.queryEvents(start, now)
+            val evObj = android.app.usage.UsageEvents.Event()
+            while (ue != null && ue.hasNextEvent()) {
+                ue.getNextEvent(evObj)
+                val pkg = evObj.packageName.orEmpty()
+                rawEvents += RawUsageEvent(pkg, evObj.eventType, evObj.timeStamp)
             }
+            val byPkg = computeForegroundMillis(rawEvents, start, now)
+            val pm = context.packageManager
             val items = byPkg.entries
                 .map { (pkg, ms) ->
-                    val label = runCatching {
-                        val info = pm.getApplicationInfo(pkg, 0)
-                        pm.getApplicationLabel(info)?.toString().orEmpty()
-                    }.getOrNull().orEmpty().ifBlank { pkg.substringAfterLast('.') }
-                    AppUsageItem(pkg, label, (ms / 60_000L).toInt())
+                    AppUsageItem(pkg, resolveAppLabel(pm, pkg), (ms / 60_000L).toInt())
                 }
                 .filter { it.minutes >= 1 }
                 .sortedByDescending { it.minutes }
-            val total = items.sumOf { it.minutes }
+            val elapsedMinutes = ((now - start) / 60_000L).toInt().coerceAtLeast(1)
+            val total = items.sumOf { it.minutes }.coerceAtMost(elapsedMinutes)
             val top = items.take(8)
             AppUsageSnapshot(
                 enabled = true,
@@ -464,6 +617,43 @@ internal object AppUsageConnector {
         }.getOrElse { e ->
             AppUsageSnapshot(enabled = true, hasPermission = true, error = "读取应用使用统计失败：${e.message ?: "未知错误"}")
         }
+    }
+
+    fun readMultiDaySummary(context: Context, days: Int = 3): List<Pair<String, AppUsageSnapshot>> {
+        if (!hasPermission(context)) return emptyList()
+        val usm = context.getSystemService(Context.USAGE_STATS_SERVICE) as? UsageStatsManager ?: return emptyList()
+        val zone = ZoneId.systemDefault()
+        val today = LocalDate.now(zone)
+        val now = System.currentTimeMillis()
+        val pm = context.packageManager
+        val out = mutableListOf<Pair<String, AppUsageSnapshot>>()
+        for (offset in (days - 1) downTo 0) {
+            val day = today.minusDays(offset.toLong())
+            val start = day.atStartOfDay(zone).toInstant().toEpochMilli()
+            val end = if (offset == 0) now else day.plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli()
+            val rawEvents = mutableListOf<RawUsageEvent>()
+            val ue = runCatching { usm.queryEvents(start, end) }.getOrNull()
+            val evObj = android.app.usage.UsageEvents.Event()
+            while (ue != null && ue.hasNextEvent()) {
+                ue.getNextEvent(evObj)
+                rawEvents += RawUsageEvent(evObj.packageName.orEmpty(), evObj.eventType, evObj.timeStamp)
+            }
+            val byPkg = computeForegroundMillis(rawEvents, start, end)
+            val items = byPkg.entries
+                .map { (pkg, ms) -> AppUsageItem(pkg, resolveAppLabel(pm, pkg), (ms / 60_000L).toInt()) }
+                .filter { it.minutes >= 1 }
+                .sortedByDescending { it.minutes }
+            val capMins = ((end - start) / 60_000L).toInt().coerceAtLeast(1)
+            val total = items.sumOf { it.minutes }.coerceAtMost(capMins)
+            out += day.toString() to AppUsageSnapshot(
+                enabled = true,
+                hasPermission = true,
+                totalMinutes = total,
+                topApps = items.take(5),
+                insight = buildUsageInsight(total, items.take(5)),
+            )
+        }
+        return out
     }
 
     fun buildUsageInsight(totalMinutes: Int, topApps: List<AppUsageItem>): String {
@@ -549,32 +739,41 @@ internal object XiaomiHealthConnector {
             )
         }
 
-        // Priority 1: Android 14+ platform Health Connect (receives synced Mi Fitness data)
-        var metrics: HealthDayMetrics? = if (Build.VERSION.SDK_INT >= 34 && hasHc) {
-            readPlatformHealthConnect(context)
-        } else null
+        // Priority 1: Android 14+ platform Health Connect (last 7 days synced from Mi Fitness)
+        val hcDays: List<HealthDayMetrics> = if (Build.VERSION.SDK_INT >= 34 && hasHc) {
+            readPlatformHealthConnectHistory(context, days = 7)
+        } else emptyList()
 
-        // Priority 2: User-imported Xiaomi Health CSV/JSON export
-        val imported = settings.loadImportedHealth()
-        if (metrics == null && imported != null) {
-            metrics = imported
-        }
+        // Priority 2: User-imported Xiaomi Health CSV/JSON + saved local history
+        val storedDays = settings.loadHealthHistory()
+        val mergedByDate = linkedMapOf<String, HealthDayMetrics>()
+        for (d in storedDays) mergedByDate[d.date] = d
+        for (d in hcDays) mergedByDate[d.date] = d
 
         // Priority 3: Local hardware step counter sensor (zero-dependency fallback for CN Xiaomi/HyperOS)
-        if ((metrics == null || metrics.steps == 0) && hasAct) {
+        val todayStr = LocalDate.now().toString()
+        if (hasAct) {
             val sensorSteps = readLocalStepSensorToday(context, settings)
             if (sensorSteps != null && sensorSteps > 0) {
-                metrics = (metrics ?: HealthDayMetrics(date = LocalDate.now().toString())).copy(
-                    steps = sensorSteps,
-                    source = if (metrics?.source.isNullOrBlank()) "本机步数传感器" else "${metrics!!.source} + 本机计步",
-                )
+                val cur = mergedByDate[todayStr]
+                if (cur == null || cur.steps == 0) {
+                    mergedByDate[todayStr] = (cur ?: HealthDayMetrics(date = todayStr)).copy(
+                        steps = sensorSteps,
+                        source = if (cur?.source.isNullOrBlank()) "本机步数传感器" else "${cur!!.source} + 本机计步",
+                    )
+                }
             }
         }
 
+        val recentDays = mergedByDate.values.sortedBy { it.date }.takeLast(7)
+        val metrics = mergedByDate[todayStr] ?: recentDays.lastOrNull()
+
         val note = when {
+            recentDays.size > 1 -> "已汇总最近 ${recentDays.size} 天数据（最新来源：${metrics?.source.orEmpty()}，仅本机读取）"
+            metrics != null && metrics.source.contains("步数传感器") -> "当前仅通过本机步数传感器读到今日步数（传感器不含历史日期、心率与睡眠）；如需小米手环/手表多日数据，请开启系统健康连接同步，或在小米健康导出 CSV/JSON 后导入。"
             metrics != null -> "数据来源：${metrics.source.ifBlank { "本地健康汇总" }}（仅本机读取）"
-            hcAvailable && !hasHc -> "已检测到系统健康连接：授予健康权限并在「小米运动健康 → 隐私/数据同步」开启同步即可自动读取步数与睡眠；也可直接导入小米健康导出文件。"
-            miInstalled -> "已检测到小米运动健康。国行 HyperOS 若未内置系统健康连接，可开启本机计步权限，或在小米运动健康导出数据后一键导入（CSV/JSON）。"
+            hcAvailable && !hasHc -> "已检测到系统健康连接：授予健康权限并在「小米运动健康 → 隐私/数据同步」开启同步即可自动读取近 7 天步数与睡眠；也可直接导入小米健康导出文件。"
+            miInstalled -> "已检测到小米运动健康。国行 HyperOS 若未内置系统健康连接，可开启本机计步权限，或在小米运动健康导出数据后一键导入（CSV/JSON，支持多日）。"
             else -> "未检测到小米运动健康 App；你仍可开启本机步数传感器或导入小米健康导出的 CSV/JSON 数据。"
         }
 
@@ -585,85 +784,100 @@ internal object XiaomiHealthConnector {
             hasHealthConnectPermission = hasHc,
             hasActivityPermission = hasAct,
             metrics = metrics,
+            recentDays = recentDays,
             note = note,
         )
     }
 
-    private suspend fun readPlatformHealthConnect(context: Context): HealthDayMetrics? {
-        if (Build.VERSION.SDK_INT < 34) return null
-        val mgr = runCatching { context.getSystemService(android.health.connect.HealthConnectManager::class.java) }.getOrNull() ?: return null
+    private suspend fun readPlatformHealthConnectHistory(context: Context, days: Int = 7): List<HealthDayMetrics> {
+        if (Build.VERSION.SDK_INT < 34) return emptyList()
+        val mgr = runCatching { context.getSystemService(android.health.connect.HealthConnectManager::class.java) }.getOrNull() ?: return emptyList()
         val zone = ZoneId.systemDefault()
-        val startToday = LocalDate.now(zone).atStartOfDay(zone).toInstant()
+        val startWindow = LocalDate.now(zone).minusDays((days - 1).toLong()).atStartOfDay(zone).toInstant()
         val now = Instant.now()
         val exec = Executors.newSingleThreadExecutor()
         return try {
-            val steps = withTimeoutOrNull(3_000L) {
-                suspendCancellableCoroutine<Int> { cont ->
+            val stepsByDay = withTimeoutOrNull(3_000L) {
+                suspendCancellableCoroutine<Map<String, Int>> { cont ->
                     val req = android.health.connect.ReadRecordsRequestUsingFilters.Builder(
                         android.health.connect.datatypes.StepsRecord::class.java,
                     ).setTimeRangeFilter(
-                        android.health.connect.TimeInstantRangeFilter.Builder().setStartTime(startToday).setEndTime(now).build(),
+                        android.health.connect.TimeInstantRangeFilter.Builder().setStartTime(startWindow).setEndTime(now).build(),
                     ).build()
                     mgr.readRecords(req, exec, object : OutcomeReceiver<android.health.connect.ReadRecordsResponse<android.health.connect.datatypes.StepsRecord>, android.health.connect.HealthConnectException> {
                         override fun onResult(result: android.health.connect.ReadRecordsResponse<android.health.connect.datatypes.StepsRecord>) {
-                            val total = result.records.sumOf { it.count }.toInt()
-                            if (cont.isActive) cont.resume(total)
+                            val map = mutableMapOf<String, Int>()
+                            for (rec in result.records) {
+                                val d = rec.endTime.atZone(zone).toLocalDate().toString()
+                                map[d] = (map[d] ?: 0) + rec.count.toInt()
+                            }
+                            if (cont.isActive) cont.resume(map)
                         }
                         override fun onError(error: android.health.connect.HealthConnectException) {
-                            if (cont.isActive) cont.resume(0)
+                            if (cont.isActive) cont.resume(emptyMap())
                         }
                     })
                 }
-            } ?: 0
+            } ?: emptyMap()
 
-            val sleepMinutes = withTimeoutOrNull(3_000L) {
-                suspendCancellableCoroutine<Int> { cont ->
+            val sleepByDay = withTimeoutOrNull(3_000L) {
+                suspendCancellableCoroutine<Map<String, Int>> { cont ->
                     val req = android.health.connect.ReadRecordsRequestUsingFilters.Builder(
                         android.health.connect.datatypes.SleepSessionRecord::class.java,
                     ).setTimeRangeFilter(
-                        android.health.connect.TimeInstantRangeFilter.Builder().setStartTime(startToday.minusSeconds(12 * 3600)).setEndTime(now).build(),
+                        android.health.connect.TimeInstantRangeFilter.Builder().setStartTime(startWindow.minusSeconds(12 * 3600)).setEndTime(now).build(),
                     ).build()
                     mgr.readRecords(req, exec, object : OutcomeReceiver<android.health.connect.ReadRecordsResponse<android.health.connect.datatypes.SleepSessionRecord>, android.health.connect.HealthConnectException> {
                         override fun onResult(result: android.health.connect.ReadRecordsResponse<android.health.connect.datatypes.SleepSessionRecord>) {
-                            val mins = result.records.sumOf { ((it.endTime.epochSecond - it.startTime.epochSecond) / 60L).coerceAtLeast(0L) }.toInt()
-                            if (cont.isActive) cont.resume(mins)
+                            val map = mutableMapOf<String, Int>()
+                            for (rec in result.records) {
+                                val d = rec.endTime.atZone(zone).toLocalDate().toString()
+                                val mins = ((rec.endTime.epochSecond - rec.startTime.epochSecond) / 60L).coerceAtLeast(0L).toInt()
+                                map[d] = (map[d] ?: 0) + mins
+                            }
+                            if (cont.isActive) cont.resume(map)
                         }
                         override fun onError(error: android.health.connect.HealthConnectException) {
-                            if (cont.isActive) cont.resume(0)
+                            if (cont.isActive) cont.resume(emptyMap())
                         }
                     })
                 }
-            } ?: 0
+            } ?: emptyMap()
 
-            val hr = withTimeoutOrNull(3_000L) {
-                suspendCancellableCoroutine<Int> { cont ->
+            val hrByDay = withTimeoutOrNull(3_000L) {
+                suspendCancellableCoroutine<Map<String, Int>> { cont ->
                     val req = android.health.connect.ReadRecordsRequestUsingFilters.Builder(
                         android.health.connect.datatypes.HeartRateRecord::class.java,
                     ).setTimeRangeFilter(
-                        android.health.connect.TimeInstantRangeFilter.Builder().setStartTime(startToday).setEndTime(now).build(),
+                        android.health.connect.TimeInstantRangeFilter.Builder().setStartTime(startWindow).setEndTime(now).build(),
                     ).build()
                     mgr.readRecords(req, exec, object : OutcomeReceiver<android.health.connect.ReadRecordsResponse<android.health.connect.datatypes.HeartRateRecord>, android.health.connect.HealthConnectException> {
                         override fun onResult(result: android.health.connect.ReadRecordsResponse<android.health.connect.datatypes.HeartRateRecord>) {
-                            val latest = result.records.lastOrNull()?.samples?.lastOrNull()?.beatsPerMinute?.toInt() ?: 0
-                            if (cont.isActive) cont.resume(latest)
+                            val map = mutableMapOf<String, Int>()
+                            for (rec in result.records) {
+                                val d = rec.endTime.atZone(zone).toLocalDate().toString()
+                                val latest = rec.samples.lastOrNull()?.beatsPerMinute?.toInt() ?: 0
+                                if (latest > 0) map[d] = latest
+                            }
+                            if (cont.isActive) cont.resume(map)
                         }
                         override fun onError(error: android.health.connect.HealthConnectException) {
-                            if (cont.isActive) cont.resume(0)
+                            if (cont.isActive) cont.resume(emptyMap())
                         }
                     })
                 }
-            } ?: 0
+            } ?: emptyMap()
 
-            if (steps == 0 && sleepMinutes == 0 && hr == 0) null
-            else HealthDayMetrics(
-                date = LocalDate.now(zone).toString(),
-                steps = steps,
-                sleepMinutes = sleepMinutes,
-                heartRateBpm = hr,
-                source = "系统健康连接（小米健康同步）",
-            )
+            val allDates = (stepsByDay.keys + sleepByDay.keys + hrByDay.keys).sorted()
+            allDates.mapNotNull { d ->
+                val s = stepsByDay[d] ?: 0
+                val sl = sleepByDay[d] ?: 0
+                val h = hrByDay[d] ?: 0
+                if (s == 0 && sl == 0 && h == 0) null
+                else HealthDayMetrics(date = d, steps = s, sleepMinutes = sl, heartRateBpm = h, source = "系统健康连接（小米健康同步）")
+            }
         } catch (_: Exception) {
-            null
+            emptyList()
         } finally {
             exec.shutdown()
         }
@@ -688,62 +902,67 @@ internal object XiaomiHealthConnector {
         }
     }
 
-    /** Pure, testable parser for Xiaomi Health / Mi Fitness exported CSV or JSON files. */
-    fun parseXiaomiHealthExport(fileName: String, rawText: String): HealthDayMetrics {
+    /** Pure, testable multi-day parser for Xiaomi Health / Mi Fitness exported CSV or JSON files (keeps up to 14 most recent days). */
+    fun parseXiaomiHealthExportMultiDay(fileName: String, rawText: String): List<HealthDayMetrics> {
         val trimmed = rawText.trim().removePrefix("\uFEFF")
         require(trimmed.isNotEmpty()) { "导入的健康数据文件为空" }
         val lowerName = fileName.lowercase()
+        val srcLabel = "小米健康导入（${fileName.take(32)}）"
         if (lowerName.endsWith(".json") || trimmed.startsWith("{") || trimmed.startsWith("[")) {
             val root = runCatching { Json.parseToJsonElement(trimmed) }.getOrNull()
                 ?: throw IllegalArgumentException("JSON 格式无法解析")
-            val obj = when (root) {
-                is JsonObject -> root
-                is JsonArray -> root.lastOrNull { it is JsonObject } as? JsonObject
-                else -> null
-            } ?: throw IllegalArgumentException("未在 JSON 中找到健康数据记录")
-            fun num(vararg keys: String): Int {
-                for (k in keys) {
-                    val v = (obj[k] as? JsonPrimitive)?.contentOrNull?.trim() ?: continue
-                    v.toDoubleOrNull()?.let { return it.toInt() }
-                }
-                return 0
+            val objs = when (root) {
+                is JsonObject -> listOf(root)
+                is JsonArray -> root.mapNotNull { it as? JsonObject }
+                else -> emptyList()
             }
-            val date = listOf("date", "day", "time", "日期").firstNotNullOfOrNull { k ->
-                (obj[k] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotBlank() }
-            } ?: LocalDate.now().toString()
-            val steps = num("steps", "step", "step_count", "步数")
-            val sleep = num("sleep_minutes", "sleepMinutes", "sleep", "睡眠分钟", "睡眠时长")
-            val hr = num("heart_rate", "heartRate", "bpm", "avg_hr", "心率")
-            val cal = num("calories", "active_calories", "kcal", "热量")
-            require(steps > 0 || sleep > 0 || hr > 0 || cal > 0) { "未识别到步数、睡眠或心率字段" }
-            return HealthDayMetrics(date = date.take(16), steps = steps, sleepMinutes = sleep, heartRateBpm = hr, activeCalories = cal, source = "小米健康导入（${fileName.take(32)}）")
+            require(objs.isNotEmpty()) { "未在 JSON 中找到健康数据记录" }
+            val parsed = objs.mapNotNull { obj ->
+                fun num(vararg keys: String): Int {
+                    for (k in keys) {
+                        val v = (obj[k] as? JsonPrimitive)?.contentOrNull?.trim() ?: continue
+                        v.toDoubleOrNull()?.let { return it.toInt() }
+                    }
+                    return 0
+                }
+                val date = listOf("date", "day", "time", "日期").firstNotNullOfOrNull { k ->
+                    (obj[k] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotBlank() }
+                } ?: LocalDate.now().toString()
+                val steps = num("steps", "step", "step_count", "步数")
+                val sleep = num("sleep_minutes", "sleepMinutes", "sleep", "睡眠分钟", "睡眠时长")
+                val hr = num("heart_rate", "heartRate", "bpm", "avg_hr", "心率")
+                val cal = num("calories", "active_calories", "kcal", "热量")
+                if (steps == 0 && sleep == 0 && hr == 0 && cal == 0) null
+                else HealthDayMetrics(date = date.take(16), steps = steps, sleepMinutes = sleep, heartRateBpm = hr, activeCalories = cal, source = srcLabel)
+            }.takeLast(14)
+            require(parsed.isNotEmpty()) { "未识别到步数、睡眠或心率字段" }
+            return parsed
         }
 
-        // CSV parser (supports Chinese & English headers from Mi Fitness / Zepp Life exports)
         val lines = trimmed.lines().map { it.trim() }.filter { it.isNotBlank() }
         require(lines.size >= 2) { "CSV 至少需要表头与一行数据" }
         val headers = lines.first().split(',', '\t').map { it.trim().trim('"').lowercase() }
-        val lastRow = lines.last().split(',', '\t').map { it.trim().trim('"') }
-        fun col(vararg patterns: String): String {
-            val idx = headers.indexOfFirst { h -> patterns.any { p -> h.contains(p) } }
-            return if (idx in lastRow.indices) lastRow[idx] else ""
-        }
-        val date = col("date", "day", "time", "日期").ifBlank { LocalDate.now().toString() }.take(16)
-        val steps = col("step", "步数").toDoubleOrNull()?.toInt() ?: 0
-        val sleepRaw = col("sleep", "睡眠").toDoubleOrNull() ?: 0.0
-        val sleepMins = if (sleepRaw in 0.5..24.0 && headers.any { it.contains("hour") || it.contains("小时") }) (sleepRaw * 60).toInt() else sleepRaw.toInt()
-        val hr = col("heart", "hr", "bpm", "心率").toDoubleOrNull()?.toInt() ?: 0
-        val cal = col("cal", "kcal", "热量", "卡路里").toDoubleOrNull()?.toInt() ?: 0
-        require(steps > 0 || sleepMins > 0 || hr > 0 || cal > 0) { "CSV 中未识别到步数/睡眠/心率列" }
-        return HealthDayMetrics(
-            date = date,
-            steps = steps,
-            sleepMinutes = sleepMins,
-            heartRateBpm = hr,
-            activeCalories = cal,
-            source = "小米健康导入（${fileName.take(32)}）",
-        )
+        val parsed = lines.drop(1).mapNotNull { rowLine ->
+            val row = rowLine.split(',', '\t').map { it.trim().trim('"') }
+            fun col(vararg patterns: String): String {
+                val idx = headers.indexOfFirst { h -> patterns.any { p -> h.contains(p) } }
+                return if (idx in row.indices) row[idx] else ""
+            }
+            val date = col("date", "day", "time", "日期").ifBlank { LocalDate.now().toString() }.take(16)
+            val steps = col("step", "步数").toDoubleOrNull()?.toInt() ?: 0
+            val sleepRaw = col("sleep", "睡眠").toDoubleOrNull() ?: 0.0
+            val sleepMins = if (sleepRaw in 0.5..24.0 && headers.any { it.contains("hour") || it.contains("小时") }) (sleepRaw * 60).toInt() else sleepRaw.toInt()
+            val hr = col("heart", "hr", "bpm", "心率").toDoubleOrNull()?.toInt() ?: 0
+            val cal = col("cal", "kcal", "热量", "卡路里").toDoubleOrNull()?.toInt() ?: 0
+            if (steps == 0 && sleepMins == 0 && hr == 0 && cal == 0) null
+            else HealthDayMetrics(date = date, steps = steps, sleepMinutes = sleepMins, heartRateBpm = hr, activeCalories = cal, source = srcLabel)
+        }.takeLast(14)
+        require(parsed.isNotEmpty()) { "CSV 中未识别到步数/睡眠/心率列" }
+        return parsed
     }
+
+    fun parseXiaomiHealthExport(fileName: String, rawText: String): HealthDayMetrics =
+        parseXiaomiHealthExportMultiDay(fileName, rawText).last()
 }
 
 internal class PhoneConnectorsManager(private val context: Context) {
@@ -813,27 +1032,39 @@ internal class PhoneConnectorsManager(private val context: Context) {
             }
         }
         if (wantsUsage) {
-            val usage = AppUsageConnector.readSnapshot(context, enabled = true)
-            if (usage.hasPermission) {
-                val top = usage.topApps.take(6).joinToString("、") { "${it.appName} ${AppUsageConnector.formatMinutes(it.minutes)}" }
-                parts += "【手机应用使用统计（今日本地汇总）】\n${usage.insight}" + (if (top.isNotBlank()) "\n明细：$top" else "")
+            val wantsMultiDay = Regex("昨天|前天|近两天|这两天|最近几天|近几天|近7天|近七天|本周|这周|对比").containsMatchIn(query)
+            if (wantsMultiDay && AppUsageConnector.hasPermission(context)) {
+                val multi = AppUsageConnector.readMultiDaySummary(context, days = 3)
+                val rows = multi.joinToString("\n") { (day, snap) ->
+                    val top = snap.topApps.take(4).joinToString("、") { "${it.appName} ${AppUsageConnector.formatMinutes(it.minutes)}" }
+                    "- $day：总计 ${AppUsageConnector.formatMinutes(snap.totalMinutes)}" + (if (top.isNotBlank()) "（$top）" else "")
+                }
+                parts += "【手机应用使用统计（近 3 天本机精确前台汇总）】\n$rows"
             } else {
-                parts += "【手机应用使用统计】已开启连接，但尚未在系统设置授予「使用情况访问权限」（请在「设置 → 连接应用」点击授权）。"
+                val usage = AppUsageConnector.readSnapshot(context, enabled = true)
+                if (usage.hasPermission) {
+                    val top = usage.topApps.take(6).joinToString("、") { "${it.appName} ${AppUsageConnector.formatMinutes(it.minutes)}" }
+                    parts += "【手机应用使用统计（今日本地精确前台汇总）】\n${usage.insight}" + (if (top.isNotBlank()) "\n明细：$top" else "")
+                } else {
+                    parts += "【手机应用使用统计】已开启连接，但尚未在系统设置授予「使用情况访问权限」（请在「设置 → 连接应用」点击授权）。"
+                }
             }
         }
         if (wantsHealth) {
             val health = XiaomiHealthConnector.readSnapshot(context, settings, enabled = true)
-            val m = health.metrics
-            if (m != null) {
-                val details = listOfNotNull(
-                    if (m.steps > 0) "步数 ${m.steps} 步" else null,
-                    if (m.sleepMinutes > 0) "睡眠 ${AppUsageConnector.formatMinutes(m.sleepMinutes)}" else null,
-                    if (m.heartRateBpm > 0) "心率 ${m.heartRateBpm} bpm" else null,
-                    if (m.activeCalories > 0) "热量 ${m.activeCalories} kcal" else null,
-                ).joinToString("，")
-                parts += "【小米健康 / 运动数据（${m.date} · ${m.source}）】\n$details"
+            if (health.recentDays.isNotEmpty()) {
+                val dayLines = health.recentDays.takeLast(7).joinToString("\n") { m ->
+                    val details = listOfNotNull(
+                        if (m.steps > 0) "步数 ${m.steps} 步" else null,
+                        if (m.sleepMinutes > 0) "睡眠 ${AppUsageConnector.formatMinutes(m.sleepMinutes)}" else null,
+                        if (m.heartRateBpm > 0) "心率 ${m.heartRateBpm} bpm" else null,
+                        if (m.activeCalories > 0) "热量 ${m.activeCalories} kcal" else null,
+                    ).joinToString("，")
+                    "- ${m.date}（${m.source}）：$details"
+                }
+                parts += "【小米健康 / 运动数据（最近 ${health.recentDays.size} 天）】\n$dayLines\n说明：${health.note}"
             } else {
-                parts += "【小米健康】已开启连接，但暂未读到今日数据（${health.note}）。"
+                parts += "【小米健康】已开启连接，但暂未读到数据（${health.note}）。"
             }
         }
         return parts.joinToString("\n\n")

@@ -64,5 +64,16 @@ class ExecutionPolicyTest : InstrumentationTestCase() {
         assertTrue(ExecutionPolicy.isBareTodoConfirmation("记下"))
         assertTrue(ExecutionPolicy.isTodoFollowupReference("记下"))
         assertFalse(ExecutionPolicy.isBareTodoConfirmation("记下我喜欢吃蛋糕"))
+
+        // 0.11.2: Natural alarm / wake-up phrasing & BoundaryAuditor gray-zone guard
+        assertTrue(ExecutionPolicy.todoAllowed("给我定一个今天中午12点的闹钟"))
+        assertEquals("准时提醒", ExecutionPolicy.reminderText("给我定一个今天中午12点的闹钟"))
+        assertEquals("提前10分钟", ExecutionPolicy.reminderText("给我定一个今天中午12点的闹钟，提前10分钟提醒"))
+        assertFalse(ExecutionPolicy.todoAllowed("不要定今天中午12点的闹钟"))
+        assertTrue(BoundaryAuditor.hasHardVeto("不要记住我喜欢吃蛋糕"))
+        val parsedVerdict = BoundaryAuditor.parseVerdict("""{"allow_memory":false,"allow_todo":true,"todo_default_on_time":true,"allow_schedule":false,"reason":"用户明确要求定12点闹钟"}""")
+        assertTrue(parsedVerdict.allowTodo)
+        assertTrue(parsedVerdict.todoDefaultOnTime)
+        assertFalse(parsedVerdict.allowMemory)
     }
 }

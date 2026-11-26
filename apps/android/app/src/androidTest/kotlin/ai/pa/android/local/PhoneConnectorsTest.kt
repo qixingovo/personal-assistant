@@ -67,6 +67,24 @@ class PhoneConnectorsTest : InstrumentationTestCase() {
         )
         assertTrue(insight.contains("5 小时 20 分钟"))
         assertTrue(insight.contains("哔哩哔哩"))
+
+        // Event-based foreground accumulator must stay strictly within window & close on screen off.
+        val t0 = 1_700_000_000_000L
+        val m = 60_000L
+        val rawEvents = listOf(
+            AppUsageConnector.RawUsageEvent("com.tencent.mm", android.app.usage.UsageEvents.Event.ACTIVITY_RESUMED, t0 + 10 * m),
+            AppUsageConnector.RawUsageEvent("com.tencent.mm", android.app.usage.UsageEvents.Event.ACTIVITY_PAUSED, t0 + 35 * m),
+            AppUsageConnector.RawUsageEvent("tv.danmaku.bili", android.app.usage.UsageEvents.Event.ACTIVITY_RESUMED, t0 + 40 * m),
+            AppUsageConnector.RawUsageEvent("", android.app.usage.UsageEvents.Event.SCREEN_NON_INTERACTIVE, t0 + 60 * m),
+            AppUsageConnector.RawUsageEvent("com.miui.home", android.app.usage.UsageEvents.Event.ACTIVITY_RESUMED, t0 + 65 * m),
+        )
+        val fg = AppUsageConnector.computeForegroundMillis(rawEvents, t0, t0 + 120 * m)
+        assertEquals(25 * m, fg["com.tencent.mm"])
+        assertEquals(20 * m, fg["tv.danmaku.bili"])
+        assertNull(fg["com.miui.home"])
+        assertEquals("微信", AppUsageConnector.resolveAppLabel(null, "com.tencent.mm"))
+        assertEquals("哔哩哔哩", AppUsageConnector.resolveAppLabel(null, "tv.danmaku.bili"))
+        assertEquals("抖音", AppUsageConnector.resolveAppLabel(null, "com.ss.android.ugc.aweme"))
     }
 
     fun testXiaomiHealthCsvAndJsonImportAndDisconnectCleanup() = runBlocking {
@@ -79,22 +97,28 @@ class PhoneConnectorsTest : InstrumentationTestCase() {
         }
         try {
             val csv = "日期,步数,睡眠分钟,心率,热量\n2026-11-25,7420,435,68,310\n2026-11-26,8650,450,64,390"
-            val mCsv = XiaomiHealthConnector.parseXiaomiHealthExport("mi_fitness_daily.csv", csv)
-            assertEquals("2026-11-26", mCsv.date)
-            assertEquals(8650, mCsv.steps)
-            assertEquals(450, mCsv.sleepMinutes)
-            assertEquals(64, mCsv.heartRateBpm)
-            assertEquals(390, mCsv.activeCalories)
+            val multiCsv = XiaomiHealthConnector.parseXiaomiHealthExportMultiDay("mi_fitness_daily.csv", csv)
+            assertEquals(2, multiCsv.size)
+            assertEquals("2026-11-25", multiCsv[0].date)
+            assertEquals(7420, multiCsv[0].steps)
+            assertEquals("2026-11-26", multiCsv[1].date)
+            assertEquals(8650, multiCsv[1].steps)
+            assertEquals(450, multiCsv[1].sleepMinutes)
+            assertEquals(64, multiCsv[1].heartRateBpm)
+            assertEquals(390, multiCsv[1].activeCalories)
 
-            val jsonStr = """[{"date":"2026-11-26","steps":9120,"sleep_minutes":465,"heart_rate":62,"calories":420}]"""
-            val mJson = XiaomiHealthConnector.parseXiaomiHealthExport("xiaomi.json", jsonStr)
-            assertEquals(9120, mJson.steps)
-            assertEquals(465, mJson.sleepMinutes)
+            val jsonStr = """[{"date":"2026-11-25","steps":7420,"sleep_minutes":435},{"date":"2026-11-26","steps":9120,"sleep_minutes":465,"heart_rate":62,"calories":420}]"""
+            val multiJson = XiaomiHealthConnector.parseXiaomiHealthExportMultiDay("xiaomi.json", jsonStr)
+            assertEquals(2, multiJson.size)
+            assertEquals(9120, multiJson.last().steps)
 
             val mgr = PhoneConnectorsManager(isolated)
             mgr.settings.setXiaomiHealth(true)
-            mgr.settings.saveImportedHealth(mJson)
-            val ctx = mgr.chatContextFor("看看我今天小米健康步数和睡眠", emptyList())
+            mgr.settings.saveHealthHistory(multiJson)
+            val ctx = mgr.chatContextFor("分析小米健康的近两天数据", emptyList())
+            assertTrue(ctx.contains("2026-11-25"))
+            assertTrue(ctx.contains("7420"))
+            assertTrue(ctx.contains("2026-11-26"))
             assertTrue(ctx.contains("9120"))
             assertTrue(ctx.contains("7 小时 45 分钟"))
 

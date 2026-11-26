@@ -25,6 +25,10 @@
     <uses-permission android:name="android.permission.health.READ_EXERCISE" />
 
     <queries>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
         <package android:name="com.google.android.apps.healthdata" />
         <package android:name="com.mi.health" />
         <package android:name="com.xiaomi.hm.health" />

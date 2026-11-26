@@ -891,19 +891,11 @@ private fun Today(
                 val key = "${ReminderKind.TODO.name}:$todoId"
                 val scheduledPlan = if (isDone) null else reminderSummary.scheduledPlans[key]
                 val candidatePlan = if (isDone) null else reminderSummary.candidatePlans[key]
-                val unscheduledReason = if (isDone) null else reminderSummary.unscheduledReasons[key]
-                val reminderLabel = when {
+                val dueClean = todo.str("due_at").ifBlank { todo.str("due") }.ifBlank { "未设时间" }
+                val remindTag = when {
                     isDone -> ""
-                    scheduledPlan != null -> "本地提醒 · ${scheduledPlan.triggerLabel}" +
-                        if (todo.str("reminder_text").isNotBlank()) "（${todo.str("reminder_text")}）" else ""
-                    candidatePlan != null && !reminderSummary.systemStatus.notificationsEnabled ->
-                        "计划提醒 ${candidatePlan.triggerLabel} · 通知权限未开启"
-                    todo.str("reminder_text").isNotBlank() ->
-                        "提醒要求：${todo.str("reminder_text")} · ${unscheduledReason ?: "暂未排程"}"
-                    todo.str("reminder_status") == "pending_time" ->
-                        unscheduledReason ?: "提醒时间待补充"
-                    !unscheduledReason.isNullOrBlank() && (todo.str("due").isNotBlank() || todo.str("due_at").isNotBlank()) ->
-                        unscheduledReason
+                    scheduledPlan != null -> " · 提醒 ${scheduledPlan.triggerLabel}"
+                    candidatePlan != null && !reminderSummary.systemStatus.notificationsEnabled -> " · 通知未开"
                     else -> ""
                 }
                 Surface(
@@ -920,58 +912,54 @@ private fun Today(
                         ),
                 ) {
                     Row(
-                        Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = if (isDone) 8.dp else 10.dp),
+                        Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = if (isDone) 6.dp else 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Checkbox(isDone, { m.todoDone(todoId, it) })
-                        Column(Modifier.weight(1f).padding(end = 6.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        Column(Modifier.weight(1f).padding(end = 6.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             Text(
                                 todo.str("title"),
                                 style = MaterialTheme.typography.titleMedium,
                                 color = if (isDone) TodayPalette.Muted else TodayPalette.Ink,
                                 textDecoration = if (isDone) TextDecoration.LineThrough else TextDecoration.None,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
                             )
-                            TodoTimeSummary(todo)
-                            if (isDone) {
-                                Text(
-                                    "已完成 · 取消勾选可恢复",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = TodayPalette.Muted,
-                                )
-                            } else {
-                                if (reminderLabel.isNotBlank()) {
-                                    Text(
-                                        reminderLabel,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = when {
-                                            scheduledPlan != null -> TodayPalette.Success.text
-                                            candidatePlan != null -> TodayPalette.Warning.text
-                                            else -> TodayPalette.Muted
-                                        },
-                                    )
-                                }
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(
+                                text = (if (isDone) "已完成" else dueClean) + remindTag,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = when {
+                                    isDone -> TodayPalette.Muted
+                                    scheduledPlan != null -> TodayPalette.Success.text
+                                    dueClean != "未设时间" -> TodayPalette.Primary
+                                    else -> TodayPalette.Muted
+                                },
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            if (!isDone) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                     TextButton(
                                         onClick = {
                                             editDueId = todoId
                                             editDueRaw = todo.str("due")
                                             editDueAt = todo.str("due_at")
                                         },
-                                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp),
-                                        modifier = Modifier.defaultMinSize(minHeight = 36.dp),
-                                    ) { Text("修改时间") }
+                                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
+                                        modifier = Modifier.height(30.dp),
+                                    ) { Text("改时间", style = MaterialTheme.typography.labelMedium) }
                                     TextButton(
                                         onClick = { reminderId = todoId; reminderText = todo.str("reminder_text") },
-                                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp),
-                                        modifier = Modifier.defaultMinSize(minHeight = 36.dp),
-                                    ) { Text("设置提醒") }
+                                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
+                                        modifier = Modifier.height(30.dp),
+                                    ) { Text("设提醒", style = MaterialTheme.typography.labelMedium) }
                                     if (scheduledPlan != null || candidatePlan != null) {
                                         TextButton(
                                             onClick = { m.snoozeTodo(todoId, 15) },
                                             enabled = !m.busy,
-                                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp),
-                                            modifier = Modifier.defaultMinSize(minHeight = 36.dp),
-                                        ) { Text("延后15分") }
+                                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
+                                            modifier = Modifier.height(30.dp),
+                                        ) { Text("延后15分", style = MaterialTheme.typography.labelMedium) }
                                     }
                                 }
                             }
@@ -1048,7 +1036,6 @@ private fun Today(
                     }
                 }
             }
-            item { Text("本地到期提醒与早晚报已接通；系统日历同步、微信和应用使用统计尚未接入。", color = TodayPalette.Muted, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = 4.dp, bottom = 8.dp)) }
         }
     }
 }

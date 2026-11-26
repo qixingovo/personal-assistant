@@ -8,8 +8,8 @@ internal object ExecutionPolicy {
         return MemoryIntent.grounded(source, content)
     }
     fun todoAllowed(source: String): Boolean =
-        !Regex("不要(?:记录|提醒|添加)|别(?:记录|提醒|添加)|只是举例|测试数据").containsMatchIn(source) &&
-            Regex("待办|提醒|记得|记一下|记下|记录|安排|todo|remind me|add .*task", RegexOption.IGNORE_CASE).containsMatchIn(source)
+        !Regex("不要(?:记录|提醒|添加|定|设)|别(?:记录|提醒|添加|定|设)|只是举例|测试数据").containsMatchIn(source) &&
+            Regex("待办|提醒|记得|记一下|记下|记录|安排|闹钟|定个|定一个|设个|设一个|叫我|喊我|叫醒|倒计时|备忘|todo|remind|alarm|timer|add .*task", RegexOption.IGNORE_CASE).containsMatchIn(source)
 
     /** True when the user's message is a short follow-up referring to a just-mentioned event (e.g. "记录这场等会提醒我", "提醒我"). */
     fun isTodoFollowupReference(source: String): Boolean =
@@ -69,7 +69,7 @@ internal object ExecutionPolicy {
         if (trimmed.isEmpty() || !todoAllowed(trimmed) || scheduleAllowed(trimmed) || shortOnly(trimmed)) return null
         if (Regex("喜欢|口味|偏好|爱吃").containsMatchIn(trimmed)) return null
         if (Regex("取消|删除|去掉|不用(?:再)?提醒|有什么|有哪些|几个|几条|看看|查看|列出|帮我查|怎么|如何|能不能|可以吗|吗[？?]?$|呢[？?]?$|[？?]$").containsMatchIn(trimmed)) return null
-        val hasExplicitVerb = Regex("提醒我|记得提醒|记(?:个|一条|一下|下|为|成)?待办|添加待办|加个待办|remind\\s+me", RegexOption.IGNORE_CASE).containsMatchIn(trimmed)
+        val hasExplicitVerb = Regex("提醒我|记得提醒|记(?:个|一条|一下|下|为|成)?待办|添加待办|加个待办|定(?:个|一个)?.*闹钟|设(?:个|一个)?.*闹钟|叫醒我|到点叫我|remind\\s+me|set\\s+an?\\s+alarm", RegexOption.IGNORE_CASE).containsMatchIn(trimmed)
         if (!hasExplicitVerb) return null
 
         val due = TodoTimeResolver.extractTimeSpan(trimmed)
@@ -181,21 +181,27 @@ internal object ExecutionPolicy {
     fun reminderText(source: String): String {
         Regex("(?:当天|当时|到时|准时)提醒").find(source)?.let { return it.value }
         val match = Regex("提前\\s*(\\d+|[零一二三四五六七八九十两]+|半)\\s*个?\\s*(分钟|分|小时|钟头|天|日)").find(source)
-            ?: return ""
-        val rawNumber = match.groupValues[1]
-        val unit = match.groupValues[2]
-        return if (rawNumber == "半" && unit in setOf("小时", "钟头")) {
-            "提前30分钟"
-        } else {
-            val number = parseReminderNumber(rawNumber) ?: return ""
-            val normalizedUnit = when (unit) {
-                "分" -> "分钟"
-                "钟头" -> "小时"
-                "日" -> "天"
-                else -> unit
+        if (match != null) {
+            val rawNumber = match.groupValues[1]
+            val unit = match.groupValues[2]
+            return if (rawNumber == "半" && unit in setOf("小时", "钟头")) {
+                "提前30分钟"
+            } else {
+                val number = parseReminderNumber(rawNumber) ?: return ""
+                val normalizedUnit = when (unit) {
+                    "分" -> "分钟"
+                    "钟头" -> "小时"
+                    "日" -> "天"
+                    else -> unit
+                }
+                "提前$number$normalizedUnit"
             }
-            "提前$number$normalizedUnit"
         }
+        // Alarms / wake-ups / countdowns naturally fire on time unless user gave an explicit lead time.
+        if (Regex("闹钟|叫醒|倒计时|alarm|timer", RegexOption.IGNORE_CASE).containsMatchIn(source)) {
+            return "准时提醒"
+        }
+        return ""
     }
     fun scheduleAllowed(source: String): Boolean =
         !Regex("不要(?:创建|设置|安排|定时)|别(?:创建|设置|安排|定时)|只是举例|测试数据").containsMatchIn(source) &&
