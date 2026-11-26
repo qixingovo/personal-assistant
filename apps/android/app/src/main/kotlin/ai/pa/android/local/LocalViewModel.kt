@@ -201,14 +201,81 @@ internal class LocalViewModel @JvmOverloads constructor(app: Application, val ru
     var toolAuditRecords by mutableStateOf<List<ToolAuditRecord>>(emptyList()); private set
     var connectorsSnapshot by mutableStateOf(PhoneConnectorsSnapshot()); private set
     var connectorMessage by mutableStateOf<String?>(null)
+    var assistantFiles by mutableStateOf<List<AssistantFileRecord>>(emptyList()); private set
+    var syncingAssistantFiles by mutableStateOf(false); private set
+    var openAssistantFilesHub by mutableStateOf(false)
 
     fun refreshConnectors() {
         viewModelScope.launch {
+            val (snap, files) = withContext(Dispatchers.IO) {
+                runtime.connectors.refresh(store.snapshot().rows("todos")) to AssistantFilesManager.listFiles(getApplication())
+            }
+            connectorsSnapshot = snap
+            assistantFiles = files
+        }
+    }
+
+    fun refreshAssistantFiles() {
+        viewModelScope.launch {
+            assistantFiles = withContext(Dispatchers.IO) { AssistantFilesManager.listFiles(getApplication()) }
+        }
+    }
+
+    fun syncAssistantFilesFromComputer(silentIfEmpty: Boolean = false) {
+        if (syncingAssistantFiles) return
+        viewModelScope.launch {
+            syncingAssistantFiles = true
+            try {
+                val (synced, files, snap) = withContext(Dispatchers.IO) {
+                    val count = AssistantFilesManager.syncFromComputer(getApplication(), runtime.computer)
+                    val list = AssistantFilesManager.listFiles(getApplication())
+                    val s = runtime.connectors.refresh(store.snapshot().rows("todos"))
+                    Triple(count, list, s)
+                }
+                assistantFiles = files
+                connectorsSnapshot = snap
+                if (synced > 0) {
+                    connectorMessage = "已从电脑同步 $synced 个文件到「助理文件夹」（同时已存至 Download/PersonalAssistant）。"
+                } else if (!silentIfEmpty) {
+                    connectorMessage = if (runtime.computer.isCloudRelayMode) "电脑端暂无新文件需要同步。" else "请先在「设置 → 账号云备份」登录云账号，即可接收电脑传来的文件。"
+                }
+            } catch (e: Exception) {
+                if (!silentIfEmpty) connectorMessage = "同步电脑文件失败：${e.message ?: "请检查网络"}"
+            } finally {
+                syncingAssistantFiles = false
+            }
+        }
+    }
+
+    fun deleteAssistantFile(name: String) {
+        viewModelScope.launch {
+            val (files, snap) = withContext(Dispatchers.IO) {
+                AssistantFilesManager.deleteFile(getApplication(), name)
+                AssistantFilesManager.listFiles(getApplication()) to runtime.connectors.refresh(store.snapshot().rows("todos"))
+            }
+            assistantFiles = files
+            connectorsSnapshot = snap
+            connectorMessage = "已删除「$name」。"
+        }
+    }
+
+    fun removeSavedAlarm(id: String) {
+        viewModelScope.launch {
             val snap = withContext(Dispatchers.IO) {
+                runtime.connectors.settings.removeSavedAlarm(id)
                 runtime.connectors.refresh(store.snapshot().rows("todos"))
             }
             connectorsSnapshot = snap
         }
+    }
+
+    fun retriggerSavedAlarm(rec: SavedAlarmRecord) {
+        val ok = if (rec.kind == "timer") {
+            SystemAlarmConnector.launchTimer(getApplication(), rec.durationSeconds.coerceAtLeast(1), rec.label, skipUi = false)
+        } else {
+            SystemAlarmConnector.launchAlarm(getApplication(), rec.hour, rec.minute, rec.label, skipUi = false)
+        }
+        connectorMessage = if (ok) "已在系统时钟打开「${rec.timeLabel} ${rec.label}」。" else "未检测到系统时钟应用。"
     }
 
     fun setAlarmClockConnector(enabled: Boolean) {
@@ -331,6 +398,17 @@ internal class LocalViewModel @JvmOverloads constructor(app: Application, val ru
             }
             connectorsSnapshot = snap
             connectorMessage = if (!enabled) "已断开短信连接，停止读取收件箱。" else null
+        }
+    }
+
+    fun setTaobaoConnector(enabled: Boolean) {
+        viewModelScope.launch {
+            val snap = withContext(Dispatchers.IO) {
+                runtime.connectors.settings.setTaobao(enabled)
+                runtime.connectors.refresh(store.snapshot().rows("todos"))
+            }
+            connectorsSnapshot = snap
+            connectorMessage = if (!enabled) "已断开淘宝 / 快递连接。" else null
         }
     }
 

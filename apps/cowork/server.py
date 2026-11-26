@@ -748,16 +748,18 @@ def make_app(service=None, lan=False, token=None):
             auth = request.headers.get('authorization', '')
             if not expected or not hmac.compare_digest(auth.encode(), ('Bearer ' + expected).encode()):
                 return JSONResponse({'error': '请在手机设置中填写电脑连接令牌'}, status_code=401)
+        is_binary_upload = request.method == 'POST' and request.url.path == '/api/phone-files/upload'
         if request.method not in ('GET', 'HEAD', 'OPTIONS'):
             origin = request.headers.get('origin')
             if origin and urlparse(origin).netloc != host:
                 return JSONResponse({'error': '请在工作台页面内操作'}, status_code=403)
             if request.headers.get('sec-fetch-site') == 'cross-site':
                 return JSONResponse({'error': '跨站请求已阻止'}, status_code=403)
-            if 'application/json' not in request.headers.get('content-type', ''):
+            if not is_binary_upload and request.method != 'DELETE' and 'application/json' not in request.headers.get('content-type', ''):
                 return JSONResponse({'error': '请使用 JSON 请求'}, status_code=415)
-        if request.headers.get('content-length', '').isdigit() and int(request.headers['content-length']) > 2 * MAX_TEXT:
-            return JSONResponse({'error': '请求过大'}, status_code=413)
+        max_len = 15 * 1024 * 1024 if is_binary_upload else 2 * MAX_TEXT
+        if request.headers.get('content-length', '').isdigit() and int(request.headers['content-length']) > max_len:
+            return JSONResponse({'error': '请求过大（单文件上限 15 MB）' if is_binary_upload else '请求过大'}, status_code=413)
         response = await call_next(request)
         if request.url.path == '/' or request.url.path.startswith('/static/'):
             response.headers['Cache-Control'] = 'no-store'
@@ -961,6 +963,97 @@ def make_app(service=None, lan=False, token=None):
     def library_save(body: SaveFile, request: Request):
         service = svc(request)
         return {'path': body.path, **service.save(service.library_path(body.path), body.content, body.revision)}
+
+    def _upload_bytes_to_phone(service: Workbench, name: str, raw: bytes, mime: str = 'application/octet-stream', note: str = ''):
+        import socket
+        from urllib.parse import quote
+        from relay_worker import load_session
+        sess = load_session(service.data / 'account-session.json')
+        if not sess:
+            raise HTTPException(400, '尚未登录云账号，无法传送文件到手机')
+        clean_name = Path(name.replace('\\', '/')).name.strip() or 'file.bin'
+        clean_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', clean_name)[:120]
+        if not raw:
+            raise HTTPException(400, '文件内容为空')
+        if len(raw) > 15 * 1024 * 1024:
+            raise HTTPException(413, '单个文件不能超过 15 MB')
+        outbox = service.data / 'assistant-outbox'
+        outbox.mkdir(parents=True, exist_ok=True)
+        try:
+            (outbox / clean_name).write_bytes(raw)
+        except OSError:
+            pass
+        url = sess['endpoint'].rstrip('/') + '/workbench/files'
+        resp = requests.post(
+            url,
+            data=raw,
+            headers={
+                'Authorization': f"Bearer {sess['token']}",
+                'Content-Type': mime or 'application/octet-stream',
+                'X-File-Name': quote(clean_name, safe=''),
+                'X-File-Mime': mime or 'application/octet-stream',
+                'X-Source-Host': socket.gethostname(),
+                'X-File-Note': quote(note[:120], safe=''),
+            },
+            timeout=60,
+        )
+        data = resp.json() if resp.content else {}
+        if not resp.ok or not data.get('ok'):
+            raise HTTPException(resp.status_code if resp.status_code >= 400 else 502, data.get('message') or '上传文件到手机失败')
+        return data
+
+    @app.get('/api/phone-files')
+    def phone_files_list(request: Request):
+        from relay_worker import load_session
+        sess = load_session(svc(request).data / 'account-session.json')
+        if not sess:
+            return {'connected': False, 'files': []}
+        try:
+            r = requests.get(
+                sess['endpoint'].rstrip('/') + '/workbench/files',
+                headers={'Authorization': f"Bearer {sess['token']}"},
+                timeout=15,
+            )
+            data = r.json() if r.content else {}
+            return {'connected': True, 'username': sess.get('username', ''), 'files': data.get('files', [])}
+        except Exception as exc:
+            return {'connected': True, 'username': sess.get('username', ''), 'files': [], 'error': str(exc)}
+
+    @app.post('/api/phone-files/upload')
+    async def phone_files_upload(request: Request, name: str = 'file.bin', mime: str = 'application/octet-stream', note: str = ''):
+        raw = await request.body()
+        return _upload_bytes_to_phone(svc(request), name, raw, mime, note)
+
+    @app.post('/api/phone-files/send-task-file')
+    async def phone_files_send_task_file(request: Request):
+        import mimetypes
+        body = await request.json()
+        task_id = str((body or {}).get('task_id') or '').strip()
+        rel_path = str((body or {}).get('path') or '').strip()
+        if not task_id or not rel_path:
+            raise HTTPException(400, '缺少任务编号或文件路径')
+        service = svc(request)
+        target = service.file_path(task_id, rel_path)
+        if not target.is_file():
+            raise HTTPException(404, '目标文件不存在')
+        raw = target.read_bytes()
+        mime = mimetypes.guess_type(target.name)[0] or 'application/octet-stream'
+        return _upload_bytes_to_phone(service, target.name, raw, mime, note=f'来自电脑任务 {task_id}')
+
+    @app.delete('/api/phone-files/{file_id}')
+    def phone_files_delete(file_id: str, request: Request):
+        from relay_worker import load_session
+        sess = load_session(svc(request).data / 'account-session.json')
+        if not sess:
+            raise HTTPException(400, '尚未登录云账号')
+        r = requests.delete(
+            sess['endpoint'].rstrip('/') + f'/workbench/files/{file_id}',
+            headers={'Authorization': f"Bearer {sess['token']}"},
+            timeout=15,
+        )
+        if not r.ok:
+            raise HTTPException(r.status_code, '删除云端传送记录失败')
+        return {'ok': True, 'id': file_id}
 
     app.mount('/static', StaticFiles(directory=APP_ROOT / 'static', check_dir=False), name='static')
     return app

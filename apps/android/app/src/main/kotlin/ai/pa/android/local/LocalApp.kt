@@ -270,7 +270,7 @@ internal fun LocalApp(
         if (uri != null) m.importXiaomiHealthUri(uri)
     }
     LaunchedEffect(m.tab) {
-        if (m.tab == 1) m.refreshConnectors()
+        if (m.tab == 1 || m.tab == 3) m.refreshConnectors()
     }
     MaterialTheme(typography = readingTypography, colorScheme = todayColorScheme) {
         Box(Modifier.fillMaxSize().background(TodayPalette.pageBrush)) {
@@ -295,7 +295,7 @@ internal fun LocalApp(
                 }
             } }, bottomBar = { TodayDock(
                 tab = m.tab,
-                onTab = { i -> val move = { settingsHome = false; connectorsHub = false; if(i == 3 && m.tab == 3) m.openMemoryHub = false; m.tab = i }; if(m.dirty) discard = move else move() },
+                onTab = { i -> val move = { settingsHome = false; connectorsHub = false; if(i == 3 && m.tab == 3) { m.openMemoryHub = false; m.openAssistantFilesHub = false }; m.tab = i }; if(m.dirty) discard = move else move() },
                 input = m.input, onInput = { m.input = it }, onSend = m::send,
                 composerMode = m.composerMode, onComposerModeChange = m::changeComposerMode,
                 sendEnabled = !m.busy && !m.diagnosing && (m.input.isNotBlank() || m.pendingAttachments.isNotEmpty()) && m.data.str("chatStatus", "idle") !in active,
@@ -333,7 +333,13 @@ internal fun LocalApp(
                         contactsPermissionLauncher.launch(Manifest.permission.READ_CONTACTS)
                     },
                     onPickFolder = {
-                        openFolderTreeLauncher.launch(null)
+                        openFolderTreeLauncher.launch(PhoneFilesConnector.downloadsInitialUri())
+                    },
+                    onOpenAssistantFiles = {
+                        connectorsHub = false
+                        m.openMemoryHub = false
+                        m.openAssistantFilesHub = true
+                        m.tab = 3
                     },
                     onRequestLocationPermission = {
                         locationPermissionLauncher.launch(Manifest.permission.ACCESS_COARSE_LOCATION)
@@ -814,6 +820,16 @@ private fun Today(
             if (m.connectorsSnapshot.enabledCount > 0) {
                 item(key = "today_connectors") {
                     TodayConnectorsCard(m.connectorsSnapshot, onOpenConnectors)
+                }
+            }
+            if (m.connectorsSnapshot.alarmClock.savedAlarms.isNotEmpty()) {
+                item(key = "today_alarms") {
+                    TodayAlarmsCard(
+                        alarms = m.connectorsSnapshot.alarmClock.savedAlarms,
+                        onRetrigger = m::retriggerSavedAlarm,
+                        onRemove = m::removeSavedAlarm,
+                        onOpenConnectors = onOpenConnectors,
+                    )
                 }
             }
             if (!reminderSummary.systemStatus.notificationsEnabled && reminderSummary.blockedCount > 0) {
@@ -1734,6 +1750,11 @@ internal fun Library(m: LocalViewModel, add: () -> Unit, export: () -> Unit, bac
             onBack = { m.openMemoryHub = false },
             onOpenFile = { target -> m.openMemoryHub = false; m.openFile(target) },
         )
+    } else if(m.openAssistantFilesHub) {
+        AssistantFilesScreen(
+            m = m,
+            onBack = { m.openAssistantFilesHub = false },
+        )
     } else Column(Modifier.fillMaxSize()) {
         val category = libraryCategories.firstOrNull { it.id == folder?.substringBefore('/') }
         val heading = when { allFiles -> "全部文件"; folder != null -> if(folder == category?.id) category?.title.orEmpty() else folder.orEmpty().substringAfterLast('/'); else -> "资料" }
@@ -1775,6 +1796,22 @@ internal fun Library(m: LocalViewModel, add: () -> Unit, export: () -> Unit, bac
                                 if (pendingMem > 0) "待确认 $pendingMem" else "生效 $activeMem 条",
                                 if (pendingMem > 0) TodayPalette.Warning else TodayPalette.Success,
                             )
+                        }
+                    }
+                }
+                item(key = "assistant_files_entry") {
+                    Surface(
+                        color = TodayPalette.CardPure,
+                        shape = RoundedCornerShape(16.dp),
+                        border = BorderStroke(1.dp, TodayPalette.BorderSubtle),
+                        modifier = Modifier.fillMaxWidth().clickable { m.openAssistantFilesHub = true },
+                    ) {
+                        Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text("助理文件夹", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, color = TodayPalette.Ink)
+                                Text("存放助理生成与电脑端传送的文件（同步至 Download/PersonalAssistant）", color = TodayPalette.InkSecondary, style = MaterialTheme.typography.bodySmall)
+                            }
+                            StatusBadge("${m.assistantFiles.size} 个文件", TodayPalette.Running)
                         }
                     }
                 }

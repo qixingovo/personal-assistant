@@ -32,9 +32,10 @@ class PhoneConnectorsTest : InstrumentationTestCase() {
             assertFalse(cfg.locationEnabled)
             assertFalse(cfg.notificationsEnabled)
             assertFalse(cfg.smsEnabled)
+            assertFalse(cfg.taobaoEnabled)
             assertFalse(cfg.xiaomiHealthEnabled)
             // When connectors are OFF, main chat receives zero private phone data, while still knowing built-in connectors exist.
-            assertEquals("", mgr.chatContextFor("今天日历有什么安排？手机用了多久？查下通讯录、短信、通知和当前位置", emptyList()))
+            assertEquals("", mgr.chatContextFor("今天日历有什么安排？手机用了多久？查下通讯录、短信、淘宝快递、通知和当前位置", emptyList()))
             val manifestOff = mgr.statusSummaryPrompt()
             assertTrue(manifestOff.contains("闹钟和计时器：未开启"))
             assertTrue(manifestOff.contains("安卓日历（系统日历）：未开启"))
@@ -44,6 +45,7 @@ class PhoneConnectorsTest : InstrumentationTestCase() {
             assertTrue(manifestOff.contains("安卓位置：未开启"))
             assertTrue(manifestOff.contains("通知：未开启"))
             assertTrue(manifestOff.contains("短信：未开启"))
+            assertTrue(manifestOff.contains("淘宝 / 快递：未开启"))
             assertTrue(manifestOff.contains("小米运动健康：未开启"))
             // Turning usage stats on makes both manifest and "应用使用情况呢？" reflect it immediately.
             mgr.settings.setUsageStats(true)
@@ -97,6 +99,27 @@ class PhoneConnectorsTest : InstrumentationTestCase() {
         assertEquals(1, train.size)
         assertTrue(train[0].body.contains("G123"))
 
+        // 2b. Taobao & Express structured logistics + pickup code extraction
+        val expressNotifs = listOf(
+            CapturedNotification("com.taobao.taobao", "淘宝", "物流更新", "您购买的降噪耳机已发货，顺丰速运运单号 SF123456", 3000L),
+            CapturedNotification("com.tencent.mm", "微信", "朋友", "晚上一起吃饭吗", 2500L),
+        )
+        val expressSms = listOf(
+            SmsItem("1069001", "【菜鸟驿站】您的包裹已到站，请凭取件码 8-2-1043 领取。", 4000L),
+            SmsItem("1069002", "【丰巢】您的快递已存入丰巢柜，取件码 482910。", 3500L),
+            SmsItem("10086", "您的登录验证码为 998877，请勿泄露。", 3200L),
+        )
+        val expressItems = TaobaoExpressConnector.extractExpressUpdates(expressNotifs, expressSms)
+        assertEquals(3, expressItems.size)
+        assertEquals("待取件", expressItems[0].status)
+        assertEquals("8-2-1043", expressItems[0].pickupCode)
+        assertEquals("菜鸟驿站", expressItems[0].courier)
+        assertEquals("待取件", expressItems[1].status)
+        assertEquals("482910", expressItems[1].pickupCode)
+        assertEquals("丰巢", expressItems[1].courier)
+        assertEquals("已发货", expressItems[2].status)
+        assertEquals("顺丰", expressItems[2].courier)
+
         // 3. Notifications ring buffer & disconnect wipe + dry-run alarm execution
         val real = instrumentation.targetContext
         val prefix = "r7-sys-${UUID.randomUUID()}"
@@ -116,13 +139,50 @@ class PhoneConnectorsTest : InstrumentationTestCase() {
             mgr.settings.setNotifications(false)
             assertTrue(mgr.settings.loadCapturedNotifications().isEmpty())
 
-            // Dry-run alarm execution only fires when alarmClockEnabled is ON
+            // Dry-run alarm execution only fires when alarmClockEnabled is ON, and saves record for Today view
             assertFalse(SystemAlarmConnector.tryExecuteChatCommand(isolated, mgr.settings, "开始5分钟倒计时", dryRun = true).handled)
             mgr.settings.setAlarmClock(true)
             val exec = SystemAlarmConnector.tryExecuteChatCommand(isolated, mgr.settings, "开始5分钟倒计时", dryRun = true)
             assertTrue(exec.handled)
             assertTrue(exec.isTimer)
             assertTrue(exec.receipt.contains("5分钟"))
+            val savedAlarms = mgr.settings.loadSavedAlarms()
+            assertEquals(1, savedAlarms.size)
+            assertEquals("5分钟", savedAlarms[0].timeLabel)
+            mgr.settings.removeSavedAlarm(savedAlarms[0].id)
+            assertTrue(mgr.settings.loadSavedAlarms().isEmpty())
+
+            // Dedicated Assistant Folder works out-of-the-box without SAF folders & indexes into PhoneFilesConnector
+            val testFileName = "pc_transfer_test_${UUID.randomUUID().toString().take(6)}.txt"
+            try {
+                AssistantFilesManager.saveFile(
+                    context = real,
+                    rawName = testFileName,
+                    bytes = "hello from PC workbench".toByteArray(),
+                    mimeType = "text/plain",
+                    source = "电脑传送",
+                    mirrorToPublicDownloads = false,
+                )
+                val list = AssistantFilesManager.listFiles(real)
+                val rec = list.firstOrNull { it.name == testFileName }
+                assertNotNull(rec)
+                assertEquals("电脑传送", rec!!.source)
+                assertTrue(AssistantFilesManager.readTextPreview(rec).orEmpty().contains("hello from PC workbench"))
+                mgr.settings.setFiles(true)
+                // Agent-routed connector read works with natural phrasing (zero keyword trigger words needed)
+                val agentRoute = BoundaryAuditor.parseConnectorRoute(
+                    """{"connectors":["files","sms"],"search_hint":"$testFileName 内容","reason":"用户想看刚传过来的文档"}""",
+                    enabledConnectors = mgr.enabledConnectorIds(),
+                )
+                // Hard privacy invariant: sms is OFF so it must be stripped even if model returned it
+                assertTrue("files" in agentRoute.connectors)
+                assertFalse("sms" in agentRoute.connectors)
+                val naturalCtx = mgr.chatContextFor("帮我看眼刚才那个里面写了啥", emptyList(), agentRoute)
+                assertTrue(naturalCtx.contains(testFileName))
+                assertTrue(naturalCtx.contains("hello from PC workbench"))
+            } finally {
+                AssistantFilesManager.deleteFile(real, testFileName)
+            }
         } finally {
             real.deleteSharedPreferences("$prefix-phone_connectors_v1")
         }

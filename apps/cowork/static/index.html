@@ -7,8 +7,8 @@
   <meta name="theme-color" content="#f6f9fd">
   <title>个人助理 · 桌面端</title>
   <link rel="icon" href="/static/app.ico">
-  <link rel="stylesheet" href="/static/style.css?v=20261126-1">
-  <script src="/static/app.js?v=20261126-1" defer></script>
+  <link rel="stylesheet" href="/static/style.css?v=20261126-2">
+  <script src="/static/app.js?v=20261126-2" defer></script>
 </head>
 <body>
   <div class="app">
@@ -63,6 +63,10 @@
       </div>
 
       <div class="sb-footer">
+        <button id="btn-send-phone" class="phone-send-btn" type="button" title="传送本地文件到手机「助理文件夹」（支持 5G）">
+          <span>↗ 传文件到手机</span>
+          <span id="phone-files-count" class="phone-badge" hidden>0</span>
+        </button>
         <div class="engine-caption">执行引擎</div>
         <div id="runner-list" class="engine-seg" role="radiogroup" aria-label="选择执行引擎"></div>
       </div>
@@ -116,7 +120,10 @@
               </div>
 
               <div id="panel-files" class="sub-panel" hidden>
-                <div id="file-chips" class="file-chips"></div>
+                <div class="file-bar-row">
+                  <div id="file-chips" class="file-chips"></div>
+                  <button id="btn-send-task-file" class="btn ghost sm" type="button" hidden>↗ 发到手机</button>
+                </div>
                 <div id="file-viewer" class="code-panel">
                   <div class="empty-inline">选择上方文件查看内容</div>
                 </div>
@@ -202,6 +209,21 @@
         <button type="submit" class="btn primary">开始编写</button>
       </div>
     </form>
+  </dialog>
+
+  <dialog id="phone-files-dialog">
+    <div class="dialog-form">
+      <h2>传文件到手机「助理文件夹」</h2>
+      <p class="dialog-hint">通过同账号云中继安全发送（支持 5G，单文件上限 15 MB），手机端在「资料 → 助理文件夹」或「Download/PersonalAssistant」查看。</p>
+      <div class="phone-upload-row">
+        <input id="phone-file-input" type="file">
+        <button id="btn-do-upload-phone" class="btn primary sm" type="button">发送</button>
+      </div>
+      <div id="phone-files-list" class="phone-files-list"></div>
+      <div class="dialog-ops">
+        <button type="button" class="btn ghost" data-close="phone-files-dialog">关闭</button>
+      </div>
+    </div>
   </dialog>
 
   <div id="toast" class="toast" role="status" hidden></div>

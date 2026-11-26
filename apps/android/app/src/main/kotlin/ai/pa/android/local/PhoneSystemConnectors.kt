@@ -3,6 +3,7 @@ package ai.pa.android.local
 import android.Manifest
 import android.annotation.SuppressLint
 import android.content.ComponentName
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -11,25 +12,67 @@ import android.location.Location
 import android.location.LocationManager
 import android.net.Uri
 import android.os.Build
+import android.os.Environment
 import android.provider.AlarmClock
 import android.provider.ContactsContract
 import android.provider.DocumentsContract
+import android.provider.MediaStore
 import android.provider.Settings
 import android.provider.Telephony
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
+import android.webkit.MimeTypeMap
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import java.io.File
 import java.time.Instant
 import java.time.LocalDateTime
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import java.util.UUID
+
+@Serializable
+internal data class SavedAlarmRecord(
+    val id: String,
+    val kind: String, // "alarm" | "timer"
+    val timeLabel: String,
+    val hour: Int = 0,
+    val minute: Int = 0,
+    val durationSeconds: Int = 0,
+    val label: String,
+    val createdAt: String,
+)
 
 internal data class SystemAlarmSnapshot(
     val enabled: Boolean = false,
     val hasClockApp: Boolean = false,
     val lastAction: String = "",
+    val savedAlarms: List<SavedAlarmRecord> = emptyList(),
+)
+
+@Serializable
+internal data class AssistantFileMeta(
+    val name: String,
+    val source: String = "助理生成", // "电脑传送" | "助理生成" | "本机保存"
+    val remoteId: String = "",
+    val sha256: String = "",
+    val mimeType: String = "application/octet-stream",
+    val note: String = "",
+    val savedAt: String = "",
+)
+
+internal data class AssistantFileRecord(
+    val name: String,
+    val file: File,
+    val sizeBytes: Long,
+    val lastModified: Long,
+    val source: String,
+    val mimeType: String,
+    val note: String = "",
 )
 
 internal data class ContactItem(
@@ -63,6 +106,8 @@ internal data class PhoneFileItem(
 
 internal data class PhoneFilesSnapshot(
     val enabled: Boolean = false,
+    val assistantFileCount: Int = 0,
+    val mediaRecentCount: Int = 0,
     val folders: List<GrantedFolder> = emptyList(),
     val recentFiles: List<PhoneFileItem> = emptyList(),
     val error: String = "",
@@ -108,6 +153,25 @@ internal data class SmsSnapshot(
     val error: String = "",
 )
 
+internal data class ExpressItem(
+    val source: String,
+    val courier: String,
+    val status: String, // "待取件" | "派件中" | "已发货" | "已签收" | "物流更新"
+    val pickupCode: String = "",
+    val summary: String,
+    val timestampMillis: Long,
+)
+
+internal data class TaobaoExpressSnapshot(
+    val enabled: Boolean = false,
+    val taobaoInstalled: Boolean = false,
+    val cainiaoInstalled: Boolean = false,
+    val hasNotificationPermission: Boolean = false,
+    val hasSmsPermission: Boolean = false,
+    val items: List<ExpressItem> = emptyList(),
+    val error: String = "",
+)
+
 /**
  * 1. System Alarm & Timer Connector (Android AlarmClock Intent API)
  * Allows setting real system Clock alarms and countdown timers when explicitly enabled.
@@ -131,11 +195,17 @@ internal object SystemAlarmConnector {
         return alarmIntent.resolveActivity(pm) != null || timerIntent.resolveActivity(pm) != null
     }
 
-    fun readSnapshot(context: Context, enabled: Boolean, lastAction: String): SystemAlarmSnapshot =
+    fun readSnapshot(
+        context: Context,
+        enabled: Boolean,
+        lastAction: String,
+        savedAlarms: List<SavedAlarmRecord> = emptyList(),
+    ): SystemAlarmSnapshot =
         SystemAlarmSnapshot(
             enabled = enabled,
             hasClockApp = hasClockApp(context),
             lastAction = if (enabled) lastAction else "",
+            savedAlarms = if (enabled) savedAlarms else emptyList(),
         )
 
     /** Pure, testable parser for Chinese natural-language alarm & countdown timer requests. */
@@ -293,6 +363,7 @@ internal object SystemAlarmConnector {
     ): ExecutionOutcome {
         if (!settings.load().alarmClockEnabled) return ExecutionOutcome(handled = false)
         val cmd = parseCommand(userMessage) ?: return ExecutionOutcome(handled = false)
+        val createdAt = LocalDateTime.now().format(DateTimeFormatter.ofPattern("MM-dd HH:mm"))
         return when (cmd) {
             is Command.Alarm -> {
                 val timeStr = "%02d:%02d".format(cmd.hour, cmd.minute)
@@ -300,7 +371,18 @@ internal object SystemAlarmConnector {
                 val label = "设置系统闹钟 $timeStr（${cmd.message}）"
                 if (ok) {
                     settings.setLastAlarmAction("最近执行：$label")
-                    ExecutionOutcome(handled = true, isTimer = false, receipt = "已调用系统时钟：$label。")
+                    settings.addSavedAlarm(
+                        SavedAlarmRecord(
+                            id = "alm_${UUID.randomUUID().toString().take(8)}",
+                            kind = "alarm",
+                            timeLabel = timeStr,
+                            hour = cmd.hour,
+                            minute = cmd.minute,
+                            label = cmd.message,
+                            createdAt = createdAt,
+                        ),
+                    )
+                    ExecutionOutcome(handled = true, isTimer = false, receipt = "已调用系统时钟：$label，并记录到「今日 → 助理闹钟」。")
                 } else {
                     ExecutionOutcome(handled = true, isTimer = false, receipt = "未能唤起系统时钟设置闹钟（请确认手机已安装系统时钟 App）。")
                 }
@@ -311,7 +393,17 @@ internal object SystemAlarmConnector {
                 val label = "开始 $dur 倒计时（${cmd.message}）"
                 if (ok) {
                     settings.setLastAlarmAction("最近执行：$label")
-                    ExecutionOutcome(handled = true, isTimer = true, receipt = "已调用系统时钟：$label。")
+                    settings.addSavedAlarm(
+                        SavedAlarmRecord(
+                            id = "tmr_${UUID.randomUUID().toString().take(8)}",
+                            kind = "timer",
+                            timeLabel = dur,
+                            durationSeconds = cmd.seconds,
+                            label = cmd.message,
+                            createdAt = createdAt,
+                        ),
+                    )
+                    ExecutionOutcome(handled = true, isTimer = true, receipt = "已调用系统时钟：$label，并记录到「今日 → 助理闹钟」。")
                 } else {
                     ExecutionOutcome(handled = true, isTimer = true, receipt = "未能唤起系统时钟开始倒计时（请确认手机已安装系统时钟 App）。")
                 }
@@ -424,9 +516,205 @@ internal object ContactsConnector {
 }
 
 /**
- * 3. Android File System Connector (SAF ACTION_OPEN_DOCUMENT_TREE, read-only user-selected folders)
+ * Dedicated Assistant Files Folder:
+ * - Stored in app filesDir/assistant_files/ (zero storage permission needed, exposed via FileProvider)
+ * - Mirrored automatically to public Download/PersonalAssistant/ via MediaStore.Downloads on Android 10+
+ * - Receives files pushed from Desktop Workbench over LAN / 5G Cloud Relay
+ */
+internal object AssistantFilesManager {
+    private val json = Json { ignoreUnknownKeys = true; prettyPrint = false }
+    private const val META_NAME = ".meta.json"
+    const val PUBLIC_SUBFOLDER = "PersonalAssistant"
+
+    fun dir(context: Context): File =
+        File(context.applicationContext.filesDir, "assistant_files").apply { mkdirs() }
+
+    private fun loadMetaMap(root: File): MutableMap<String, AssistantFileMeta> {
+        val f = File(root, META_NAME)
+        if (!f.isFile) return mutableMapOf()
+        val list = runCatching { json.decodeFromString<List<AssistantFileMeta>>(f.readText(Charsets.UTF_8)) }.getOrDefault(emptyList())
+        return list.associateBy { it.name }.toMutableMap()
+    }
+
+    private fun saveMetaMap(root: File, map: Map<String, AssistantFileMeta>) {
+        val f = File(root, META_NAME)
+        runCatching { f.writeText(json.encodeToString(map.values.toList()), Charsets.UTF_8) }
+    }
+
+    fun sanitizeName(raw: String): String {
+        val base = raw.replace('\\', '/').substringAfterLast('/').replace(Regex("[<>:\"/\\\\|?*\\x00-\\x1f]"), "_").trim()
+        return (if (base.isBlank() || base.startsWith(".")) "assistant_file.txt" else base).take(120)
+    }
+
+    fun listFiles(context: Context): List<AssistantFileRecord> {
+        val root = dir(context)
+        val metaMap = loadMetaMap(root)
+        return root.listFiles()
+            ?.filter { it.isFile && !it.name.startsWith(".") }
+            ?.sortedByDescending { it.lastModified() }
+            ?.map { f ->
+                val meta = metaMap[f.name]
+                val ext = f.extension.lowercase()
+                val guessMime = meta?.mimeType?.takeIf { it.isNotBlank() && it != "application/octet-stream" }
+                    ?: MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
+                    ?: "application/octet-stream"
+                AssistantFileRecord(
+                    name = f.name,
+                    file = f,
+                    sizeBytes = f.length(),
+                    lastModified = f.lastModified(),
+                    source = meta?.source?.ifBlank { "助理生成" } ?: "助理生成",
+                    mimeType = guessMime,
+                    note = meta?.note.orEmpty(),
+                )
+            }
+            .orEmpty()
+    }
+
+    fun saveFile(
+        context: Context,
+        rawName: String,
+        bytes: ByteArray,
+        mimeType: String = "application/octet-stream",
+        source: String = "助理生成",
+        remoteId: String = "",
+        sha256: String = "",
+        note: String = "",
+        mirrorToPublicDownloads: Boolean = true,
+    ): AssistantFileRecord {
+        val root = dir(context)
+        val safeName = sanitizeName(rawName)
+        val target = File(root, safeName)
+        val tmp = File(root, ".${safeName}.${UUID.randomUUID().toString().take(6)}.tmp")
+        tmp.writeBytes(bytes)
+        if (!tmp.renameTo(target)) {
+            target.writeBytes(bytes)
+            tmp.delete()
+        }
+        val metaMap = loadMetaMap(root)
+        val nowStr = LocalDateTime.now().format(DateTimeFormatter.ofPattern("MM-dd HH:mm"))
+        metaMap[safeName] = AssistantFileMeta(
+            name = safeName,
+            source = source,
+            remoteId = remoteId,
+            sha256 = sha256,
+            mimeType = mimeType,
+            note = note,
+            savedAt = nowStr,
+        )
+        saveMetaMap(root, metaMap)
+        if (mirrorToPublicDownloads) {
+            runCatching { exportToPublicDownloads(context, safeName, bytes, mimeType) }
+        }
+        return AssistantFileRecord(
+            name = safeName,
+            file = target,
+            sizeBytes = target.length(),
+            lastModified = target.lastModified(),
+            source = source,
+            mimeType = mimeType,
+            note = note,
+        )
+    }
+
+    private fun exportToPublicDownloads(context: Context, fileName: String, bytes: ByteArray, mimeType: String) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+        val resolver = context.applicationContext.contentResolver
+        val relPath = "${Environment.DIRECTORY_DOWNLOADS}/$PUBLIC_SUBFOLDER/"
+        val values = ContentValues().apply {
+            put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+            put(MediaStore.Downloads.MIME_TYPE, mimeType.ifBlank { "application/octet-stream" })
+            put(MediaStore.Downloads.RELATIVE_PATH, relPath)
+            put(MediaStore.Downloads.IS_PENDING, 1)
+        }
+        val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return
+        try {
+            resolver.openOutputStream(uri)?.use { it.write(bytes) }
+            val done = ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }
+            resolver.update(uri, done, null, null)
+        } catch (_: Exception) {
+            runCatching { resolver.delete(uri, null, null) }
+        }
+    }
+
+    suspend fun syncFromComputer(context: Context, bridge: ComputerBridge): Int {
+        if (!bridge.isCloudRelayMode) return 0
+        val remoteList = bridge.listRelayFiles()
+        if (remoteList.isEmpty()) return 0
+        val root = dir(context)
+        val metaMap = loadMetaMap(root)
+        val existingRemoteIds = metaMap.values.mapNotNull { it.remoteId.takeIf { id -> id.isNotBlank() } }.toSet()
+        var synced = 0
+        for (item in remoteList) {
+            if (item.id in existingRemoteIds && File(root, sanitizeName(item.name)).isFile) continue
+            val bytes = runCatching { bridge.downloadRelayFile(item.id) }.getOrNull() ?: continue
+            saveFile(
+                context = context,
+                rawName = item.name,
+                bytes = bytes,
+                mimeType = item.mime,
+                source = "电脑传送",
+                remoteId = item.id,
+                sha256 = item.sha256,
+                note = item.note.ifBlank { if (item.sourceHost.isNotBlank()) "来自 ${item.sourceHost}" else "" },
+                mirrorToPublicDownloads = true,
+            )
+            synced++
+        }
+        return synced
+    }
+
+    fun deleteFile(context: Context, name: String): Boolean {
+        val root = dir(context)
+        val safeName = sanitizeName(name)
+        val f = File(root, safeName)
+        val deleted = f.delete()
+        val metaMap = loadMetaMap(root)
+        if (metaMap.remove(safeName) != null) saveMetaMap(root, metaMap)
+        return deleted
+    }
+
+    fun openWithSystemApp(context: Context, record: AssistantFileRecord): Boolean = runCatching {
+        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", record.file)
+        val intent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, record.mimeType.ifBlank { "*/*" })
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        context.startActivity(Intent.createChooser(intent, "打开 ${record.name}").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        true
+    }.getOrDefault(false)
+
+    fun isPreviewableText(name: String, mimeType: String): Boolean {
+        val lower = name.lowercase()
+        return mimeType.startsWith("text/") ||
+            lower.endsWith(".txt") || lower.endsWith(".md") || lower.endsWith(".csv") ||
+            lower.endsWith(".json") || lower.endsWith(".log") || lower.endsWith(".py") ||
+            lower.endsWith(".kt") || lower.endsWith(".js") || lower.endsWith(".ts") ||
+            lower.endsWith(".html") || lower.endsWith(".xml") || lower.endsWith(".yaml") || lower.endsWith(".yml")
+    }
+
+    fun readTextPreview(record: AssistantFileRecord): String? {
+        if (!isPreviewableText(record.name, record.mimeType) || record.sizeBytes > 512_000L) return null
+        return runCatching {
+            record.file.bufferedReader(Charsets.UTF_8).use { reader ->
+                val buf = CharArray(12_000)
+                val n = reader.read(buf)
+                if (n > 0) String(buf, 0, n) else ""
+            }
+        }.getOrNull()
+    }
+}
+
+/**
+ * 3. Android File System Connector:
+ * - Tier 1 (always ready): Dedicated Assistant Folder (filesDir/assistant_files + Download/PersonalAssistant)
+ * - Tier 2 (default recent): MediaStore recent Downloads & permitted Images
+ * - Tier 3 (optional 1-tap): SAF ACTION_OPEN_DOCUMENT_TREE for full Download/Documents folders
  */
 internal object PhoneFilesConnector {
+    fun downloadsInitialUri(): Uri =
+        Uri.parse("content://com.android.externalstorage.documents/document/primary%3ADownload")
+
     fun labelFromTreeUri(uri: Uri): String {
         val raw = runCatching { DocumentsContract.getTreeDocumentId(uri) }.getOrNull()
             ?: uri.lastPathSegment.orEmpty()
@@ -436,42 +724,66 @@ internal object PhoneFilesConnector {
     fun readSnapshot(context: Context, settings: ConnectorSettings, enabled: Boolean): PhoneFilesSnapshot {
         val folders = settings.loadGrantedFolders()
         if (!enabled) return PhoneFilesSnapshot(enabled = false, folders = emptyList())
-        if (folders.isEmpty()) {
-            return PhoneFilesSnapshot(enabled = true, folders = emptyList())
-        }
         return runCatching {
-            val all = collectFiles(context, folders, maxFiles = 120)
+            val assistantItems = AssistantFilesManager.listFiles(context).map { rec ->
+                PhoneFileItem(
+                    name = rec.name,
+                    folderLabel = "助理文件夹（${rec.source}）",
+                    uri = Uri.fromFile(rec.file).toString(),
+                    mimeType = rec.mimeType,
+                    sizeBytes = rec.sizeBytes,
+                    lastModified = rec.lastModified,
+                )
+            }
+            val mediaItems = queryMediaStoreRecentFiles(context, maxItems = 30)
+            val safItems = if (folders.isNotEmpty()) collectFiles(context, folders, maxFiles = 120) else emptyList()
+            val merged = (assistantItems + mediaItems + safItems)
+                .distinctBy { "${it.name}:${it.sizeBytes}" }
+                .sortedByDescending { it.lastModified }
             PhoneFilesSnapshot(
                 enabled = true,
+                assistantFileCount = assistantItems.size,
+                mediaRecentCount = mediaItems.size,
                 folders = folders,
-                recentFiles = all.sortedByDescending { it.lastModified }.take(12),
+                recentFiles = merged.take(20),
             )
         }.getOrElse { e ->
-            PhoneFilesSnapshot(enabled = true, folders = folders, error = "读取授权目录失败：${e.message ?: "权限可能已失效，请重新授权目录"}")
+            PhoneFilesSnapshot(enabled = true, folders = folders, error = "读取文件失败：${e.message ?: "请检查目录权限"}")
         }
     }
 
     fun searchForChat(context: Context, settings: ConnectorSettings, query: String): Pair<List<PhoneFileItem>, String> {
         val folders = settings.loadGrantedFolders()
-        if (folders.isEmpty()) return emptyList<PhoneFileItem>() to ""
-        val all = runCatching { collectFiles(context, folders, maxFiles = 150) }.getOrDefault(emptyList())
+        val assistantItems = AssistantFilesManager.listFiles(context).map { rec ->
+            PhoneFileItem(
+                name = rec.name,
+                folderLabel = "助理文件夹（${rec.source}）",
+                uri = Uri.fromFile(rec.file).toString(),
+                mimeType = rec.mimeType,
+                sizeBytes = rec.sizeBytes,
+                lastModified = rec.lastModified,
+            )
+        }
+        val mediaItems = queryMediaStoreRecentFiles(context, maxItems = 40)
+        val safItems = if (folders.isNotEmpty()) runCatching { collectFiles(context, folders, maxFiles = 150) }.getOrDefault(emptyList()) else emptyList()
+        val all = (assistantItems + mediaItems + safItems)
+            .distinctBy { "${it.name}:${it.sizeBytes}" }
+            .sortedByDescending { it.lastModified }
         if (all.isEmpty()) return emptyList<PhoneFileItem>() to ""
         val tokens = query
-            .replace(Regex("帮我|给我|请|找一下|查找|搜一下|搜索|看看|手机里|手机文件|文件系统|目录|文件夹|文件|最近|有哪些|内容|整理|梳理|的"), " ")
+            .replace(Regex("帮我|给我|请|找一下|查找|搜一下|搜索|看看|手机里|手机文件|文件系统|目录|文件夹|文件|最近|有哪些|内容|整理|梳理|电脑|传过来|传送|助理|的"), " ")
             .split(Regex("[\\s，,。.？?！!：:、]+"))
             .map { it.trim().lowercase() }
             .filter { it.length >= 2 }
         val matched = if (tokens.isEmpty()) {
-            all.sortedByDescending { it.lastModified }.take(15)
+            all.take(15)
         } else {
             val hits = all.filter { f ->
                 val hay = "${f.name} ${f.folderLabel}".lowercase()
                 tokens.any { it in hay }
             }
-            if (hits.isNotEmpty()) hits.sortedByDescending { it.lastModified }.take(12)
-            else all.sortedByDescending { it.lastModified }.take(10)
+            if (hits.isNotEmpty()) hits.take(12) else all.take(10)
         }
-        // If user explicitly asks to inspect/summarize and top match is a small plain-text file, include a bounded excerpt.
         val wantsExcerpt = Regex("内容|读|看|梳理|总结|摘要|里面写了").containsMatchIn(query)
         val excerpt = if (wantsExcerpt) {
             matched.firstOrNull { isReadableTextFile(it) }?.let { f ->
@@ -481,6 +793,91 @@ internal object PhoneFilesConnector {
             }.orEmpty()
         } else ""
         return matched to excerpt
+    }
+
+    private fun queryMediaStoreRecentFiles(context: Context, maxItems: Int): List<PhoneFileItem> {
+        val out = mutableListOf<PhoneFileItem>()
+        // 1. MediaStore.Downloads (API 29+, returns app-visible downloads without extra permissions)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            runCatching {
+                val projection = arrayOf(
+                    MediaStore.Downloads._ID,
+                    MediaStore.Downloads.DISPLAY_NAME,
+                    MediaStore.Downloads.MIME_TYPE,
+                    MediaStore.Downloads.SIZE,
+                    MediaStore.Downloads.DATE_MODIFIED,
+                    MediaStore.Downloads.RELATIVE_PATH,
+                )
+                context.contentResolver.query(
+                    MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                    projection,
+                    null,
+                    null,
+                    "${MediaStore.Downloads.DATE_MODIFIED} DESC",
+                )?.use { c ->
+                    while (c.moveToNext() && out.size < maxItems) {
+                        val id = c.getLong(0)
+                        val name = c.getString(1).orEmpty().trim()
+                        if (name.isBlank()) continue
+                        val mime = c.getString(2).orEmpty()
+                        val size = c.getLong(3)
+                        val modSec = c.getLong(4)
+                        val rel = c.getString(5).orEmpty().trimEnd('/').ifBlank { "Download" }
+                        val uri = android.content.ContentUris.withAppendedId(MediaStore.Downloads.EXTERNAL_CONTENT_URI, id)
+                        out += PhoneFileItem(
+                            name = name,
+                            folderLabel = rel,
+                            uri = uri.toString(),
+                            mimeType = mime,
+                            sizeBytes = size,
+                            lastModified = modSec * 1000L,
+                        )
+                    }
+                }
+            }
+        }
+        // 2. Recent images/screenshots if image permission is already granted
+        val hasImgPerm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            ContextCompat.checkSelfPermission(context, Manifest.permission.READ_MEDIA_IMAGES) == PackageManager.PERMISSION_GRANTED
+        } else {
+            ContextCompat.checkSelfPermission(context, Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
+        }
+        if (hasImgPerm && out.size < maxItems) {
+            runCatching {
+                val projection = arrayOf(
+                    MediaStore.Images.Media._ID,
+                    MediaStore.Images.Media.DISPLAY_NAME,
+                    MediaStore.Images.Media.MIME_TYPE,
+                    MediaStore.Images.Media.SIZE,
+                    MediaStore.Images.Media.DATE_MODIFIED,
+                )
+                context.contentResolver.query(
+                    MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                    projection,
+                    null,
+                    null,
+                    "${MediaStore.Images.Media.DATE_MODIFIED} DESC",
+                )?.use { c ->
+                    var count = 0
+                    while (c.moveToNext() && count < 12 && out.size < maxItems) {
+                        val id = c.getLong(0)
+                        val name = c.getString(1).orEmpty().trim()
+                        if (name.isBlank()) continue
+                        val uri = android.content.ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
+                        out += PhoneFileItem(
+                            name = name,
+                            folderLabel = "最近相册/截图",
+                            uri = uri.toString(),
+                            mimeType = c.getString(2).orEmpty(),
+                            sizeBytes = c.getLong(3),
+                            lastModified = c.getLong(4) * 1000L,
+                        )
+                        count++
+                    }
+                }
+            }
+        }
+        return out
     }
 
     private fun isReadableTextFile(item: PhoneFileItem): Boolean {
@@ -493,6 +890,12 @@ internal object PhoneFilesConnector {
     }
 
     private fun readTextExcerpt(context: Context, uri: Uri): String? = runCatching {
+        if (uri.scheme == "file") {
+            val f = File(uri.path.orEmpty())
+            if (f.isFile) return f.bufferedReader(Charsets.UTF_8).use { r ->
+                val buf = CharArray(1500); val n = r.read(buf); if (n > 0) String(buf, 0, n).trim() else null
+            }
+        }
         context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { reader ->
             val buf = CharArray(1500)
             val n = reader.read(buf)
@@ -685,7 +1088,8 @@ class PaNotificationListenerService : NotificationListenerService() {
         val pkg = item.packageName.orEmpty()
         if (pkg.isBlank() || pkg == packageName || item.isOngoing) return
         val settings = ConnectorSettings(applicationContext)
-        if (!settings.load().notificationsEnabled) return
+        val cfg = settings.load()
+        if (!cfg.notificationsEnabled && !cfg.taobaoEnabled) return
         val extras = item.notification?.extras ?: return
         val title = extras.getCharSequence(android.app.Notification.EXTRA_TITLE)?.toString().orEmpty().trim()
         val text = (
@@ -693,6 +1097,8 @@ class PaNotificationListenerService : NotificationListenerService() {
                 ?: extras.getCharSequence(android.app.Notification.EXTRA_TEXT)
             )?.toString().orEmpty().trim()
         if (title.isBlank() && text.isBlank()) return
+        // Least-privilege: if general notifications are OFF, capture ONLY Taobao/express items.
+        if (!cfg.notificationsEnabled && !TaobaoExpressConnector.isExpressNotification(pkg, title, text)) return
         val appName = AppUsageConnector.resolveAppLabel(packageManager, pkg)
         settings.appendCapturedNotification(
             CapturedNotification(
@@ -782,8 +1188,163 @@ internal object SmsConnector {
         return out
     }
 
+    fun readRecentInboxPublic(context: Context, limit: Int = 50): List<SmsItem> =
+        if (hasPermission(context)) runCatching { readRecentInbox(context, limit) }.getOrDefault(emptyList()) else emptyList()
+
     fun formatTime(millis: Long): String = runCatching {
         Instant.ofEpochMilli(millis).atZone(ZoneId.systemDefault())
             .format(DateTimeFormatter.ofPattern("MM-dd HH:mm"))
     }.getOrDefault("")
+}
+
+/**
+ * 7. Taobao & Express Logistics Connector:
+ * - Aggregates Taobao/Cainiao/courier notifications & express SMS strictly on-device (read-only)
+ * - Auto-extracts pickup codes (取件码), courier names, and delivery statuses
+ * - Provides 1-tap deep links to Taobao orders/logistics & Cainiao
+ */
+internal object TaobaoExpressConnector {
+    private const val TAOBAO_PKG = "com.taobao.taobao"
+    private const val CAINIAO_PKG = "com.cainiao.wireless"
+    private val EXPRESS_PACKAGES = setOf(
+        TAOBAO_PKG,
+        CAINIAO_PKG,
+        "com.sf.activity",
+        "com.jingdong.app.mall",
+        "com.xunmeng.pinduoduo",
+        "com.kuaidi100.android",
+    )
+    private val EXPRESS_KEYWORDS = Regex("取件码|提货码|取件号|菜鸟|驿站|丰巢|快递|包裹|派件|派送|已发货|已签收|运单|物流|顺丰|中通|圆通|韵达|申通|极兔|邮政|EMS|兔喜|妈妈驿站|快递柜|淘宝", RegexOption.IGNORE_CASE)
+
+    fun isInstalled(context: Context, pkg: String): Boolean =
+        runCatching { context.packageManager.getPackageInfo(pkg, 0); true }.getOrDefault(false)
+
+    fun openTaobaoLogistics(context: Context): Boolean {
+        val deepLink = Intent(Intent.ACTION_VIEW, Uri.parse("taobao://h5.m.taobao.com/mlapp/olist.html")).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        if (runCatching { context.startActivity(deepLink); true }.getOrDefault(false)) return true
+        val launch = context.packageManager.getLaunchIntentForPackage(TAOBAO_PKG) ?: return false
+        launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        return runCatching { context.startActivity(launch); true }.getOrDefault(false)
+    }
+
+    fun openCainiao(context: Context): Boolean {
+        val launch = context.packageManager.getLaunchIntentForPackage(CAINIAO_PKG) ?: return false
+        launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        return runCatching { context.startActivity(launch); true }.getOrDefault(false)
+    }
+
+    fun isExpressNotification(pkg: String, title: String, text: String): Boolean {
+        if (pkg in EXPRESS_PACKAGES) return true
+        return EXPRESS_KEYWORDS.containsMatchIn("$title $text")
+    }
+
+    fun readSnapshot(context: Context, settings: ConnectorSettings, enabled: Boolean): TaobaoExpressSnapshot {
+        val tbInstalled = isInstalled(context, TAOBAO_PKG)
+        val cnInstalled = isInstalled(context, CAINIAO_PKG)
+        val hasNotif = NotificationConnector.hasPermission(context)
+        val hasSms = SmsConnector.hasPermission(context)
+        if (!enabled) {
+            return TaobaoExpressSnapshot(
+                enabled = false,
+                taobaoInstalled = tbInstalled,
+                cainiaoInstalled = cnInstalled,
+                hasNotificationPermission = hasNotif,
+                hasSmsPermission = hasSms,
+            )
+        }
+        val notifs = if (hasNotif) settings.loadCapturedNotifications() else emptyList()
+        val sms = if (hasSms) SmsConnector.readRecentInboxPublic(context, limit = 60) else emptyList()
+        val items = extractExpressUpdates(notifs, sms)
+        return TaobaoExpressSnapshot(
+            enabled = true,
+            taobaoInstalled = tbInstalled,
+            cainiaoInstalled = cnInstalled,
+            hasNotificationPermission = hasNotif,
+            hasSmsPermission = hasSms,
+            items = items,
+        )
+    }
+
+    /** Pure, testable logistics & pickup-code extractor over local notifications + SMS. */
+    internal fun extractExpressUpdates(
+        notifications: List<CapturedNotification>,
+        smsMessages: List<SmsItem>,
+    ): List<ExpressItem> {
+        val out = mutableListOf<ExpressItem>()
+        for (n in notifications) {
+            if (!isExpressNotification(n.packageName, n.title, n.text)) continue
+            val combined = listOf(n.title, n.text).filter { it.isNotBlank() }.joinToString("：")
+            val source = when (n.packageName) {
+                TAOBAO_PKG -> "淘宝通知"
+                CAINIAO_PKG -> "菜鸟通知"
+                else -> "${n.appName}通知"
+            }
+            out += buildItem(source, combined, n.timestampMillis)
+        }
+        for (m in smsMessages) {
+            val combined = "${m.sender} ${m.body}"
+            if (!EXPRESS_KEYWORDS.containsMatchIn(combined)) continue
+            // Skip pure marketing promos or login verification codes unrelated to packages
+            if (Regex("验证码|动态码|登录密码").containsMatchIn(m.body) && !Regex("取件|快递|包裹|驿站|丰巢|菜鸟").containsMatchIn(m.body)) continue
+            out += buildItem("快递短信", m.body, m.timestampMillis)
+        }
+        return out
+            .sortedByDescending { it.timestampMillis }
+            .distinctBy { if (it.pickupCode.isNotBlank()) "code:${it.pickupCode}" else "${it.source}:${it.summary.take(36)}" }
+            .take(25)
+    }
+
+    private fun buildItem(source: String, rawText: String, ts: Long): ExpressItem {
+        val text = rawText.replace(Regex("\\s+"), " ").trim()
+        val pickupCode = extractPickupCode(text)
+        val courier = detectCourier(text)
+        val status = when {
+            pickupCode.isNotBlank() || Regex("待取件|已到站|已存入|请凭|前往.*领取|驿站领取|快递柜").containsMatchIn(text) -> "待取件"
+            Regex("正在派送|派件中|派送中|快递员").containsMatchIn(text) -> "派件中"
+            Regex("已签收|本人签收|代签收").containsMatchIn(text) -> "已签收"
+            Regex("已发货|卖家已发货|揽收|已发出").containsMatchIn(text) -> "已发货"
+            else -> "物流更新"
+        }
+        return ExpressItem(
+            source = source,
+            courier = courier,
+            status = status,
+            pickupCode = pickupCode,
+            summary = text.take(140),
+            timestampMillis = ts,
+        )
+    }
+
+    internal fun extractPickupCode(text: String): String {
+        val patterns = listOf(
+            Regex("(?:取件码|提货码|取货码|取件号|凭码|凭)\\s*[:：为是]?\\s*([A-Za-z0-9]{1,4}(?:-[A-Za-z0-9]{1,5}){1,3})"),
+            Regex("(?:取件码|提货码|取货码|取件号|凭码)\\s*[:：为是]?\\s*([A-Za-z0-9]{4,10})"),
+            Regex("【?([0-9]{1,2}-[0-9]{1,2}-[0-9]{3,5})】?"),
+        )
+        for (p in patterns) {
+            val hit = p.find(text)?.groupValues?.getOrNull(1)?.trim()
+            if (!hit.isNullOrBlank()) return hit
+        }
+        return ""
+    }
+
+    private fun detectCourier(text: String): String = when {
+        text.contains("菜鸟") -> "菜鸟驿站"
+        text.contains("丰巢") -> "丰巢"
+        text.contains("兔喜") -> "兔喜生活"
+        text.contains("顺丰") -> "顺丰"
+        text.contains("京东") -> "京东物流"
+        text.contains("中通") -> "中通"
+        text.contains("圆通") -> "圆通"
+        text.contains("韵达") -> "韵达"
+        text.contains("申通") -> "申通"
+        text.contains("极兔") -> "极兔"
+        text.contains("邮政") || text.contains("EMS", ignoreCase = true) -> "中国邮政"
+        text.contains("淘宝") -> "淘宝物流"
+        text.contains("抖音") -> "抖音商城"
+        text.contains("驿站") -> "驿站"
+        else -> "快递"
+    }
 }

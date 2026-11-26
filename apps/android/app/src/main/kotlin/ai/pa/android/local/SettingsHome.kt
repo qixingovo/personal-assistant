@@ -82,7 +82,7 @@ internal fun SettingsHome(
             HorizontalDivider(color = TodayPalette.BorderSoft)
             SettingsActionRow(
                 title = "连接应用",
-                subtitle = "已开启 ${m.connectorsSnapshot.enabledCount} / ${PhoneConnectorsSnapshot.TOTAL_CONNECTORS}（闹钟 · 日历 · 通讯录 · 短信等）",
+                subtitle = "已开启 ${m.connectorsSnapshot.enabledCount} / ${PhoneConnectorsSnapshot.TOTAL_CONNECTORS}（闹钟 · 日历 · 淘宝快递 · 短信等）",
                 onClick = openConnectors,
             )
         }

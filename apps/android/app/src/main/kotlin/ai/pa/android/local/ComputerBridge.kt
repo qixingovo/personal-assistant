@@ -26,6 +26,17 @@ internal data class CodingArtifacts(
     val testLog: String,
 )
 
+internal data class RelayFileItem(
+    val id: String,
+    val name: String,
+    val mime: String,
+    val size: Long,
+    val sha256: String,
+    val sourceHost: String,
+    val note: String,
+    val createdAt: String,
+)
+
 internal data class ComputerHealth(
     val host: String,
     val codingRunner: String,
@@ -215,6 +226,52 @@ internal class ComputerBridge(context: Context) {
     }
 
     fun mapped(id: String) = prefs.contains("remote-cloud-$id") || prefs.contains("remote-$id")
+
+    suspend fun listRelayFiles(): List<RelayFileItem> {
+        val cloud = activeCloudAccount() ?: return emptyList()
+        val res = relayRequest(cloud, "GET", "workbench/files")
+        val arr = res["files"] as? JsonArray ?: return emptyList()
+        return arr.mapNotNull { el ->
+            val obj = el as? JsonObject ?: return@mapNotNull null
+            val id = obj.str("id")
+            val name = obj.str("name")
+            if (id.isBlank() || name.isBlank()) null else RelayFileItem(
+                id = id,
+                name = name,
+                mime = obj.str("mime").ifBlank { "application/octet-stream" },
+                size = (obj["size"] as? JsonPrimitive)?.longOrNull ?: 0L,
+                sha256 = obj.str("sha256"),
+                sourceHost = obj.str("sourceHost"),
+                note = obj.str("note"),
+                createdAt = obj.str("createdAt"),
+            )
+        }
+    }
+
+    suspend fun downloadRelayFile(fileId: String): ByteArray = withContext(Dispatchers.IO) {
+        val cloud = activeCloudAccount() ?: error("尚未登录云账号，无法拉取电脑传送的文件")
+        val url = cloud.endpoint.trimEnd('/') + "/workbench/files/$fileId"
+        val req = Request.Builder()
+            .url(url)
+            .header("Authorization", "Bearer ${cloud.token}")
+            .get()
+            .build()
+        relayClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) error("下载电脑文件失败（HTTP ${resp.code}）")
+            resp.body?.bytes() ?: error("下载的文件内容为空")
+        }
+    }
+
+    suspend fun deleteRelayFile(fileId: String) = withContext(Dispatchers.IO) {
+        val cloud = activeCloudAccount() ?: return@withContext
+        val url = cloud.endpoint.trimEnd('/') + "/workbench/files/$fileId"
+        val req = Request.Builder()
+            .url(url)
+            .header("Authorization", "Bearer ${cloud.token}")
+            .delete()
+            .build()
+        runCatching { relayClient.newCall(req).execute().close() }
+    }
 
     companion object {
         fun parseArtifacts(detail: JsonObject): CodingArtifacts? {

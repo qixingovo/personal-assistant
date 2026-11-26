@@ -2,6 +2,7 @@ package ai.pa.android.local
 
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
@@ -26,6 +27,14 @@ internal object BoundaryAuditor {
         val allowTodo: Boolean = false,
         val todoDefaultOnTime: Boolean = false,
         val allowSchedule: Boolean = false,
+        val reason: String = "",
+    )
+
+    data class ConnectorRoute(
+        val invoked: Boolean = false,
+        val connectors: Set<String> = emptySet(),
+        val searchHint: String = "",
+        val multiDayUsage: Boolean = false,
         val reason: String = "",
     )
 
@@ -129,6 +138,115 @@ internal object BoundaryAuditor {
         )
         return verdict
     }
+
+    internal fun parseConnectorRoute(raw: String, enabledConnectors: Set<String>): ConnectorRoute {
+        val trimmed = raw.trim()
+        val wholeFence = Regex("\\A```(?:json)?[ \\t]*\\r?\\n([\\s\\S]*?)\\r?\\n```\\z", RegexOption.IGNORE_CASE).matchEntire(trimmed)
+        val candidate = wholeFence?.groupValues?.get(1) ?: trimmed
+        val root = runCatching { Json.parseToJsonElement(candidate) as? JsonObject }.getOrNull()
+            ?: return ConnectorRoute(invoked = false, reason = "路由输出解析失败，回退本地策略")
+        val rawIds = (root["connectors"] as? JsonArray)
+            ?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.trim()?.lowercase() }
+            .orEmpty()
+        // Hard privacy boundary: NEVER allow any connector that is not currently enabled by the user.
+        val allowed = rawIds.filter { it in enabledConnectors }.toSet()
+        val searchHint = (root["search_hint"] as? JsonPrimitive)?.contentOrNull.orEmpty().trim().take(80)
+        val multiDay = (root["multi_day_usage"] as? JsonPrimitive)?.booleanOrNull == true
+        val reason = (root["reason"] as? JsonPrimitive)?.contentOrNull.orEmpty().trim().take(120)
+        return ConnectorRoute(
+            invoked = true,
+            connectors = allowed,
+            searchHint = searchHint,
+            multiDayUsage = multiDay,
+            reason = reason.ifBlank { if (allowed.isEmpty()) "无需读取手机连接数据" else "按需读取 ${allowed.joinToString(",")}" },
+        )
+    }
+
+    /**
+     * Semantic Connector Routing & Privacy Audit Agent:
+     * Decides which currently-enabled phone connectors (if any) are needed to answer a natural-language request,
+     * eliminating brittle keyword trigger lists while enforcing least-privilege access.
+     */
+    suspend fun routeConnectors(
+        cloud: CloudModel,
+        config: ModelConfig,
+        userMessage: String,
+        priorReply: String?,
+        enabledConnectors: Set<String>,
+        toolSettings: ToolSettings? = null,
+    ): ConnectorRoute {
+        if (!config.configured || enabledConnectors.isEmpty() || userMessage.isBlank()) {
+            return ConnectorRoute(invoked = false)
+        }
+        val catalogLines = enabledConnectors.mapNotNull { id -> CONNECTOR_DESCRIPTIONS[id]?.let { "- $id：$it" } }
+            .joinToString("\n")
+        if (catalogLines.isBlank()) return ConnectorRoute(invoked = false)
+
+        val userPrompt = buildString {
+            if (!priorReply.isNullOrBlank()) append("上一条助手回复：").append(priorReply.take(180)).append("\n")
+            append("用户本条消息：").append(userMessage.take(500)).append("\n")
+            append("当前用户已开启的手机连接（仅可从以下编号中选择，未列出的严禁选择）：\n").append(catalogLines)
+        }
+        val startedAt = System.currentTimeMillis()
+        val raw = withTimeoutOrNull(3_800L) {
+            runCatching {
+                cloud.complete(
+                    config = config,
+                    messages = listOf(
+                        CloudModel.Message("system", CONNECTOR_ROUTER_SYSTEM),
+                        CloudModel.Message("user", userPrompt),
+                    ),
+                    jsonObject = true,
+                )
+            }.getOrNull()
+        }
+        val durationMs = (System.currentTimeMillis() - startedAt).coerceAtLeast(0L)
+        val route = if (raw.isNullOrBlank()) {
+            ConnectorRoute(invoked = false, reason = "路由审计超时，回退本地策略")
+        } else {
+            parseConnectorRoute(raw, enabledConnectors)
+        }
+        if (route.connectors.isNotEmpty() || raw.isNullOrBlank()) {
+            toolSettings?.appendRecord(
+                ToolAuditRecord(
+                    id = java.util.UUID.randomUUID().toString(),
+                    toolId = "connector_route_audit",
+                    toolTitle = "连接器路由审计 Agent",
+                    inputSummary = if (route.invoked) "读取=[${route.connectors.joinToString(",")}] · ${route.reason}" else route.reason,
+                    status = if (route.invoked) ToolExecutionStatus.SUCCESS else ToolExecutionStatus.FAILED,
+                    fetchedAt = java.time.Instant.now().toString(),
+                    durationMs = durationMs,
+                    sourcesCount = route.connectors.size,
+                    sampleUrls = emptyList(),
+                    error = if (route.invoked) "" else "超时回退",
+                ),
+            )
+        }
+        return route
+    }
+
+    private val CONNECTOR_DESCRIPTIONS = mapOf(
+        "alarm" to "闹钟和计时器状态（用户询问连接状态或已设闹钟）",
+        "calendar" to "安卓日历（行程安排、会议、课表、空闲时间、日程冲突）",
+        "usage" to "安卓使用时间（今日或近几天屏幕时长、各 App 使用情况、是否沉迷/熬夜玩手机）",
+        "contacts" to "通讯录（查找某人的电话、手机号、邮箱、联系方式）",
+        "files" to "安卓文件系统与助理文件夹（手机最近文件、下载目录、电脑传来的文件、PDF/文档内容）",
+        "location" to "安卓位置（当前所在城市/区县，用于回答当地天气、周边、我在哪、出行建议）",
+        "notifications" to "手机通知（近期各 App 推送通知、未读提醒、消息摘要）",
+        "sms" to "手机短信（快递取件码、12306/航班票务、验证码、银行账单通知）",
+        "taobao" to "淘宝与快递物流（聚合淘宝/菜鸟通知与快递短信，提取取件码、发货/派件/签收状态）",
+        "health" to "小米运动健康（步数、睡眠、心率、运动热量）",
+    )
+
+    private const val CONNECTOR_ROUTER_SYSTEM = """你是个人助理的「连接器路由与隐私审计 Agent」。
+你根据用户的自然语言语义，判断是否需要读取用户已开启的手机本机连接数据，并遵循最小权限原则（普通闲聊、写作、通用知识问答返回空数组 []）。
+严格只返回一个 JSON 对象：
+{"connectors":[],"search_hint":"","multi_day_usage":false,"reason":"不超过25字的中文理由"}
+规则：
+1. connectors 只能填写提供清单中出现的编号；不需要读取本机数据时返回 []。
+2. 结合自然语义判断，不依赖死板关键词：例如“周末有空吗”选 calendar，“帮我联系王老师”选 contacts 且 search_hint="王老师”，“刚才电脑传来的那个帮我看眼”选 files，“淘宝买的快递到哪了/有几个包裹/取件码是多少”优先选 taobao（若未开则选 sms/notifications），“出门要带伞吗”选 location，“这两天是不是玩手机太久”选 usage 且 multi_day_usage=true。
+3. 若用户问“连了什么应用 / 目前有哪些连接”，把已开启清单全部选入。
+4. search_hint 仅在需要检索具体人名、文件名或短信主题时填写精简关键词，否则为空字符串。"""
 
     private const val AUDITOR_SYSTEM = """你是个人助理的「执行边界审计 Agent」。你只判断用户的自然语言是否明确授权了主助理拟执行的本地写操作，严格只返回一个 JSON 对象：
 {"allow_memory":false,"allow_todo":false,"todo_default_on_time":false,"allow_schedule":false,"reason":"不超过30字的中文理由"}

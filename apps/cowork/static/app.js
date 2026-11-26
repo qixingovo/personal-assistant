@@ -269,8 +269,10 @@
     const chips = $('file-chips');
     chips.innerHTML = '';
     if (!files.length) {
+      $('btn-send-task-file').hidden = true;
       $('file-viewer').innerHTML = '<div class="empty-inline">该任务暂无产出文件</div>';
     } else {
+      $('btn-send-task-file').hidden = false;
       files.forEach((f) => {
         const btn = document.createElement('button');
         btn.type = 'button';
@@ -530,7 +532,103 @@
     $('lib-dirty').hidden = false;
   });
 
+  function fmtSize(bytes) {
+    if (!bytes) return '0 B';
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+  }
+
+  async function loadPhoneFiles() {
+    try {
+      const res = await api('/api/phone-files');
+      const files = res.files || [];
+      const badge = $('phone-files-count');
+      badge.textContent = String(files.length);
+      badge.hidden = files.length === 0;
+      const list = $('phone-files-list');
+      list.innerHTML = '';
+      if (!res.connected) {
+        list.innerHTML = '<div class="empty-inline">尚未登录云账号，请先完成同账号登录。</div>';
+        return;
+      }
+      if (!files.length) {
+        list.innerHTML = '<div class="empty-inline">暂未传送文件到手机</div>';
+        return;
+      }
+      files.forEach((f) => {
+        const row = document.createElement('div');
+        row.className = 'phone-file-row';
+        const info = document.createElement('div');
+        info.className = 'phone-file-info';
+        const nameEl = document.createElement('div');
+        nameEl.className = 'phone-file-name';
+        nameEl.textContent = f.name;
+        const metaEl = document.createElement('div');
+        metaEl.className = 'phone-file-meta';
+        metaEl.textContent = `${fmtSize(f.size)} · ${shortTime(f.createdAt)}`;
+        info.append(nameEl, metaEl);
+        const del = document.createElement('button');
+        del.type = 'button';
+        del.className = 'btn ghost sm';
+        del.textContent = '移除';
+        del.addEventListener('click', async () => {
+          try {
+            const r = await fetch(`/api/phone-files/${encodeURIComponent(f.id)}`, { method: 'DELETE' });
+            if (!r.ok) throw new Error('移除失败');
+            toast('已从云端传送队列移除');
+            await loadPhoneFiles();
+          } catch (e) { toast(e.message); }
+        });
+        row.append(info, del);
+        list.appendChild(row);
+      });
+    } catch {}
+  }
+
+  $('btn-send-phone').addEventListener('click', async () => {
+    $('phone-files-dialog').showModal();
+    await loadPhoneFiles();
+  });
+
+  $('btn-do-upload-phone').addEventListener('click', async () => {
+    const input = $('phone-file-input');
+    const file = input.files && input.files[0];
+    if (!file) { toast('请先选择要传送的文件'); return; }
+    if (file.size > 15 * 1024 * 1024) { toast('单文件不能超过 15 MB'); return; }
+    const btn = $('btn-do-upload-phone');
+    btn.disabled = true;
+    btn.textContent = '发送中…';
+    try {
+      const url = `/api/phone-files/upload?name=${encodeURIComponent(file.name)}&mime=${encodeURIComponent(file.type || 'application/octet-stream')}`;
+      const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: file });
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(data.error || data.message || `HTTP ${r.status}`);
+      input.value = '';
+      toast(`已发送到手机：${file.name}`);
+      await loadPhoneFiles();
+    } catch (e) {
+      toast(e.message || '发送失败');
+    } finally {
+      btn.disabled = false;
+      btn.textContent = '发送';
+    }
+  });
+
+  $('btn-send-task-file').addEventListener('click', async () => {
+    if (!state.selectedId || !state.selectedFile) return;
+    try {
+      await api('/api/phone-files/send-task-file', {
+        method: 'POST',
+        body: { task_id: state.selectedId, path: state.selectedFile },
+      });
+      toast(`已发送到手机「助理文件夹」：${state.selectedFile.split('/').pop()}`);
+      await loadPhoneFiles();
+    } catch (e) { toast(e.message); }
+  });
+
   loadHealthAndRunners();
   loadTasks();
+  loadPhoneFiles();
   setInterval(loadTasks, 4000);
 })();

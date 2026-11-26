@@ -36,7 +36,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
 private enum class ConnectorIconKind {
-    ALARM, USAGE, CALENDAR, CONTACTS, FILES, LOCATION, NOTIFICATIONS, SMS, HEALTH
+    ALARM, USAGE, CALENDAR, CONTACTS, FILES, LOCATION, NOTIFICATIONS, SMS, TAOBAO, HEALTH
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -47,6 +47,7 @@ internal fun ConnectorsHubScreen(
     onRequestCalendarPermission: (Boolean) -> Unit,
     onRequestContactsPermission: () -> Unit,
     onPickFolder: () -> Unit,
+    onOpenAssistantFiles: () -> Unit,
     onRequestLocationPermission: () -> Unit,
     onRequestSmsPermission: () -> Unit,
     onRequestActivityPermission: () -> Unit,
@@ -147,6 +148,7 @@ internal fun ConnectorsHubScreen(
             title = "闹钟和计时器",
             subtitle = when {
                 !alarm.enabled -> "设置闹钟，开始倒计时"
+                alarm.savedAlarms.isNotEmpty() -> "已记录 ${alarm.savedAlarms.size} 个助理闹钟/倒计时 · 可在今日页查看"
                 alarm.lastAction.isNotBlank() -> alarm.lastAction
                 else -> "已开启 · 可在对话直接设系统闹钟与倒计时"
             },
@@ -162,10 +164,30 @@ internal fun ConnectorsHubScreen(
             },
         ) {
             Text(
-                "开启后，在对话说「定一个明天7点的闹钟」或「开始5分钟倒计时」会直接调用手机系统时钟执行。",
+                "开启后，在对话说「定一个明天7点的闹钟」或「开始5分钟倒计时」会直接调用系统时钟，并同步显示在「今日 → 助理闹钟」。",
                 style = MaterialTheme.typography.labelSmall,
                 color = TodayPalette.InkSecondary,
             )
+            if (alarm.savedAlarms.isNotEmpty()) {
+                alarm.savedAlarms.take(5).forEach { rec ->
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text(
+                            "${if (rec.kind == "timer") "⏱" else "⏰"} ${rec.timeLabel}  ${rec.label}",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = TodayPalette.Ink,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        TextButton(onClick = { m.retriggerSavedAlarm(rec) }, contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)) {
+                            Text("重设", style = MaterialTheme.typography.labelSmall)
+                        }
+                        TextButton(onClick = { m.removeSavedAlarm(rec.id) }, contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)) {
+                            Text("移除", style = MaterialTheme.typography.labelSmall, color = TodayPalette.Muted)
+                        }
+                    }
+                }
+            }
             if (alarm.enabled) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     TextButton(
@@ -341,11 +363,11 @@ internal fun ConnectorsHubScreen(
             id = "files",
             title = "安卓文件系统",
             subtitle = when {
-                !files.enabled -> "查找手机文件，梳理内容"
-                files.folders.isEmpty() -> "待选择目录 · 点击授权手机文件夹"
-                else -> "已授权 ${files.folders.size} 个目录 · 索引 ${files.recentFiles.size}+ 个文件"
+                !files.enabled -> "默认访问最近文件与助理文件夹，支持电脑传送"
+                else -> "助理文件夹 ${files.assistantFileCount} 个 · 最近文件 ${files.recentFiles.size} 个" +
+                    if (files.folders.isNotEmpty()) " · 已授权 ${files.folders.size} 目录" else ""
             },
-            subtitleWarning = files.enabled && files.folders.isEmpty(),
+            subtitleWarning = false,
             iconKind = ConnectorIconKind.FILES,
             enabled = files.enabled,
             expanded = expandedId == "files",
@@ -353,13 +375,14 @@ internal fun ConnectorsHubScreen(
             onActionClick = {
                 val next = !files.enabled
                 m.setFilesConnector(next)
-                if (next) {
-                    expandedId = "files"
-                    if (files.folders.isEmpty()) onPickFolder()
-                }
+                if (next) expandedId = "files"
             },
         ) {
-            Text("采用系统目录授权（SAF），仅读取你主动选中的文件夹（如 Download / Documents），只读不改写。", style = MaterialTheme.typography.labelSmall, color = TodayPalette.InkSecondary)
+            Text(
+                "开启后默认可检索「助理文件夹（含电脑端传来的文件）」与系统最近文件；也可一键授权手机 Download 目录以读取全部第三方下载。",
+                style = MaterialTheme.typography.labelSmall,
+                color = TodayPalette.InkSecondary,
+            )
             files.folders.forEach { folder ->
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
                     Text("📁 ${folder.label}", style = MaterialTheme.typography.labelMedium, color = TodayPalette.Ink, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
@@ -368,17 +391,23 @@ internal fun ConnectorsHubScreen(
                     }
                 }
             }
-            files.recentFiles.take(3).forEach { f ->
-                Text("· ${f.name}", style = MaterialTheme.typography.labelSmall, color = TodayPalette.Muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            files.recentFiles.take(4).forEach { f ->
+                Text("· ${f.name}（${f.folderLabel}）", style = MaterialTheme.typography.labelSmall, color = TodayPalette.Muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
             if (files.error.isNotBlank()) Text(files.error, style = MaterialTheme.typography.labelSmall, color = TodayPalette.Danger.text)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                TextButton(onClick = onOpenAssistantFiles, contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)) {
+                    Text("打开助理文件夹 ›")
+                }
+                TextButton(onClick = { m.syncAssistantFilesFromComputer() }, enabled = !m.syncingAssistantFiles, contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)) {
+                    Text(if (m.syncingAssistantFiles) "同步中…" else "同步电脑文件")
+                }
                 TextButton(onClick = onPickFolder, contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)) {
-                    Text("＋ 选择授权目录 ›")
+                    Text("＋ 授权 Download / 目录 ›")
                 }
                 if (files.enabled) {
                     TextButton(onClick = { m.setFilesConnector(false); expandedId = null }, contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)) {
-                        Text("断开并释放权限", color = TodayPalette.Danger.text)
+                        Text("断开", color = TodayPalette.Danger.text)
                     }
                 }
             }
@@ -518,7 +547,76 @@ internal fun ConnectorsHubScreen(
             }
         }
 
-        // 9. 小米运动健康
+        // 9. 淘宝 / 快递
+        val tb = snap.taobao
+        val tbPending = tb.items.filter { it.status == "待取件" }
+        val tbNeedsPerm = tb.enabled && !tb.hasNotificationPermission && !tb.hasSmsPermission
+        ConnectorRowCard(
+            id = "taobao",
+            title = "淘宝 / 快递",
+            subtitle = when {
+                !tb.enabled -> "聚合淘宝通知与快递短信，自动提取取件码"
+                tbNeedsPerm -> "待授权 · 授予通知使用权或短信权限即可查快递"
+                tbPending.isNotEmpty() -> "待取件 ${tbPending.size} 个 · 最新 ${tbPending.first().pickupCode.ifBlank { tbPending.first().courier }}"
+                tb.items.isNotEmpty() -> "已追踪 ${tb.items.size} 条物流动态"
+                else -> "已连接 · 收到淘宝/菜鸟通知或快递短信后自动汇总"
+            },
+            subtitleWarning = tbNeedsPerm,
+            iconKind = ConnectorIconKind.TAOBAO,
+            enabled = tb.enabled,
+            expanded = expandedId == "taobao",
+            onExpandToggle = { expandedId = if (expandedId == "taobao") null else "taobao" },
+            onActionClick = {
+                val next = !tb.enabled
+                m.setTaobaoConnector(next)
+                if (next) expandedId = "taobao"
+            },
+        ) {
+            Text(
+                "仅在本机只读聚合淘宝/菜鸟推送通知与快递短信（不登录账号、不抓取订单），自动提取取件码与派件动态。",
+                style = MaterialTheme.typography.labelSmall,
+                color = TodayPalette.InkSecondary,
+            )
+            tb.items.take(4).forEach { item ->
+                val code = if (item.pickupCode.isNotBlank()) " [${item.pickupCode}]" else ""
+                Text(
+                    "📦 ${item.status} · ${item.courier}$code  ${item.summary}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (item.status == "待取件") TodayPalette.Primary else TodayPalette.Muted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                if (!tb.hasSmsPermission) {
+                    TextButton(onClick = onRequestSmsPermission, contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)) {
+                        Text("授权短信（读取件码） ›")
+                    }
+                }
+                if (!tb.hasNotificationPermission) {
+                    TextButton(onClick = { NotificationConnector.openListenerSettings(context) }, contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)) {
+                        Text("开启通知使用权（读淘宝推送） ›")
+                    }
+                }
+                if (tb.taobaoInstalled) {
+                    TextButton(onClick = { TaobaoExpressConnector.openTaobaoLogistics(context) }, contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)) {
+                        Text("打开淘宝查物流 ›")
+                    }
+                }
+                if (tb.cainiaoInstalled) {
+                    TextButton(onClick = { TaobaoExpressConnector.openCainiao(context) }, contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)) {
+                        Text("打开菜鸟 ›")
+                    }
+                }
+                if (tb.enabled) {
+                    TextButton(onClick = { m.setTaobaoConnector(false); expandedId = null }, contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)) {
+                        Text("断开", color = TodayPalette.Danger.text)
+                    }
+                }
+            }
+        }
+
+        // 10. 小米运动健康
         val mi = snap.xiaomiHealth
         ConnectorRowCard(
             id = "mi_health",
@@ -650,6 +748,7 @@ private fun ConnectorIconBadge(kind: ConnectorIconKind) {
         ConnectorIconKind.LOCATION -> Color(0xFF6BA1DF) to Color(0xFF3D74BA)
         ConnectorIconKind.NOTIFICATIONS -> Color(0xFF8A7DD8) to Color(0xFF5D50B0)
         ConnectorIconKind.SMS -> Color(0xFF69C193) to Color(0xFF3B9266)
+        ConnectorIconKind.TAOBAO -> Color(0xFFFF8833) to Color(0xFFE64A19)
         ConnectorIconKind.HEALTH -> Color(0xFFF29A52) to Color(0xFFD66A25)
     }
     Box(
@@ -729,6 +828,12 @@ private fun ConnectorIconBadge(kind: ConnectorIconKind) {
                     drawLine(white, Offset(w * 0.30f, h * 0.40f), Offset(w * 0.70f, h * 0.40f), strokeWidth = stroke.width, cap = StrokeCap.Round)
                     drawLine(white, Offset(w * 0.30f, h * 0.55f), Offset(w * 0.56f, h * 0.55f), strokeWidth = stroke.width, cap = StrokeCap.Round)
                 }
+                ConnectorIconKind.TAOBAO -> {
+                    // Parcel box icon
+                    drawRoundRect(white, topLeft = Offset(w * 0.16f, h * 0.24f), size = Size(w * 0.68f, h * 0.60f), cornerRadius = CornerRadius(w * 0.10f), style = stroke)
+                    drawLine(white, Offset(w * 0.16f, h * 0.44f), Offset(w * 0.84f, h * 0.44f), strokeWidth = stroke.width)
+                    drawLine(white, Offset(w * 0.50f, h * 0.24f), Offset(w * 0.50f, h * 0.56f), strokeWidth = stroke.width, cap = StrokeCap.Round)
+                }
                 ConnectorIconKind.HEALTH -> {
                     val p = Path().apply {
                         moveTo(w * 0.12f, h * 0.54f)
@@ -755,13 +860,15 @@ internal fun TodayConnectorsCard(
     val cal = snapshot.calendar
     val usage = snapshot.usage
     val loc = snapshot.location
+    val tb = snapshot.taobao
     val mi = snapshot.xiaomiHealth
+    val pendingPackages = if (tb.enabled) tb.items.filter { it.status == "待取件" } else emptyList()
     val hasCalEvents = cal.enabled && cal.hasReadPermission && cal.todayEvents.isNotEmpty()
     val hasConflicts = cal.enabled && cal.conflicts.isNotEmpty()
     val hasUsage = usage.enabled && usage.hasPermission && usage.totalMinutes > 0
     val hasLoc = loc.enabled && loc.hasPermission && loc.placeLabel.isNotBlank()
     val hasHealth = mi.enabled && mi.metrics != null
-    if (!hasCalEvents && !hasConflicts && !hasUsage && !hasLoc && !hasHealth) return
+    if (!hasCalEvents && !hasConflicts && !hasUsage && !hasLoc && pendingPackages.isEmpty() && !hasHealth) return
 
     Surface(
         color = TodayPalette.CardPure,
@@ -790,6 +897,18 @@ internal fun TodayConnectorsCard(
                     Text("⚠ ${c.reason}", style = MaterialTheme.typography.labelSmall, color = TodayPalette.Warning.text)
                 }
             }
+            if (pendingPackages.isNotEmpty()) {
+                pendingPackages.take(2).forEach { pkg ->
+                    val code = if (pkg.pickupCode.isNotBlank()) " 取件码 ${pkg.pickupCode}" else ""
+                    Text(
+                        "📦 待取件 · ${pkg.courier}$code",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TodayPalette.Primary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
             val pills = buildList {
                 if (hasLoc) add(loc.placeLabel)
                 if (hasHealth) {
@@ -804,5 +923,216 @@ internal fun TodayConnectorsCard(
                 Text(pills.joinToString(" · "), style = MaterialTheme.typography.labelMedium, color = TodayPalette.InkSecondary)
             }
         }
+    }
+}
+
+/** Compact Today-tab card displaying alarms & timers created via the assistant. */
+@Composable
+internal fun TodayAlarmsCard(
+    alarms: List<SavedAlarmRecord>,
+    onRetrigger: (SavedAlarmRecord) -> Unit,
+    onRemove: (String) -> Unit,
+    onOpenConnectors: () -> Unit,
+) {
+    if (alarms.isEmpty()) return
+    Surface(
+        color = TodayPalette.CardPure,
+        shape = RoundedCornerShape(18.dp),
+        border = BorderStroke(1.dp, TodayPalette.BorderSubtle),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(Modifier.padding(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                Text("助理闹钟（${alarms.size}）", style = MaterialTheme.typography.labelLarge, color = TodayPalette.Primary, fontWeight = FontWeight.SemiBold)
+                Text(
+                    "管理 ›",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = TodayPalette.Muted,
+                    modifier = Modifier.clickable(onClick = onOpenConnectors),
+                )
+            }
+            alarms.take(5).forEach { rec ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        rec.timeLabel,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = TodayPalette.Ink,
+                    )
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            rec.label,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TodayPalette.InkSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            "${if (rec.kind == "timer") "倒计时" else "系统闹钟"} · ${rec.createdAt}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = TodayPalette.Muted,
+                        )
+                    }
+                    TextButton(
+                        onClick = { onRetrigger(rec) },
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                        modifier = Modifier.height(30.dp),
+                    ) { Text("时钟", style = MaterialTheme.typography.labelSmall) }
+                    TextButton(
+                        onClick = { onRemove(rec.id) },
+                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
+                        modifier = Modifier.height(30.dp),
+                    ) { Text("×", style = MaterialTheme.typography.titleMedium, color = TodayPalette.Muted) }
+                }
+            }
+        }
+    }
+}
+
+/** Dedicated Assistant Files Folder screen (stores assistant-generated & PC-transferred files). */
+@Composable
+internal fun AssistantFilesScreen(
+    m: LocalViewModel,
+    onBack: () -> Unit,
+) {
+    val context = LocalContext.current
+    var previewFile by remember { mutableStateOf<Pair<AssistantFileRecord, String>?>(null) }
+
+    LaunchedEffect(Unit) {
+        m.refreshAssistantFiles()
+        m.syncAssistantFilesFromComputer(silentIfEmpty = true)
+    }
+    BackHandler(onBack = onBack)
+
+    previewFile?.let { (rec, text) ->
+        AlertDialog(
+            onDismissRequest = { previewFile = null },
+            title = { Text(rec.name, maxLines = 2, overflow = TextOverflow.Ellipsis) },
+            text = {
+                Column(Modifier.heightIn(max = 380.dp).verticalScroll(rememberScrollState())) {
+                    Text(text.ifBlank { "（空文件）" }, style = MaterialTheme.typography.bodySmall, color = TodayPalette.Ink)
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    AssistantFilesManager.openWithSystemApp(context, rec)
+                    previewFile = null
+                }) { Text("用其他应用打开") }
+            },
+            dismissButton = { TextButton(onClick = { previewFile = null }) { Text("关闭") } },
+        )
+    }
+
+    Column(
+        Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                TextButton(onClick = onBack, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)) { Text("‹ 资料") }
+                Text("助理文件夹", fontSize = 22.sp, fontWeight = FontWeight.SemiBold, color = TodayPalette.Ink, modifier = Modifier.padding(start = 4.dp))
+            }
+            TextButton(onClick = { m.syncAssistantFilesFromComputer(silentIfEmpty = false) }, enabled = !m.syncingAssistantFiles) {
+                Text(if (m.syncingAssistantFiles) "同步中…" else "从电脑同步")
+            }
+        }
+
+        Surface(
+            color = TodayPalette.CardSoft,
+            shape = RoundedCornerShape(14.dp),
+            border = BorderStroke(1.dp, TodayPalette.BorderSoft),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text(
+                "存放助理生成及电脑端传送的文件（同时自动镜像至手机 Download/${AssistantFilesManager.PUBLIC_SUBFOLDER}，可在系统文件管理查看）。在电脑端工作台点击「↗ 传文件到手机」即可跨 5G 发送。",
+                style = MaterialTheme.typography.bodySmall,
+                color = TodayPalette.InkSecondary,
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+            )
+        }
+
+        m.connectorMessage?.let { msg ->
+            Surface(
+                color = TodayPalette.Success.container,
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(1.dp, TodayPalette.Success.border),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text(msg, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, color = TodayPalette.Success.text)
+                    TextButton(onClick = { m.connectorMessage = null }) { Text("知道了") }
+                }
+            }
+        }
+
+        if (m.assistantFiles.isEmpty()) {
+            Surface(
+                color = TodayPalette.CardPure,
+                shape = RoundedCornerShape(16.dp),
+                border = BorderStroke(1.dp, TodayPalette.BorderSubtle),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(
+                    "文件夹还是空的。可在电脑端桌面工作台点「↗ 传文件到手机」，然后点右上角「从电脑同步」。",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = TodayPalette.Muted,
+                    modifier = Modifier.padding(18.dp),
+                )
+            }
+        } else {
+            m.assistantFiles.forEach { rec ->
+                Surface(
+                    color = TodayPalette.CardPure,
+                    shape = RoundedCornerShape(16.dp),
+                    border = BorderStroke(1.dp, TodayPalette.BorderSubtle),
+                    modifier = Modifier.fillMaxWidth().clickable {
+                        val txt = AssistantFilesManager.readTextPreview(rec)
+                        if (txt != null) previewFile = rec to txt
+                        else if (!AssistantFilesManager.openWithSystemApp(context, rec)) {
+                            m.connectorMessage = "手机上没有可打开该类型文件的应用。"
+                        }
+                    },
+                ) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                            Text(rec.name, style = MaterialTheme.typography.titleSmall, color = TodayPalette.Ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            val sizeStr = PhoneFilesConnector.formatSize(rec.sizeBytes)
+                            val timeStr = SmsConnector.formatTime(rec.lastModified)
+                            Text(
+                                listOf(rec.source, sizeStr, timeStr, rec.note).filter { it.isNotBlank() }.joinToString(" · "),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = TodayPalette.Muted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        TextButton(
+                            onClick = {
+                                if (!AssistantFilesManager.openWithSystemApp(context, rec)) {
+                                    m.connectorMessage = "未找到可打开该文件的系统应用。"
+                                }
+                            },
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                        ) { Text("打开", style = MaterialTheme.typography.labelSmall) }
+                        TextButton(
+                            onClick = { m.deleteAssistantFile(rec.name) },
+                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
+                        ) { Text("删", style = MaterialTheme.typography.labelSmall, color = TodayPalette.Danger.text) }
+                    }
+                }
+            }
+        }
+        Spacer(Modifier.height(10.dp))
     }
 }

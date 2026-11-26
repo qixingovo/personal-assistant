@@ -278,8 +278,32 @@ function userWorkbenchDir(userId) {
   const { root } = userDirs(userId);
   const wb = path.join(root, 'workbench');
   const tasks = path.join(wb, 'tasks');
+  const files = path.join(wb, 'files');
   fs.mkdirSync(tasks, { recursive: true, mode: 0o700 });
-  return { wb, tasks, deviceFile: path.join(wb, 'device.json') };
+  fs.mkdirSync(files, { recursive: true, mode: 0o700 });
+  return { wb, tasks, files, filesIndex: path.join(files, 'index.json'), deviceFile: path.join(wb, 'device.json') };
+}
+
+function loadWorkbenchFilesIndex(userId) {
+  const { filesIndex } = userWorkbenchDir(userId);
+  const data = readJsonOrDefault(filesIndex, { files: [] });
+  return Array.isArray(data.files) ? data.files : [];
+}
+
+function saveWorkbenchFilesIndexAtomic(userId, list) {
+  const { filesIndex } = userWorkbenchDir(userId);
+  writeJsonAtomic(filesIndex, { files: list });
+}
+
+function sanitizeTransferFileName(raw) {
+  let decoded = '';
+  try {
+    decoded = decodeURIComponent(String(raw || ''));
+  } catch {
+    decoded = String(raw || '');
+  }
+  const base = path.basename(decoded.replace(/\\/g, '/')).replace(/[\x00-\x1f\x7f<>:"/\\|?*]/g, '_').trim();
+  return (base || 'file.bin').slice(0, 120);
 }
 
 function loadWorkbenchDevice(userId) {
@@ -727,6 +751,105 @@ const server = http.createServer(async (req, res) => {
         });
         if (!task) return sendJson(res, 404, { error: 'NOT_FOUND', message: '未找到该云中继任务' });
         return sendJson(res, 200, { ok: true, task });
+      }
+    }
+
+    // --- Same-Account PC-to-Phone Assistant Folder File Relay (R7.2) ---
+    if (method === 'GET' && pathname === '/v1/workbench/files') {
+      const files = await withLock(async () => loadWorkbenchFilesIndex(principal.userId));
+      return sendJson(res, 200, { ok: true, files });
+    }
+
+    if (method === 'POST' && pathname === '/v1/workbench/files') {
+      const maxFileBytes = 15 * 1024 * 1024;
+      let buf;
+      try {
+        buf = await readBodyLimited(req, maxFileBytes);
+      } catch (err) {
+        if (err && err.code === 'PAYLOAD_TOO_LARGE') {
+          return sendJson(res, 413, { error: 'PAYLOAD_TOO_LARGE', message: '单个文件最大支持 15 MB' });
+        }
+        return sendJson(res, 400, { error: 'INVALID_BODY', message: '读取上传文件失败' });
+      }
+      if (!buf || buf.length === 0) {
+        return sendJson(res, 400, { error: 'EMPTY_FILE', message: '文件内容不能为空' });
+      }
+      const fileName = sanitizeTransferFileName(req.headers['x-file-name'] || 'untitled.bin');
+      const mimeType = sanitizeHeader(req.headers['x-file-mime'] || 'application/octet-stream', 100) || 'application/octet-stream';
+      const sourceHost = sanitizeHeader(req.headers['x-source-host'] || 'Windows-PC', 80);
+      const note = sanitizeHeader(req.headers['x-file-note'] || '', 160);
+      const fileId = `wf_${crypto.randomBytes(8).toString('hex')}`;
+      const sha = sha256Hex(buf);
+      const record = await withLock(async () => {
+        const { files } = userWorkbenchDir(principal.userId);
+        const existing = loadWorkbenchFilesIndex(principal.userId);
+        const target = path.join(files, `${fileId}.bin`);
+        const tmp = `${target}.tmp-${process.pid}-${Date.now()}`;
+        const fd = fs.openSync(tmp, 'w', 0o600);
+        try {
+          fs.writeFileSync(fd, buf);
+          fs.fsyncSync(fd);
+        } finally {
+          fs.closeSync(fd);
+        }
+        fs.renameSync(tmp, target);
+        const rec = {
+          id: fileId,
+          name: fileName,
+          mime: mimeType,
+          size: buf.length,
+          sha256: sha,
+          sourceHost,
+          note,
+          createdAt: new Date().toISOString(),
+        };
+        const updated = [rec, ...existing];
+        const kept = updated.slice(0, 30);
+        for (const dropped of updated.slice(30)) {
+          try { fs.unlinkSync(path.join(files, `${dropped.id}.bin`)); } catch {}
+        }
+        saveWorkbenchFilesIndexAtomic(principal.userId, kept);
+        return rec;
+      });
+      return sendJson(res, 200, { ok: true, file: record });
+    }
+
+    const wbFileMatch = pathname.match(/^\/v1\/workbench\/files\/(wf_[a-f0-9]{16})$/);
+    if (wbFileMatch) {
+      const fileId = wbFileMatch[1];
+      if (method === 'GET') {
+        const found = await withLock(async () => {
+          const list = loadWorkbenchFilesIndex(principal.userId);
+          const meta = list.find((f) => f.id === fileId);
+          if (!meta) return null;
+          const { files } = userWorkbenchDir(principal.userId);
+          const binPath = path.join(files, `${fileId}.bin`);
+          if (!fs.existsSync(binPath)) return null;
+          return { meta, buf: fs.readFileSync(binPath) };
+        });
+        if (!found) return sendJson(res, 404, { error: 'NOT_FOUND', message: '文件不存在或已过期' });
+        res.writeHead(200, {
+          'Content-Type': found.meta.mime || 'application/octet-stream',
+          'Content-Length': found.buf.length,
+          'X-File-Name': encodeURIComponent(found.meta.name),
+          'X-File-Sha256': found.meta.sha256,
+          'Cache-Control': 'no-store',
+        });
+        res.end(found.buf);
+        return;
+      }
+      if (method === 'DELETE') {
+        const removed = await withLock(async () => {
+          const list = loadWorkbenchFilesIndex(principal.userId);
+          const next = list.filter((f) => f.id !== fileId);
+          if (next.length === list.length) return false;
+          const { files } = userWorkbenchDir(principal.userId);
+          try { fs.unlinkSync(path.join(files, `${fileId}.bin`)); } catch {}
+          saveWorkbenchFilesIndexAtomic(principal.userId, next);
+          return true;
+        });
+        if (!removed) return sendJson(res, 404, { error: 'NOT_FOUND', message: '文件不存在' });
+        return sendJson(res, 200, { ok: true, id: fileId });
       }
     }
 
