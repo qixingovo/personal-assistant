@@ -966,10 +966,22 @@ internal object XiaomiHealthConnector {
         return runCatching { context.packageManager.getPackageInfo(HEALTH_CONNECT_PKG, 0); true }.getOrDefault(false)
     }
 
-    fun hasHealthConnectPermissions(context: Context): Boolean {
+    fun hasHealthConnectPerm(context: Context, perm: String): Boolean {
         if (Build.VERSION.SDK_INT < 34) return false
-        return ContextCompat.checkSelfPermission(context, "android.permission.health.READ_STEPS") == PackageManager.PERMISSION_GRANTED
+        return ContextCompat.checkSelfPermission(context, perm) == PackageManager.PERMISSION_GRANTED
     }
+
+    fun grantedHealthConnectLabels(context: Context): List<String> = buildList {
+        if (hasHealthConnectPerm(context, "android.permission.health.READ_STEPS")) add("步数")
+        if (hasHealthConnectPerm(context, "android.permission.health.READ_SLEEP")) add("睡眠")
+        if (hasHealthConnectPerm(context, "android.permission.health.READ_HEART_RATE")) add("心率")
+    }
+
+    fun hasHealthConnectPermissions(context: Context): Boolean =
+        grantedHealthConnectLabels(context).isNotEmpty()
+
+    fun hasAllHealthConnectPermissions(context: Context): Boolean =
+        grantedHealthConnectLabels(context).size == 3
 
     fun hasActivityPermission(context: Context): Boolean =
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -1005,10 +1017,13 @@ internal object XiaomiHealthConnector {
             )
         }
 
-        // Priority 1: Android 14+ platform Health Connect (last 7 days synced from Mi Fitness)
-        val hcDays: List<HealthDayMetrics> = if (Build.VERSION.SDK_INT >= 34 && hasHc) {
+        // Priority 1: Android 14+ platform Health Connect (last 7 days synced from Mi Fitness / any HC writer)
+        val grantedLabels = grantedHealthConnectLabels(context)
+        val hcResult: Pair<List<HealthDayMetrics>, String> = if (Build.VERSION.SDK_INT >= 34 && hasHc) {
             readPlatformHealthConnectHistory(context, days = 7)
-        } else emptyList()
+        } else emptyList<HealthDayMetrics>() to ""
+        val hcDays = hcResult.first
+        val hcError = hcResult.second
 
         // Priority 2: User-imported Xiaomi Health CSV/JSON + saved local history
         val storedDays = settings.loadHealthHistory()
@@ -1035,12 +1050,25 @@ internal object XiaomiHealthConnector {
         val metrics = mergedByDate[todayStr] ?: recentDays.lastOrNull()
 
         val note = when {
+            hcDays.isNotEmpty() -> {
+                val latest = hcDays.last()
+                val detail = listOfNotNull(
+                    if (latest.steps > 0) "步数 ${latest.steps}" else null,
+                    if (latest.sleepMinutes > 0) "睡眠 ${AppUsageConnector.formatMinutes(latest.sleepMinutes)}" else null,
+                    if (latest.heartRateBpm > 0) "心率 ${latest.heartRateBpm}" else null,
+                ).joinToString(" · ")
+                "已通过系统健康连接同步近 ${hcDays.size} 天数据（${latest.date}${if (detail.isNotBlank()) " · $detail" else ""}）"
+            }
+            hasHc && hcError.isNotBlank() ->
+                "系统健康连接已授权（${grantedLabels.joinToString("/")}），读取失败：$hcError"
+            hasHc ->
+                "系统健康连接已授权（${grantedLabels.joinToString("/")}），但健康连接库内近 7 天暂无其他 App 写入的记录（国行版小米运动健康通常不写入 Android 健康连接，请在小米健康「我的 → 第三方数据」核对，或导出 CSV/JSON 导入）。当前步数来自本机计步传感器。"
             recentDays.size > 1 -> "已汇总最近 ${recentDays.size} 天数据（最新来源：${metrics?.source.orEmpty()}，仅本机读取）"
-            metrics != null && metrics.source.contains("步数传感器") -> "当前仅通过本机步数传感器读到今日步数（传感器不含历史日期、心率与睡眠）；如需小米手环/手表多日数据，请开启系统健康连接同步，或在小米健康导出 CSV/JSON 后导入。"
+            metrics != null && metrics.source.contains("步数传感器") -> "当前仅通过本机步数传感器读到今日步数（不含历史日期、心率与睡眠）；可授权系统健康连接或导入小米健康 CSV/JSON。"
             metrics != null -> "数据来源：${metrics.source.ifBlank { "本地健康汇总" }}（仅本机读取）"
-            hcAvailable && !hasHc -> "已检测到系统健康连接：授予健康权限并在「小米运动健康 → 隐私/数据同步」开启同步即可自动读取近 7 天步数与睡眠；也可直接导入小米健康导出文件。"
-            miInstalled -> "已检测到小米运动健康。国行 HyperOS 若未内置系统健康连接，可开启本机计步权限，或在小米运动健康导出数据后一键导入（CSV/JSON，支持多日）。"
-            else -> "未检测到小米运动健康 App；你仍可开启本机步数传感器或导入小米健康导出的 CSV/JSON 数据。"
+            hcAvailable -> "已检测到系统健康连接：点击「授权健康连接」即可读取其他 App 写入的步数、睡眠与心率。"
+            miInstalled -> "已检测到小米运动健康。国行 HyperOS 若未内置系统健康连接，可开启本机计步或导入 CSV/JSON 数据。"
+            else -> "未检测到小米运动健康 App；可开启本机步数传感器或导入 CSV/JSON 数据。"
         }
 
         return XiaomiHealthSnapshot(
@@ -1055,95 +1083,153 @@ internal object XiaomiHealthConnector {
         )
     }
 
-    private suspend fun readPlatformHealthConnectHistory(context: Context, days: Int = 7): List<HealthDayMetrics> {
-        if (Build.VERSION.SDK_INT < 34) return emptyList()
-        val mgr = runCatching { context.getSystemService(android.health.connect.HealthConnectManager::class.java) }.getOrNull() ?: return emptyList()
+    private suspend fun readPlatformHealthConnectHistory(context: Context, days: Int = 7): Pair<List<HealthDayMetrics>, String> {
+        if (Build.VERSION.SDK_INT < 34) return emptyList<HealthDayMetrics>() to ""
+        val mgr = runCatching { context.getSystemService(android.health.connect.HealthConnectManager::class.java) }.getOrNull()
+            ?: return emptyList<HealthDayMetrics>() to "系统健康连接服务不可用"
         val zone = ZoneId.systemDefault()
-        val startWindow = LocalDate.now(zone).minusDays((days - 1).toLong()).atStartOfDay(zone).toInstant()
+        val today = LocalDate.now(zone)
+        val startWindow = today.minusDays((days - 1).toLong()).atStartOfDay(zone).toInstant()
         val now = Instant.now()
         val exec = Executors.newSingleThreadExecutor()
-        return try {
-            val stepsByDay = withTimeoutOrNull(3_000L) {
-                suspendCancellableCoroutine<Map<String, Int>> { cont ->
-                    val req = android.health.connect.ReadRecordsRequestUsingFilters.Builder(
-                        android.health.connect.datatypes.StepsRecord::class.java,
-                    ).setTimeRangeFilter(
-                        android.health.connect.TimeInstantRangeFilter.Builder().setStartTime(startWindow).setEndTime(now).build(),
-                    ).build()
-                    mgr.readRecords(req, exec, object : OutcomeReceiver<android.health.connect.ReadRecordsResponse<android.health.connect.datatypes.StepsRecord>, android.health.connect.HealthConnectException> {
-                        override fun onResult(result: android.health.connect.ReadRecordsResponse<android.health.connect.datatypes.StepsRecord>) {
-                            val map = mutableMapOf<String, Int>()
-                            for (rec in result.records) {
-                                val d = rec.endTime.atZone(zone).toLocalDate().toString()
-                                map[d] = (map[d] ?: 0) + rec.count.toInt()
-                            }
-                            if (cont.isActive) cont.resume(map)
-                        }
-                        override fun onError(error: android.health.connect.HealthConnectException) {
-                            if (cont.isActive) cont.resume(emptyMap())
-                        }
-                    })
-                }
-            } ?: emptyMap()
+        val errors = mutableListOf<String>()
+        val stepsByDay = mutableMapOf<String, Int>()
+        val sleepByDay = mutableMapOf<String, Int>()
+        val hrByDay = mutableMapOf<String, Int>()
 
-            val sleepByDay = withTimeoutOrNull(3_000L) {
-                suspendCancellableCoroutine<Map<String, Int>> { cont ->
-                    val req = android.health.connect.ReadRecordsRequestUsingFilters.Builder(
-                        android.health.connect.datatypes.SleepSessionRecord::class.java,
-                    ).setTimeRangeFilter(
-                        android.health.connect.TimeInstantRangeFilter.Builder().setStartTime(startWindow.minusSeconds(12 * 3600)).setEndTime(now).build(),
-                    ).build()
-                    mgr.readRecords(req, exec, object : OutcomeReceiver<android.health.connect.ReadRecordsResponse<android.health.connect.datatypes.SleepSessionRecord>, android.health.connect.HealthConnectException> {
-                        override fun onResult(result: android.health.connect.ReadRecordsResponse<android.health.connect.datatypes.SleepSessionRecord>) {
-                            val map = mutableMapOf<String, Int>()
-                            for (rec in result.records) {
-                                val d = rec.endTime.atZone(zone).toLocalDate().toString()
-                                val mins = ((rec.endTime.epochSecond - rec.startTime.epochSecond) / 60L).coerceAtLeast(0L).toInt()
-                                map[d] = (map[d] ?: 0) + mins
+        try {
+            // 1. Steps: prefer Health Connect aggregate() per day (deduplicated & never overflows 1000-record pagination), fallback to readRecords(descending).
+            if (hasHealthConnectPerm(context, "android.permission.health.READ_STEPS")) {
+                for (offset in (days - 1) downTo 0) {
+                    val day = today.minusDays(offset.toLong())
+                    val dayStart = day.atStartOfDay(zone).toInstant()
+                    val dayEnd = if (offset == 0) now else day.plusDays(1).atStartOfDay(zone).toInstant()
+                    if (!dayEnd.isAfter(dayStart)) continue
+                    val dayTotal = runCatching {
+                        withTimeoutOrNull(2_000L) {
+                            suspendCancellableCoroutine<Long?> { cont ->
+                                val aggReq = android.health.connect.AggregateRecordsRequest.Builder<Long>(
+                                    android.health.connect.TimeInstantRangeFilter.Builder()
+                                        .setStartTime(dayStart)
+                                        .setEndTime(dayEnd)
+                                        .build(),
+                                ).addAggregationType(android.health.connect.datatypes.StepsRecord.STEPS_COUNT_TOTAL).build()
+                                mgr.aggregate(
+                                    aggReq,
+                                    exec,
+                                    object : OutcomeReceiver<android.health.connect.AggregateRecordsResponse<Long>, android.health.connect.HealthConnectException> {
+                                        override fun onResult(result: android.health.connect.AggregateRecordsResponse<Long>) {
+                                            val v = result.get(android.health.connect.datatypes.StepsRecord.STEPS_COUNT_TOTAL)
+                                            if (cont.isActive) cont.resume(v)
+                                        }
+                                        override fun onError(error: android.health.connect.HealthConnectException) {
+                                            if (cont.isActive) cont.resume(null)
+                                        }
+                                    },
+                                )
                             }
-                            if (cont.isActive) cont.resume(map)
                         }
-                        override fun onError(error: android.health.connect.HealthConnectException) {
-                            if (cont.isActive) cont.resume(emptyMap())
-                        }
-                    })
+                    }.getOrNull()
+                    if (dayTotal != null && dayTotal > 0L) {
+                        stepsByDay[day.toString()] = dayTotal.toInt()
+                    }
                 }
-            } ?: emptyMap()
+                if (stepsByDay.isEmpty()) {
+                    runCatching {
+                        withTimeoutOrNull(3_000L) {
+                            suspendCancellableCoroutine<Unit> { cont ->
+                                val req = android.health.connect.ReadRecordsRequestUsingFilters.Builder(
+                                    android.health.connect.datatypes.StepsRecord::class.java,
+                                ).setTimeRangeFilter(
+                                    android.health.connect.TimeInstantRangeFilter.Builder().setStartTime(startWindow).setEndTime(now).build(),
+                                ).setAscending(false).setPageSize(1000).build()
+                                mgr.readRecords(req, exec, object : OutcomeReceiver<android.health.connect.ReadRecordsResponse<android.health.connect.datatypes.StepsRecord>, android.health.connect.HealthConnectException> {
+                                    override fun onResult(result: android.health.connect.ReadRecordsResponse<android.health.connect.datatypes.StepsRecord>) {
+                                        for (rec in result.records) {
+                                            val d = rec.endTime.atZone(zone).toLocalDate().toString()
+                                            stepsByDay[d] = (stepsByDay[d] ?: 0) + rec.count.toInt()
+                                        }
+                                        if (cont.isActive) cont.resume(Unit)
+                                    }
+                                    override fun onError(error: android.health.connect.HealthConnectException) {
+                                        errors += "步数:${error.message ?: error.errorCode}"
+                                        if (cont.isActive) cont.resume(Unit)
+                                    }
+                                })
+                            }
+                        }
+                    }.onFailure { errors += "步数:${it.message ?: "异常"}" }
+                }
+            }
 
-            val hrByDay = withTimeoutOrNull(3_000L) {
-                suspendCancellableCoroutine<Map<String, Int>> { cont ->
-                    val req = android.health.connect.ReadRecordsRequestUsingFilters.Builder(
-                        android.health.connect.datatypes.HeartRateRecord::class.java,
-                    ).setTimeRangeFilter(
-                        android.health.connect.TimeInstantRangeFilter.Builder().setStartTime(startWindow).setEndTime(now).build(),
-                    ).build()
-                    mgr.readRecords(req, exec, object : OutcomeReceiver<android.health.connect.ReadRecordsResponse<android.health.connect.datatypes.HeartRateRecord>, android.health.connect.HealthConnectException> {
-                        override fun onResult(result: android.health.connect.ReadRecordsResponse<android.health.connect.datatypes.HeartRateRecord>) {
-                            val map = mutableMapOf<String, Int>()
-                            for (rec in result.records) {
-                                val d = rec.endTime.atZone(zone).toLocalDate().toString()
-                                val latest = rec.samples.lastOrNull()?.beatsPerMinute?.toInt() ?: 0
-                                if (latest > 0) map[d] = latest
-                            }
-                            if (cont.isActive) cont.resume(map)
+            // 2. Sleep: isolated query (descending, newest first)
+            if (hasHealthConnectPerm(context, "android.permission.health.READ_SLEEP")) {
+                runCatching {
+                    withTimeoutOrNull(3_000L) {
+                        suspendCancellableCoroutine<Unit> { cont ->
+                            val req = android.health.connect.ReadRecordsRequestUsingFilters.Builder(
+                                android.health.connect.datatypes.SleepSessionRecord::class.java,
+                            ).setTimeRangeFilter(
+                                android.health.connect.TimeInstantRangeFilter.Builder().setStartTime(startWindow.minusSeconds(12 * 3600)).setEndTime(now).build(),
+                            ).setAscending(false).setPageSize(200).build()
+                            mgr.readRecords(req, exec, object : OutcomeReceiver<android.health.connect.ReadRecordsResponse<android.health.connect.datatypes.SleepSessionRecord>, android.health.connect.HealthConnectException> {
+                                override fun onResult(result: android.health.connect.ReadRecordsResponse<android.health.connect.datatypes.SleepSessionRecord>) {
+                                    for (rec in result.records) {
+                                        val d = rec.endTime.atZone(zone).toLocalDate().toString()
+                                        val mins = ((rec.endTime.epochSecond - rec.startTime.epochSecond) / 60L).coerceAtLeast(0L).toInt()
+                                        sleepByDay[d] = (sleepByDay[d] ?: 0) + mins
+                                    }
+                                    if (cont.isActive) cont.resume(Unit)
+                                }
+                                override fun onError(error: android.health.connect.HealthConnectException) {
+                                    errors += "睡眠:${error.message ?: error.errorCode}"
+                                    if (cont.isActive) cont.resume(Unit)
+                                }
+                            })
                         }
-                        override fun onError(error: android.health.connect.HealthConnectException) {
-                            if (cont.isActive) cont.resume(emptyMap())
+                    }
+                }.onFailure { errors += "睡眠:${it.message ?: "异常"}" }
+            }
+
+            // 3. Heart Rate: isolated query (descending, newest first so latest samples aren't truncated by 1000-record cap)
+            if (hasHealthConnectPerm(context, "android.permission.health.READ_HEART_RATE")) {
+                runCatching {
+                    withTimeoutOrNull(3_000L) {
+                        suspendCancellableCoroutine<Unit> { cont ->
+                            val req = android.health.connect.ReadRecordsRequestUsingFilters.Builder(
+                                android.health.connect.datatypes.HeartRateRecord::class.java,
+                            ).setTimeRangeFilter(
+                                android.health.connect.TimeInstantRangeFilter.Builder().setStartTime(startWindow).setEndTime(now).build(),
+                            ).setAscending(false).setPageSize(500).build()
+                            mgr.readRecords(req, exec, object : OutcomeReceiver<android.health.connect.ReadRecordsResponse<android.health.connect.datatypes.HeartRateRecord>, android.health.connect.HealthConnectException> {
+                                override fun onResult(result: android.health.connect.ReadRecordsResponse<android.health.connect.datatypes.HeartRateRecord>) {
+                                    for (rec in result.records) {
+                                        val d = rec.endTime.atZone(zone).toLocalDate().toString()
+                                        if (hrByDay.containsKey(d)) continue
+                                        val latest = rec.samples.lastOrNull()?.beatsPerMinute?.toInt() ?: 0
+                                        if (latest > 0) hrByDay[d] = latest
+                                    }
+                                    if (cont.isActive) cont.resume(Unit)
+                                }
+                                override fun onError(error: android.health.connect.HealthConnectException) {
+                                    errors += "心率:${error.message ?: error.errorCode}"
+                                    if (cont.isActive) cont.resume(Unit)
+                                }
+                            })
                         }
-                    })
-                }
-            } ?: emptyMap()
+                    }
+                }.onFailure { errors += "心率:${it.message ?: "异常"}" }
+            }
 
             val allDates = (stepsByDay.keys + sleepByDay.keys + hrByDay.keys).sorted()
-            allDates.mapNotNull { d ->
+            val list = allDates.mapNotNull { d ->
                 val s = stepsByDay[d] ?: 0
                 val sl = sleepByDay[d] ?: 0
                 val h = hrByDay[d] ?: 0
                 if (s == 0 && sl == 0 && h == 0) null
-                else HealthDayMetrics(date = d, steps = s, sleepMinutes = sl, heartRateBpm = h, source = "系统健康连接（小米健康同步）")
+                else HealthDayMetrics(date = d, steps = s, sleepMinutes = sl, heartRateBpm = h, source = "系统健康连接")
             }
-        } catch (_: Exception) {
-            emptyList()
+            return list to errors.joinToString("；")
         } finally {
             exec.shutdown()
         }

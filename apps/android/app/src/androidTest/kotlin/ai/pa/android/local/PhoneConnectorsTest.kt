@@ -342,4 +342,29 @@ class PhoneConnectorsTest : InstrumentationTestCase() {
             real.deleteSharedPreferences("$prefix-phone_connectors_v1")
         }
     }
+
+    fun testTodayFoldPrefsPersistence() {
+        val real = instrumentation.targetContext
+        val prefix = "r7-fold-${UUID.randomUUID()}"
+        val isolated = object : ContextWrapper(real) {
+            override fun getApplicationContext(): Context = this
+            override fun getSharedPreferences(name: String, mode: Int) =
+                real.getSharedPreferences("$prefix-$name", mode)
+        }
+        try {
+            val fold1 = TodayFoldPrefs(isolated)
+            assertFalse(fold1.isExpanded(TodayFoldPrefs.KEY_EXPRESS, false))
+            assertFalse(fold1.isExpanded(TodayFoldPrefs.KEY_BRIEFING, false))
+            assertTrue(fold1.isExpanded(TodayFoldPrefs.KEY_TODOS, true))
+            fold1.setExpanded(TodayFoldPrefs.KEY_EXPRESS, true)
+            fold1.setExpanded(TodayFoldPrefs.KEY_BRIEFING, true)
+            fold1.setExpanded(TodayFoldPrefs.KEY_TODOS, false)
+            val fold2 = TodayFoldPrefs(isolated)
+            assertTrue(fold2.isExpanded(TodayFoldPrefs.KEY_EXPRESS, false))
+            assertTrue(fold2.isExpanded(TodayFoldPrefs.KEY_BRIEFING, false))
+            assertFalse(fold2.isExpanded(TodayFoldPrefs.KEY_TODOS, true))
+        } finally {
+            real.deleteSharedPreferences("$prefix-today_fold_prefs_v1")
+        }
+    }
 }

@@ -95,7 +95,14 @@ private fun headerDotColor(status: String): Color = when {
 
 /** Normal-flow top bar. The host owns status-bar insets and the page background. */
 @Composable
-internal fun TodayHeader(status: String, onSettings: () -> Unit, onSearch: (() -> Unit)?) {
+internal fun TodayHeader(
+    status: String,
+    onSettings: () -> Unit,
+    onSearch: (() -> Unit)?,
+    agentName: String = "个人助理",
+    avatarStyle: String = "sprout",
+    onGallery: (() -> Unit)? = null,
+) {
     Row(
         modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp).padding(horizontal = 12.dp, vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -112,10 +119,10 @@ internal fun TodayHeader(status: String, onSettings: () -> Unit, onSearch: (() -
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                TodayAvatar()
+                AgentAvatarCanvas(avatarStyle = avatarStyle, size = 30.dp)
                 Column(Modifier.weight(1f, fill = false), verticalArrangement = Arrangement.spacedBy(1.dp)) {
                     Text(
-                        "个人助理",
+                        agentName.ifBlank { "个人助理" },
                         color = TodayPalette.Ink,
                         fontSize = 14.sp,
                         lineHeight = 18.sp,
@@ -140,15 +147,25 @@ internal fun TodayHeader(status: String, onSettings: () -> Unit, onSearch: (() -
                 }
             }
         }
-        if (onSearch != null) {
-            HeaderCircleButton(
-                onClick = onSearch,
-                contentDescription = "搜索",
-            ) {
-                Icon(Icons.Default.Search, contentDescription = "搜索", tint = TodayPalette.Ink, modifier = Modifier.size(19.dp))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            if (onGallery != null) {
+                HeaderCircleButton(
+                    onClick = onGallery,
+                    contentDescription = "媒体与文件画廊",
+                ) {
+                    Text("🖼", fontSize = 15.sp)
+                }
             }
-        } else {
-            Spacer(Modifier.size(48.dp))
+            if (onSearch != null) {
+                HeaderCircleButton(
+                    onClick = onSearch,
+                    contentDescription = "搜索",
+                ) {
+                    Icon(Icons.Default.Search, contentDescription = "搜索", tint = TodayPalette.Ink, modifier = Modifier.size(19.dp))
+                }
+            } else if (onGallery == null) {
+                Spacer(Modifier.size(48.dp))
+            }
         }
     }
 }
@@ -258,6 +275,9 @@ internal fun TodayDock(
     actionsEnabled: Boolean = true,
     composerMode: ComposerMode = ComposerMode.CHAT,
     onComposerModeChange: (ComposerMode) -> Unit = {},
+    replyQuote: String = "",
+    onClearReplyQuote: () -> Unit = {},
+    onVoiceInput: (() -> Unit)? = null,
 ) {
     val imeOpen = WindowInsets.ime.getBottom(LocalDensity.current) > 0
     val compactTabs = imeOpen && showComposer
@@ -293,6 +313,33 @@ internal fun TodayDock(
                                 Text(composerMode.hint, color = TodayPalette.Muted, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
                         }
+                        if (replyQuote.isNotBlank()) {
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 8.dp, vertical = 2.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(Color(0xFFE7EFF8))
+                                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Text(
+                                    "引用：${replyQuote.replace('\n', ' ').take(48)}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = TodayPalette.InkSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                Text(
+                                    "×",
+                                    color = TodayPalette.Muted,
+                                    fontSize = 14.sp,
+                                    modifier = Modifier.clickable(onClick = onClearReplyQuote).padding(horizontal = 4.dp),
+                                )
+                            }
+                        }
                         if(attachments.isNotEmpty()) {
                             AttachmentStrip(
                                 assets = attachments,
@@ -305,9 +352,18 @@ internal fun TodayDock(
                             IconButton(
                                 onClick = onAddAttachments,
                                 enabled = actionsEnabled,
-                                modifier = Modifier.size(42.dp),
+                                modifier = Modifier.size(40.dp),
                             ) {
                                 Icon(Icons.Filled.Add, contentDescription = "添加图片或文件", tint = TodayPalette.Primary)
+                            }
+                            if (onVoiceInput != null) {
+                                IconButton(
+                                    onClick = onVoiceInput,
+                                    enabled = actionsEnabled,
+                                    modifier = Modifier.size(36.dp).semantics { contentDescription = "语音转文字" },
+                                ) {
+                                    Text("🎤", fontSize = 15.sp)
+                                }
                             }
                             BasicTextField(
                                 value = input,
@@ -530,6 +586,8 @@ internal fun TodayMessage(
     attachedGroups: List<AttachedOperationGroup> = emptyList(),
     isGroupExpanded: ((String) -> Boolean)? = null,
     onToggleGroup: ((String, Boolean) -> Unit)? = null,
+    onPreviewHtml: ((String) -> Unit)? = null,
+    onQuoteReply: ((String) -> Unit)? = null,
 ) {
     val isUser = type == "user"
     val isProgress = type == "state" || type == "tool_start" || type == "tool_end"
@@ -667,6 +725,42 @@ internal fun TodayMessage(
                                                 )
                                             }
                                         }
+                                    }
+                                }
+                            }
+                            val htmlBlock = remember(content) { if (!isError) HtmlBlockExtractor.extractHtml(content) else null }
+                            val showActionRow = !isError && (htmlBlock != null || (onQuoteReply != null && content.length >= 8))
+                            if (showActionRow) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(top = 2.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    if (htmlBlock != null && onPreviewHtml != null) {
+                                        Surface(
+                                            color = TodayPalette.PrimaryContainer,
+                                            shape = RoundedCornerShape(8.dp),
+                                            modifier = Modifier.clip(RoundedCornerShape(8.dp)).clickable { onPreviewHtml(htmlBlock) },
+                                        ) {
+                                            Text(
+                                                "🌐 预览交互页面",
+                                                color = TodayPalette.Primary,
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                            )
+                                        }
+                                    }
+                                    if (onQuoteReply != null && content.length >= 8) {
+                                        Text(
+                                            "引用",
+                                            color = TodayPalette.Muted,
+                                            fontSize = 11.sp,
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(6.dp))
+                                                .clickable { onQuoteReply(content.take(120)) }
+                                                .padding(horizontal = 6.dp, vertical = 3.dp),
+                                        )
                                     }
                                 }
                             }

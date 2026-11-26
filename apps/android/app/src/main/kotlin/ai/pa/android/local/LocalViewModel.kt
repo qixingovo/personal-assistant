@@ -211,6 +211,276 @@ internal class LocalViewModel @JvmOverloads constructor(app: Application, val ru
     var weixinBusy by mutableStateOf(false); private set
     private var weixinPollJob: Job? = null
 
+    // 0.13.0 Today feature pack states
+    private val liveWidgetStore = LiveWidgetStore(app)
+    private val healthNotesStore = HealthNotesStore(app)
+    var replyQuote by mutableStateOf("")
+    var liveWidgets by mutableStateOf<List<LiveWidgetItem>>(emptyList()); private set
+    var skills by mutableStateOf<List<AssistantSkill>>(emptyList()); private set
+    var skillsBusy by mutableStateOf(false); private set
+    var skillsMessage by mutableStateOf<String?>(null)
+    var githubSkillCandidates by mutableStateOf<List<GitHubSkillCandidate>>(emptyList()); private set
+    private var githubScanToken: String = ""
+    var mcpServers by mutableStateOf<List<McpServerConfig>>(emptyList()); private set
+    var mcpBusy by mutableStateOf(false); private set
+    var mcpMessage by mutableStateOf<String?>(null)
+    var healthNotes by mutableStateOf<List<HealthManualNote>>(emptyList()); private set
+    var agentProfile by mutableStateOf(AgentProfileConfig()); private set
+
+    fun handleIncomingShare(payload: IncomingSharePayload) {
+        if (!payload.isNotEmpty) return
+        tab = 0
+        if (payload.text.isNotBlank()) {
+            input = if (input.isBlank()) payload.text else "$input\n${payload.text}"
+        }
+        if (payload.uris.isNotEmpty()) {
+            importAttachments(payload.uris)
+        }
+    }
+
+    fun saveHtmlToAssistantFolder(html: String) {
+        viewModelScope.launch {
+            val saved = withContext(Dispatchers.IO) {
+                val stamp = java.time.LocalDateTime.now().format(java.time.format.DateTimeFormatter.ofPattern("MMdd_HHmmss"))
+                AssistantFilesManager.saveFile(
+                    context = getApplication(),
+                    rawName = "interactive_$stamp.html",
+                    bytes = html.toByteArray(Charsets.UTF_8),
+                    mimeType = "text/html",
+                    source = "助理生成",
+                    note = "交互页面快照",
+                )
+            }
+            assistantFiles = withContext(Dispatchers.IO) { AssistantFilesManager.listFiles(getApplication()) }
+            attachmentMessage = "已保存交互页面到「助理文件夹」：${saved.name}"
+        }
+    }
+
+    fun addLiveWidget(item: LiveWidgetItem) {
+        viewModelScope.launch {
+            liveWidgets = withContext(Dispatchers.IO) { liveWidgetStore.add(item) }
+        }
+    }
+
+    fun moveLiveWidgetUp(id: String) {
+        viewModelScope.launch {
+            liveWidgets = withContext(Dispatchers.IO) { liveWidgetStore.moveUp(id) }
+        }
+    }
+
+    fun removeLiveWidget(id: String) {
+        viewModelScope.launch {
+            liveWidgets = withContext(Dispatchers.IO) { liveWidgetStore.remove(id) }
+        }
+    }
+
+    fun toggleHabitWidget(id: String) {
+        viewModelScope.launch {
+            liveWidgets = withContext(Dispatchers.IO) { liveWidgetStore.toggleHabitToday(id) }
+        }
+    }
+
+    fun recordPomodoroWidget(id: String) {
+        viewModelScope.launch {
+            liveWidgets = withContext(Dispatchers.IO) { liveWidgetStore.recordPomodoroDone(id) }
+        }
+    }
+
+    fun toggleSkill(id: String, enabled: Boolean) {
+        viewModelScope.launch {
+            skills = withContext(Dispatchers.IO) { runtime.skillsStore.setEnabled(id, enabled) }
+        }
+    }
+
+    fun addCustomSkill(name: String, description: String, instruction: String) {
+        viewModelScope.launch {
+            skills = withContext(Dispatchers.IO) { runtime.skillsStore.addCustom(name, description, instruction) }
+        }
+    }
+
+    fun deleteCustomSkill(id: String) {
+        viewModelScope.launch {
+            skills = withContext(Dispatchers.IO) { runtime.skillsStore.deleteCustom(id) }
+        }
+    }
+
+    fun clearGitHubSkillScan() {
+        githubSkillCandidates = emptyList()
+        githubScanToken = ""
+    }
+
+    fun scanGitHubSkills(repoInput: String, token: String = "") {
+        if (skillsBusy) return
+        skillsBusy = true
+        skillsMessage = "正在扫描 GitHub 仓库中的 SKILL.md…"
+        githubScanToken = token
+        viewModelScope.launch {
+            try {
+                val found = GitHubSkillImporter.discover(repoInput, token)
+                if (found.size == 1) {
+                    val downloaded = GitHubSkillImporter.downloadSkill(found.single(), token)
+                    skills = withContext(Dispatchers.IO) { runtime.skillsStore.upsertFromGitHub(listOf(downloaded)) }
+                    githubSkillCandidates = emptyList()
+                    skillsMessage = "已从 GitHub 导入并启用技能「${downloaded.name}」。"
+                } else {
+                    githubSkillCandidates = found
+                    skillsMessage = "发现 ${found.size} 个技能，请勾选要下载导入的项目。"
+                }
+            } catch (e: Exception) {
+                githubSkillCandidates = emptyList()
+                skillsMessage = "扫描 GitHub 失败：${e.message ?: "请检查网络或仓库地址"}"
+            } finally {
+                skillsBusy = false
+            }
+        }
+    }
+
+    fun importSelectedGitHubSkills(selected: List<GitHubSkillCandidate>) {
+        if (skillsBusy || selected.isEmpty()) return
+        skillsBusy = true
+        val token = githubScanToken
+        skillsMessage = "正在下载 ${selected.size} 个技能…"
+        viewModelScope.launch {
+            try {
+                val downloaded = mutableListOf<AssistantSkill>()
+                val failed = mutableListOf<String>()
+                for (c in selected.take(15)) {
+                    runCatching { GitHubSkillImporter.downloadSkill(c, token) }
+                        .onSuccess { downloaded += it }
+                        .onFailure { failed += c.nameHint }
+                }
+                if (downloaded.isNotEmpty()) {
+                    skills = withContext(Dispatchers.IO) { runtime.skillsStore.upsertFromGitHub(downloaded) }
+                }
+                githubSkillCandidates = emptyList()
+                skillsMessage = buildString {
+                    append("已成功导入 ${downloaded.size} 个 GitHub 技能")
+                    if (downloaded.isNotEmpty()) append("（${downloaded.joinToString("、") { it.name }}）")
+                    if (failed.isNotEmpty()) append("；${failed.size} 个下载失败：${failed.joinToString("、")}")
+                    append("。")
+                }
+            } catch (e: Exception) {
+                skillsMessage = "导入 GitHub 技能失败：${e.message}"
+            } finally {
+                skillsBusy = false
+            }
+        }
+    }
+
+    fun syncGitHubSkill(skill: AssistantSkill) {
+        if (skillsBusy || skill.sourceUrl.isBlank()) return
+        skillsBusy = true
+        skillsMessage = "正在同步更新「${skill.name}」…"
+        viewModelScope.launch {
+            try {
+                val candidate = GitHubSkillCandidate(
+                    path = skill.name,
+                    nameHint = skill.name,
+                    rawUrl = skill.sourceUrl,
+                    repoLabel = skill.sourceRepo,
+                )
+                val updated = GitHubSkillImporter.downloadSkill(candidate)
+                skills = withContext(Dispatchers.IO) { runtime.skillsStore.upsertFromGitHub(listOf(updated)) }
+                skillsMessage = "已同步最新内容：「${updated.name}」。"
+            } catch (e: Exception) {
+                skillsMessage = "同步「${skill.name}」失败：${e.message}"
+            } finally {
+                skillsBusy = false
+            }
+        }
+    }
+
+    fun addAndTestMcpServer(name: String, url: String, token: String) {
+        if (mcpBusy) return
+        mcpBusy = true
+        mcpMessage = "正在连接并预检 $name…"
+        viewModelScope.launch {
+            try {
+                val tools = RemoteMcpClient.preflightAndListTools(url, token)
+                val nowStr = java.time.LocalDateTime.now().format(java.time.format.DateTimeFormatter.ofPattern("MM-dd HH:mm"))
+                val cfg = McpServerConfig(
+                    id = "mcp_${java.util.UUID.randomUUID().toString().take(8)}",
+                    name = name,
+                    url = url,
+                    bearerToken = token,
+                    enabled = true,
+                    tools = tools,
+                    lastCheckedAt = nowStr,
+                    lastError = "",
+                )
+                mcpServers = withContext(Dispatchers.IO) { runtime.mcpStore.upsert(cfg) }
+                mcpMessage = "预检通过：已接入「$name」，发现 ${tools.size} 个工具。"
+            } catch (e: Exception) {
+                val nowStr = java.time.LocalDateTime.now().format(java.time.format.DateTimeFormatter.ofPattern("MM-dd HH:mm"))
+                val cfg = McpServerConfig(
+                    id = "mcp_${java.util.UUID.randomUUID().toString().take(8)}",
+                    name = name,
+                    url = url,
+                    bearerToken = token,
+                    enabled = false,
+                    tools = emptyList(),
+                    lastCheckedAt = nowStr,
+                    lastError = e.message ?: "连接失败",
+                )
+                mcpServers = withContext(Dispatchers.IO) { runtime.mcpStore.upsert(cfg) }
+                mcpMessage = "预检失败（已暂存为停用）：${e.message ?: "请检查端点地址与 Token"}"
+            } finally {
+                mcpBusy = false
+            }
+        }
+    }
+
+    fun retestMcpServer(srv: McpServerConfig) {
+        if (mcpBusy) return
+        mcpBusy = true
+        mcpMessage = "正在重新预检「${srv.name}」…"
+        viewModelScope.launch {
+            val nowStr = java.time.LocalDateTime.now().format(java.time.format.DateTimeFormatter.ofPattern("MM-dd HH:mm"))
+            try {
+                val tools = RemoteMcpClient.preflightAndListTools(srv.url, srv.bearerToken)
+                val updated = srv.copy(tools = tools, lastCheckedAt = nowStr, lastError = "", enabled = true)
+                mcpServers = withContext(Dispatchers.IO) { runtime.mcpStore.upsert(updated) }
+                mcpMessage = "「${srv.name}」预检成功，发现 ${tools.size} 个工具。"
+            } catch (e: Exception) {
+                val updated = srv.copy(lastCheckedAt = nowStr, lastError = e.message ?: "连接失败")
+                mcpServers = withContext(Dispatchers.IO) { runtime.mcpStore.upsert(updated) }
+                mcpMessage = "「${srv.name}」预检失败：${e.message}"
+            } finally {
+                mcpBusy = false
+            }
+        }
+    }
+
+    fun toggleMcpServer(id: String, enabled: Boolean) {
+        viewModelScope.launch {
+            mcpServers = withContext(Dispatchers.IO) { runtime.mcpStore.setEnabled(id, enabled) }
+        }
+    }
+
+    fun deleteMcpServer(id: String) {
+        viewModelScope.launch {
+            mcpServers = withContext(Dispatchers.IO) { runtime.mcpStore.remove(id) }
+        }
+    }
+
+    fun addHealthNote(weightKg: String, mood: String, note: String) {
+        viewModelScope.launch {
+            healthNotes = withContext(Dispatchers.IO) { healthNotesStore.add(weightKg, mood, note) }
+        }
+    }
+
+    fun deleteHealthNote(id: String) {
+        viewModelScope.launch {
+            healthNotes = withContext(Dispatchers.IO) { healthNotesStore.remove(id) }
+        }
+    }
+
+    fun saveAgentProfile(cfg: AgentProfileConfig) {
+        viewModelScope.launch {
+            agentProfile = withContext(Dispatchers.IO) { runtime.agentProfileStore.save(cfg) }
+        }
+    }
+
     fun refreshConnectors() {
         viewModelScope.launch {
             val (snap, files) = withContext(Dispatchers.IO) {
@@ -1099,6 +1369,24 @@ internal class LocalViewModel @JvmOverloads constructor(app: Application, val ru
                 }
                 reminderSummary = synced.first
                 reminderLogs = synced.second
+                val extras = withContext(Dispatchers.IO) {
+                    listOf(
+                        liveWidgetStore.load(),
+                        runtime.skillsStore.load(),
+                        runtime.mcpStore.load(),
+                        healthNotesStore.load(),
+                        runtime.agentProfileStore.load(),
+                    )
+                }
+                @Suppress("UNCHECKED_CAST")
+                liveWidgets = extras[0] as List<LiveWidgetItem>
+                @Suppress("UNCHECKED_CAST")
+                skills = extras[1] as List<AssistantSkill>
+                @Suppress("UNCHECKED_CAST")
+                mcpServers = extras[2] as List<McpServerConfig>
+                @Suppress("UNCHECKED_CAST")
+                healthNotes = extras[3] as List<HealthManualNote>
+                agentProfile = extras[4] as AgentProfileConfig
             } catch(e: Exception) { error = e.message ?: "读取本地数据失败" }
             finally { refreshing = false }
         }
@@ -1133,11 +1421,16 @@ internal class LocalViewModel @JvmOverloads constructor(app: Application, val ru
             error = "填写 Word 状态需要单独选择一份 DOCX，再点击发送。"
             return
         }
-        val request = composerRequest(mode, message)
+        val quoted = replyQuote.trim()
+        val combinedMessage = if (quoted.isNotBlank() && message.isNotBlank()) {
+            "> 引用：${quoted.replace('\n', ' ').take(120)}\n\n$message"
+        } else message
+        val request = composerRequest(mode, combinedMessage)
         action {
             runtime.send(request, attachments, forceWebSearch = (mode == ComposerMode.WEB_SEARCH))
             withContext(Dispatchers.Main) {
                 if(input.trim() == message) input = ""
+                replyQuote = ""
                 composerMode = ComposerMode.CHAT
                 pendingAttachments = emptyList()
                 pendingOwnedIds.clear()

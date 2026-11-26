@@ -1,4 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">个人助理</string>
+    <string name="accessibility_service_description">可选屏幕内容感知，用于辅助个人助理理解当前页面内容（默认关闭，仅在内存保留非密码文本，绝不自动点击）。</string>
 </resources>

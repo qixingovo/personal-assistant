@@ -55,6 +55,7 @@ internal fun ConnectorsHubScreen(
     onRequestActivityPermission: () -> Unit,
     onRequestHealthConnectPermission: () -> Unit,
     onImportXiaomiHealthFile: () -> Unit,
+    onOpenHealthHub: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val snap = m.connectorsSnapshot
@@ -912,13 +913,33 @@ internal fun ConnectorsHubScreen(
             if (mi.note.isNotBlank()) {
                 Text(mi.note, style = MaterialTheme.typography.labelSmall, color = TodayPalette.InkSecondary)
             }
+            if (mi.recentDays.size > 1) {
+                mi.recentDays.takeLast(4).reversed().forEach { day ->
+                    val parts = listOfNotNull(
+                        if (day.steps > 0) "步数 ${day.steps}" else null,
+                        if (day.sleepMinutes > 0) "睡眠 ${AppUsageConnector.formatMinutes(day.sleepMinutes)}" else null,
+                        if (day.heartRateBpm > 0) "心率 ${day.heartRateBpm}" else null,
+                    ).joinToString(" · ")
+                    Text("· ${day.date}  $parts", style = MaterialTheme.typography.labelSmall, color = TodayPalette.Muted)
+                }
+            }
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                if (Build.VERSION.SDK_INT >= 34 && mi.healthConnectAvailable && !mi.hasHealthConnectPermission) {
-                    TextButton(onClick = onRequestHealthConnectPermission, contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)) { Text("授权健康连接 ›") }
+                if (Build.VERSION.SDK_INT >= 34 && mi.healthConnectAvailable) {
+                    if (!XiaomiHealthConnector.hasAllHealthConnectPermissions(context)) {
+                        TextButton(onClick = onRequestHealthConnectPermission, contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)) {
+                            Text(if (mi.hasHealthConnectPermission) "补全健康连接权限 ›" else "授权健康连接 ›")
+                        }
+                    } else {
+                        TextButton(
+                            onClick = { XiaomiHealthConnector.openHealthConnectSettings(context) },
+                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
+                        ) { Text("管理健康连接 ›") }
+                    }
                 }
                 if (!mi.hasActivityPermission) {
                     TextButton(onClick = onRequestActivityPermission, contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)) { Text("开启计步 ›") }
                 }
+                TextButton(onClick = onOpenHealthHub, contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)) { Text("健康中心 ›") }
                 TextButton(onClick = onImportXiaomiHealthFile, contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)) { Text("导入 CSV/JSON") }
                 if (mi.enabled) {
                     TextButton(onClick = { m.setXiaomiHealthConnector(false); expandedId = null }, contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)) {
@@ -1208,10 +1229,12 @@ internal fun TodayConnectorsCard(
     }
 }
 
-/** Todo-style Today-tab checklist card for Express / Parcels (supports 1-tap check-off as picked up). */
+/** Compact collapsible Todo-style Today-tab card for Express / Parcels (collapsed by default, state persisted). */
 @Composable
 internal fun TodayExpressCard(
     items: List<ExpressItem>,
+    expanded: Boolean,
+    onToggleExpanded: () -> Unit,
     onTogglePicked: (String, Boolean) -> Unit,
     onOpenConnectors: () -> Unit,
 ) {
@@ -1222,57 +1245,86 @@ internal fun TodayExpressCard(
 
     Surface(
         color = TodayPalette.CardPure,
-        shape = RoundedCornerShape(18.dp),
+        shape = RoundedCornerShape(16.dp),
         border = BorderStroke(1.dp, TodayPalette.BorderSubtle),
         modifier = Modifier.fillMaxWidth(),
     ) {
-        Column(Modifier.padding(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+        Column(Modifier.padding(horizontal = 14.dp, vertical = 11.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(onClick = onToggleExpanded),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
                 Text(
-                    if (active.isNotEmpty()) "待取快递（${active.size}）" else "快递清单（已全部取完）",
-                    style = MaterialTheme.typography.labelLarge,
-                    color = TodayPalette.Primary,
+                    if (active.isNotEmpty()) "待取快递（${active.size}）" else "快递已取完",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = TodayPalette.Ink,
                     fontWeight = FontWeight.SemiBold,
                 )
+                if (!expanded && active.isNotEmpty()) {
+                    val first = active.first()
+                    val preview = first.pickupCode.ifBlank { first.courier }
+                    Surface(
+                        color = TodayPalette.Primary.copy(alpha = 0.10f),
+                        shape = RoundedCornerShape(6.dp),
+                    ) {
+                        Text(
+                            preview,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = TodayPalette.Primary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
+                        )
+                    }
+                }
+                Spacer(Modifier.weight(1f))
                 Text(
-                    "管理 ›",
+                    if (expanded) "收起 ▴" else "展开 ▾",
                     style = MaterialTheme.typography.labelSmall,
                     color = TodayPalette.Muted,
-                    modifier = Modifier.clickable(onClick = onOpenConnectors),
                 )
             }
-            if (active.isEmpty()) {
-                Text("当前没有待取或在途快递。", style = MaterialTheme.typography.bodySmall, color = TodayPalette.Muted)
-            } else {
-                active.take(8).forEach { item ->
-                    ExpressTodoRow(item = item, onToggle = { onTogglePicked(item.key, true) })
-                }
-            }
-            if (done.isNotEmpty()) {
-                HorizontalDivider(color = TodayPalette.BorderSoft)
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable { showDone = !showDone }
-                        .padding(vertical = 2.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Text(
-                        "已取件 / 已签收（${done.size}）",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = TodayPalette.Muted,
-                    )
-                    Text(
-                        if (showDone) "收起 ▴" else "展开 ▾",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = TodayPalette.Muted,
-                    )
-                }
-                AnimatedVisibility(visible = showDone) {
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        done.take(8).forEach { item ->
-                            ExpressTodoRow(item = item, onToggle = { onTogglePicked(item.key, false) })
+            AnimatedVisibility(visible = expanded) {
+                Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                    HorizontalDivider(color = TodayPalette.BorderSoft)
+                    if (active.isEmpty()) {
+                        Text("暂无待取快递", style = MaterialTheme.typography.bodySmall, color = TodayPalette.Muted)
+                    } else {
+                        active.take(8).forEach { item ->
+                            ExpressTodoRow(item = item, onToggle = { onTogglePicked(item.key, true) })
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(top = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        if (done.isNotEmpty()) {
+                            Text(
+                                "已取（${done.size}）${if (showDone) " ▴" else " ▾"}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = TodayPalette.Muted,
+                                modifier = Modifier.clickable { showDone = !showDone },
+                            )
+                        } else {
+                            Spacer(Modifier.width(1.dp))
+                        }
+                        Text(
+                            "管理 ›",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = TodayPalette.Primary,
+                            modifier = Modifier.clickable(onClick = onOpenConnectors),
+                        )
+                    }
+                    AnimatedVisibility(visible = showDone && done.isNotEmpty()) {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            done.take(8).forEach { item ->
+                                ExpressTodoRow(item = item, onToggle = { onTogglePicked(item.key, false) })
+                            }
                         }
                     }
                 }
@@ -1292,14 +1344,14 @@ private fun ExpressTodoRow(
             .fillMaxWidth()
             .clickable(onClick = onToggle)
             .padding(vertical = 2.dp),
-        verticalAlignment = Alignment.Top,
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Surface(
             shape = CircleShape,
             color = if (checked) Color(0xFF28965A) else Color.Transparent,
             border = BorderStroke(1.5.dp, if (checked) Color(0xFF28965A) else TodayPalette.Primary.copy(alpha = 0.55f)),
-            modifier = Modifier.padding(top = 2.dp).size(20.dp),
+            modifier = Modifier.size(19.dp),
         ) {
             if (checked) {
                 Box(contentAlignment = Alignment.Center) {
@@ -1307,72 +1359,70 @@ private fun ExpressTodoRow(
                         imageVector = Icons.Default.Check,
                         contentDescription = "已取件",
                         tint = Color.White,
-                        modifier = Modifier.size(13.dp),
+                        modifier = Modifier.size(12.dp),
                     )
                 }
             }
         }
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                if (item.pickupCode.isNotBlank()) {
-                    Surface(
-                        color = if (checked) TodayPalette.CardSoft else TodayPalette.Primary.copy(alpha = 0.12f),
-                        shape = RoundedCornerShape(6.dp),
-                    ) {
-                        Text(
-                            item.pickupCode,
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.Bold,
-                            color = if (checked) TodayPalette.Muted else TodayPalette.Primary,
-                            textDecoration = if (checked) TextDecoration.LineThrough else TextDecoration.None,
-                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
-                        )
-                    }
-                } else {
-                    Surface(
-                        color = TodayPalette.CardSoft,
-                        shape = RoundedCornerShape(6.dp),
-                    ) {
-                        Text(
-                            item.status,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = TodayPalette.InkSecondary,
-                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
-                        )
-                    }
-                }
+        if (item.pickupCode.isNotBlank()) {
+            Surface(
+                color = if (checked) TodayPalette.CardSoft else TodayPalette.Primary.copy(alpha = 0.12f),
+                shape = RoundedCornerShape(6.dp),
+            ) {
                 Text(
-                    item.courier,
-                    style = MaterialTheme.typography.bodySmall,
-                    fontWeight = FontWeight.Medium,
-                    color = if (checked) TodayPalette.Muted else TodayPalette.Ink,
+                    item.pickupCode,
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = if (checked) TodayPalette.Muted else TodayPalette.Primary,
                     textDecoration = if (checked) TextDecoration.LineThrough else TextDecoration.None,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
-                )
-                Text(
-                    SmsConnector.formatTime(item.timestampMillis),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = TodayPalette.Muted,
+                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
                 )
             }
             Text(
-                item.summary,
-                style = MaterialTheme.typography.labelSmall,
-                color = TodayPalette.Muted,
+                item.courier,
+                style = MaterialTheme.typography.bodySmall,
+                color = if (checked) TodayPalette.Muted else TodayPalette.Ink,
                 textDecoration = if (checked) TextDecoration.LineThrough else TextDecoration.None,
-                maxLines = 2,
+                maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+        } else {
+            Surface(
+                color = TodayPalette.CardSoft,
+                shape = RoundedCornerShape(6.dp),
+            ) {
+                Text(
+                    item.status,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = TodayPalette.InkSecondary,
+                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
+                )
+            }
+            Text(
+                "${item.courier} · ${item.summary}",
+                style = MaterialTheme.typography.bodySmall,
+                color = if (checked) TodayPalette.Muted else TodayPalette.Ink,
+                textDecoration = if (checked) TextDecoration.LineThrough else TextDecoration.None,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
             )
         }
+        Text(
+            SmsConnector.formatTime(item.timestampMillis),
+            style = MaterialTheme.typography.labelSmall,
+            color = TodayPalette.Muted,
+        )
     }
 }
 
-/** Compact Today-tab card displaying alarms & timers created via the assistant. */
+/** Compact collapsible Today-tab card displaying alarms & timers created via the assistant. */
 @Composable
 internal fun TodayAlarmsCard(
     alarms: List<SavedAlarmRecord>,
+    expanded: Boolean,
+    onToggleExpanded: () -> Unit,
     onRetrigger: (SavedAlarmRecord) -> Unit,
     onRemove: (String) -> Unit,
     onOpenConnectors: () -> Unit,
@@ -1380,56 +1430,79 @@ internal fun TodayAlarmsCard(
     if (alarms.isEmpty()) return
     Surface(
         color = TodayPalette.CardPure,
-        shape = RoundedCornerShape(18.dp),
+        shape = RoundedCornerShape(16.dp),
         border = BorderStroke(1.dp, TodayPalette.BorderSubtle),
         modifier = Modifier.fillMaxWidth(),
     ) {
-        Column(Modifier.padding(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-                Text("助理闹钟（${alarms.size}）", style = MaterialTheme.typography.labelLarge, color = TodayPalette.Primary, fontWeight = FontWeight.SemiBold)
+        Column(Modifier.padding(horizontal = 14.dp, vertical = 11.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth().clickable(onClick = onToggleExpanded),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
                 Text(
-                    "管理 ›",
+                    "助理闹钟（${alarms.size}）",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = TodayPalette.Ink,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                if (!expanded) {
+                    Text(
+                        alarms.first().timeLabel,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = TodayPalette.Primary,
+                    )
+                }
+                Spacer(Modifier.weight(1f))
+                Text(
+                    if (expanded) "收起 ▴" else "展开 ▾",
                     style = MaterialTheme.typography.labelSmall,
                     color = TodayPalette.Muted,
-                    modifier = Modifier.clickable(onClick = onOpenConnectors),
                 )
             }
-            alarms.take(5).forEach { rec ->
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Text(
-                        rec.timeLabel,
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold,
-                        color = TodayPalette.Ink,
-                    )
-                    Column(Modifier.weight(1f)) {
+            AnimatedVisibility(visible = expanded) {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    HorizontalDivider(color = TodayPalette.BorderSoft)
+                    alarms.take(5).forEach { rec ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                rec.timeLabel,
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = TodayPalette.Ink,
+                            )
+                            Text(
+                                rec.label,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = TodayPalette.InkSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            TextButton(
+                                onClick = { onRetrigger(rec) },
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                modifier = Modifier.height(28.dp),
+                            ) { Text("时钟", style = MaterialTheme.typography.labelSmall) }
+                            TextButton(
+                                onClick = { onRemove(rec.id) },
+                                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
+                                modifier = Modifier.height(28.dp),
+                            ) { Text("×", style = MaterialTheme.typography.titleMedium, color = TodayPalette.Muted) }
+                        }
+                    }
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                         Text(
-                            rec.label,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = TodayPalette.InkSecondary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Text(
-                            "${if (rec.kind == "timer") "倒计时" else "系统闹钟"} · ${rec.createdAt}",
+                            "管理 ›",
                             style = MaterialTheme.typography.labelSmall,
-                            color = TodayPalette.Muted,
+                            color = TodayPalette.Primary,
+                            modifier = Modifier.clickable(onClick = onOpenConnectors),
                         )
                     }
-                    TextButton(
-                        onClick = { onRetrigger(rec) },
-                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
-                        modifier = Modifier.height(30.dp),
-                    ) { Text("时钟", style = MaterialTheme.typography.labelSmall) }
-                    TextButton(
-                        onClick = { onRemove(rec.id) },
-                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
-                        modifier = Modifier.height(30.dp),
-                    ) { Text("×", style = MaterialTheme.typography.titleMedium, color = TodayPalette.Muted) }
                 }
             }
         }

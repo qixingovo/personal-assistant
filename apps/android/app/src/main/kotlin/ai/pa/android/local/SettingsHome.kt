@@ -33,6 +33,12 @@ internal fun SettingsHome(
     previewBackup: () -> Unit,
     onRequestNotificationPermission: () -> Unit = {},
     openConnectors: () -> Unit = {},
+    openAgentProfile: () -> Unit = {},
+    openSkills: () -> Unit = {},
+    openMcp: () -> Unit = {},
+    openHealthHub: () -> Unit = {},
+    openGallery: () -> Unit = {},
+    openAccessibility: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val version = runCatching { context.packageManager.getPackageInfo(context.packageName, 0).versionName }.getOrNull().orEmpty()
@@ -84,6 +90,47 @@ internal fun SettingsHome(
                 title = "连接应用",
                 subtitle = "已开启 ${m.connectorsSnapshot.enabledCount} / ${PhoneConnectorsSnapshot.TOTAL_CONNECTORS}（闹钟 · 日历 · 淘宝快递 · 短信等）",
                 onClick = openConnectors,
+            )
+        }
+
+        // 1.5 Extensions & Personalization (0.13.0 Today feature pack)
+        SettingsSection("扩展与个性化") {
+            val enabledSkillsCount = m.skills.count { it.enabled }
+            val enabledMcpCount = m.mcpServers.count { it.enabled }
+            SettingsActionRow(
+                title = "助理形象与默契度",
+                subtitle = "${m.agentProfile.name} · 自定义昵称、头像、性格与成长档案",
+                onClick = openAgentProfile,
+            )
+            HorizontalDivider(color = TodayPalette.BorderSoft)
+            SettingsActionRow(
+                title = "技能中心",
+                subtitle = "已启用 $enabledSkillsCount / ${m.skills.size} 项（论文精读 · 简历润色 · 自定义技能）",
+                onClick = openSkills,
+            )
+            HorizontalDivider(color = TodayPalette.BorderSoft)
+            SettingsActionRow(
+                title = "远程 MCP 服务器",
+                subtitle = if (enabledMcpCount > 0) "已启用 $enabledMcpCount 个远程工具端点" else "接入外部 Streamable HTTP MCP 工具",
+                onClick = openMcp,
+            )
+            HorizontalDivider(color = TodayPalette.BorderSoft)
+            SettingsActionRow(
+                title = "健康中心与趋势报告",
+                subtitle = "7日步数趋势图 · 手动健康笔记 · AI 周报",
+                onClick = openHealthHub,
+            )
+            HorizontalDivider(color = TodayPalette.BorderSoft)
+            SettingsActionRow(
+                title = "媒体与文件画廊",
+                subtitle = "集中浏览所有对话图片与助理文件夹文档",
+                onClick = openGallery,
+            )
+            HorizontalDivider(color = TodayPalette.BorderSoft)
+            SettingsActionRow(
+                title = "无障碍屏幕感知（实验）",
+                subtitle = "默认关闭 · 仅内存保留非密码文本，绝不自动点击",
+                onClick = openAccessibility,
             )
         }
 
