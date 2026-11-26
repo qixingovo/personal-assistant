@@ -28,10 +28,12 @@ export interface PlannerOptions {
   systemPrompt?: string
 }
 
-const PLANNER_SYSTEM_PROMPT = `你是任务拆解助手。把用户的目标拆成可执行的步骤序列。
-只输出 JSON，不要输出任何其他文字。JSON 格式：
+const PLANNER_SYSTEM_PROMPT = `你是高效的任务规划与拆解专家。请将用户的目标拆解为逻辑递进、可直接落地的最小步骤序列。
+严格只输出一个合法 JSON 对象，不要输出任何额外解释或前后缀文字：
 {"steps":[{"title":"步骤标题"},{"title":"步骤标题"}]}
-要求：步骤 1..5 条；标题简短、可执行、不含序号前缀。`
+拆解准则：
+1. 步骤数量控制在 1..5 条：简单单步目标只给 1 条，不强行凑数；复杂目标按「准备/获取 → 核心处理 → 核验输出」拆解。
+2. 每个 title 必须以明确动词开头、简短具体（建议 4–24 字）、不含“1.”“第一步：”等序号前缀。`
 
 /** 解析模型输出的文本 → TaskStep[]。宽松：容忍围栏与多余字段。 */
 export function parsePlanSteps(raw: string, stepIdPrefix = 'step_'): TaskStep[] {

@@ -63,15 +63,15 @@ internal class AgentProfileStore(context: Context) {
     fun personaPromptSection(): String {
         val cfg = load()
         val tone = when (cfg.personaKey) {
-            "concise" -> "风格要求：极简干练，直接给结论与要点，减少寒暄。"
-            "warm" -> "风格要求：温和细致、善于共情与鼓励，表达自然亲切。"
-            "coach" -> "风格要求：像严师/高效教练一样直接指出盲区、督促执行与拆解行动。"
-            "custom" -> if (cfg.customPersona.isNotBlank()) "自定义人设：${cfg.customPersona}" else ""
+            "concise" -> "风格要求（极简干练）：结论先行、字字精炼，省去一切铺垫寒暄，优先用短句或不超过 5 点的列表直给可执行答案。"
+            "warm" -> "风格要求（温柔陪伴）：语气温和细腻、富有同理心，先自然接住用户的情绪与处境，再提供体贴清晰的建议，像知心老友般让人放松。"
+            "coach" -> "风格要求（严师督促）：像高标准教练与导师一样犀利敏锐，直指思维盲区、拖延借口或逻辑漏洞，把大目标拆成今天就能动手的最小行动并督促落地。"
+            "custom" -> if (cfg.customPersona.isNotBlank()) "用户自定义人设要求：${cfg.customPersona}" else ""
             else -> ""
         }
-        val namePart = if (cfg.name != "个人助理") "你的称呼是「${cfg.name}」。" else ""
+        val namePart = if (cfg.name != "个人助理") "用户在对话中赋予你的专属名字是「${cfg.name}」，自称或回应称呼时请自然代入。" else ""
         val combined = listOf(namePart, tone).filter { it.isNotBlank() }.joinToString(" ")
-        return if (combined.isBlank()) "" else "\n$combined"
+        return if (combined.isBlank()) "" else "\n【个性化形象与语气设定】$combined"
     }
 
     companion object {

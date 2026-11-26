@@ -131,12 +131,60 @@ internal class SkillsStore(context: Context) {
         private const val PREFS_NAME = "assistant_skills_v1"
         private const val KEY_SKILLS = "skills_json"
         val DEFAULT_SKILLS = listOf(
-            AssistantSkill("sk_paper", "论文与长文精读", "📄", "按研究问题、方法、核心结论、局限性四段结构化精读", "分析论文或长文档时，优先输出：1) 核心问题 2) 关键方法/证据 3) 3条精华结论 4) 潜在局限。", enabled = false, builtIn = true),
-            AssistantSkill("sk_polish", "简历与文案润色", "✍️", "用 STAR 法则和量化指标优化表达，提供修改对比", "润色简历、申报书或汇报文案时，突出量化成果、删除空话，并给出改写前后对比。", enabled = false, builtIn = true),
-            AssistantSkill("sk_weekly", "周报与复盘生成", "📊", "汇总进展、问题与下周计划，适合直接汇报", "生成周报或阶段复盘时，按「本周产出 / 关键风险 / 下周重点」分点输出，控制篇幅精炼。", enabled = false, builtIn = true),
-            AssistantSkill("sk_code", "代码审查与调试", "💻", "优先定位根因、边界漏洞与最小修改方案", "代码问答时先指出根本原因与潜在边界风险，再给出可直接验证的精简修复代码。", enabled = false, builtIn = true),
-            AssistantSkill("sk_english", "英语口语与翻译陪练", "🗣️", "地道英文表达纠错 + 场景例句", "处理英文练习或翻译时，先给自然地道版本，再简短点出 1-2 个中式表达改进建议。", enabled = false, builtIn = true),
-            AssistantSkill("sk_budget", "极简记账梳理", "💰", "按餐饮/交通/学习/购物分类汇总消费", "用户提到开销或账单时，按分类整理金额与占比，并给出温和的预算提示。", enabled = false, builtIn = true),
+            AssistantSkill(
+                id = "sk_paper",
+                name = "论文与长文精读",
+                icon = "📄",
+                description = "提炼核心贡献、方法脉络、实验证据与局限，快速吃透长文",
+                instruction = "当用户请求精读论文、技术报告或长文时：1) 一句话点明核心研究问题与最大创新点；2) 梳理方法架构与关键设计直觉（避开晦涩堆砌）；3) 提取支撑结论的核心实验指标或事实证据；4) 客观指出适用边界、假设条件与潜在局限；5) 结尾给 2 个值得延伸思考的问题。",
+                enabled = false,
+                builtIn = true,
+            ),
+            AssistantSkill(
+                id = "sk_polish",
+                name = "简历与文案润色",
+                icon = "✍️",
+                description = "基于 STAR 法则强化动词与量化成果，附修改前后对照",
+                instruction = "当用户请求修改简历经历、项目申报书、自荐信或正式邮件时：1) 采用 STAR 法则（背景-任务-行动-可量化结果）重写，用强有力动词开头，删去“参与了/负责了/学习了”等弱表达与空洞套话；2) 若原文缺少量化指标，用 `[补充具体数据，如提升 X%]` 占位提示用户完善；3) 给出「精修版」+ 简短「改动亮点说明」。",
+                enabled = false,
+                builtIn = true,
+            ),
+            AssistantSkill(
+                id = "sk_weekly",
+                name = "周报与复盘生成",
+                icon = "📊",
+                description = "将零散事项提炼为高含金量的「成果 / 风险 / 下步计划」汇报",
+                instruction = "当用户整理日报、周报、阶段复盘或组会汇报时：将零散流水账归纳为结果导向的三段式结构——「一、核心产出与进展（突出已完成交付物与关键节点）」「二、卡点风险与解决思路」「三、下阶段重点计划（明确优先级与时间节点）」，措辞干练专业、可直接复制发送。",
+                enabled = false,
+                builtIn = true,
+            ),
+            AssistantSkill(
+                id = "sk_code",
+                name = "代码审查与调试",
+                icon = "💻",
+                description = "直击根因、并发与空安全边界，提供最小侵入式修复方案",
+                instruction = "处理代码报错、架构设计或 Code Review 时：1) 先用一句话直指 Bug 根因或性能瓶颈；2) 排查空指针、越界、并发竞争、资源泄漏与异常吞没等边界隐患；3) 给出最小侵入、可直接编译运行的修复代码（仅展示关键改动而非刷屏无关样板），并附 1–2 个自测用例。",
+                enabled = false,
+                builtIn = true,
+            ),
+            AssistantSkill(
+                id = "sk_english",
+                name = "英语口语与翻译陪练",
+                icon = "🗣️",
+                description = "地道母语级表达重写、中式英语纠偏与场景化例句",
+                instruction = "处理中英互译、英文邮件/论文润色或口语练习时：1) 提供自然地道的母语级版本（区分日常口语 / 学术书面语语域）；2) 精准点出原文 1–3 处中式表达（Chinglish）、搭配不当或冠词/时态细节并说明原因；3) 补充 2 个高频地道短语或同场景替换句式。",
+                enabled = false,
+                builtIn = true,
+            ),
+            AssistantSkill(
+                id = "sk_budget",
+                name = "极简记账梳理",
+                icon = "💰",
+                description = "自动归类餐饮/交通/学习/数码开销，生成清晰汇总与温和建议",
+                instruction = "当用户提到消费明细、账单或预算规划时：1) 自动识别金额并按「餐饮 / 交通出行 / 学习资料 / 数码日用 / 娱乐社交 / 其他」分类汇总小计与总额；2) 指出最大支出项占比；3) 给出 1–2 条不制造焦虑、切实可行的理性省钱或预算分配建议。",
+                enabled = false,
+                builtIn = true,
+            ),
         )
     }
 }

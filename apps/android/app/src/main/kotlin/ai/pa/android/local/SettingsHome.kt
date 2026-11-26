@@ -37,7 +37,6 @@ internal fun SettingsHome(
     openSkills: () -> Unit = {},
     openMcp: () -> Unit = {},
     openHealthHub: () -> Unit = {},
-    openGallery: () -> Unit = {},
     openAccessibility: () -> Unit = {},
 ) {
     val context = LocalContext.current
@@ -113,12 +112,6 @@ internal fun SettingsHome(
                 title = "健康中心与趋势报告",
                 subtitle = "7日步数趋势图 · 手动健康笔记 · AI 周报",
                 onClick = openHealthHub,
-            )
-            HorizontalDivider(color = TodayPalette.BorderSoft)
-            SettingsActionRow(
-                title = "媒体与文件画廊",
-                subtitle = "微信式照片网格与助理文件夹文档",
-                onClick = openGallery,
             )
             HorizontalDivider(color = TodayPalette.BorderSoft)
             SettingsActionRow(

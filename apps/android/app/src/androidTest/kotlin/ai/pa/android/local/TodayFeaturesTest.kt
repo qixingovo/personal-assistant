@@ -327,4 +327,56 @@ class TodayFeaturesTest : InstrumentationTestCase() {
 
         ctx.deleteSharedPreferences("accessibility_agent_v1")
     }
+
+    fun testUnifiedSearchLinksFilesAndPhotos() {
+        val imgAtt = AttachmentAsset(
+            id = "att-img-1",
+            name = "meal.jpg",
+            kind = AttachmentKind.IMAGE,
+            mime = "image/jpeg",
+            size = 48_000L,
+            sha256 = "abc123",
+            relativePath = "att-img-1/meal.jpg",
+        )
+        val docxAtt = AttachmentAsset(
+            id = "att-doc-1",
+            name = "获奖经历汇总.docx",
+            kind = AttachmentKind.WORD,
+            mime = "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            size = 40_960L,
+            sha256 = "def456",
+            relativePath = "att-doc-1/获奖经历汇总.docx",
+        )
+        val events = listOf(
+            buildJsonObject {
+                put("type", "user")
+                put("content", "看看这道题 https://gplt.patest.cn/problem 和这张晚餐图")
+                put("created_at", "2026-11-26T13:37:00Z")
+                put("attachments", AttachmentAsset.toJsonArray(listOf(imgAtt)))
+            },
+            buildJsonObject {
+                put("type", "reply")
+                put("content", "推荐看 [网易社会招聘](https://hr.163.com/home) 以及 [团体程序设计天梯赛](https://gplt.patest.cn/rank)")
+                put("created_at", "2026-11-23T10:00:00Z")
+                put("attachments", AttachmentAsset.toJsonArray(listOf(docxAtt)))
+            },
+        )
+
+        val allLinks = todaySearchRichLinks(events, emptyList(), "111", SearchSenderFilter.ALL, "")
+        assertEquals(3, allLinks.size)
+        assertTrue(allLinks.any { it.title == "网易社会招聘" && it.host == "hr.163.com" && it.senderLabel == "111" })
+        val userOnlyLinks = todaySearchRichLinks(events, emptyList(), "111", SearchSenderFilter.USER, "")
+        assertEquals(1, userOnlyLinks.size)
+        assertEquals("gplt.patest.cn", userOnlyLinks.first().host)
+
+        val files = todaySearchCollectFiles(events, emptyList(), emptyList(), "111", SearchSenderFilter.ASSISTANT, "")
+        assertEquals(1, files.size)
+        assertEquals("DOCX", files.first().extBadge)
+        assertEquals("获奖经历汇总.docx", files.first().name)
+
+        val photos = todaySearchCollectPhotos(events, emptyList(), { "/tmp/${it.name}" }, SearchSenderFilter.USER, "晚餐")
+        assertEquals(1, photos.size)
+        assertEquals("meal.jpg", photos.first().name)
+        assertTrue(todaySearchCollectPhotos(events, emptyList(), { "/tmp/${it.name}" }, SearchSenderFilter.ASSISTANT, "").isEmpty())
+    }
 }

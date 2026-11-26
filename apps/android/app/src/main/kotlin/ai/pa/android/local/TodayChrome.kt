@@ -101,7 +101,6 @@ internal fun TodayHeader(
     onSearch: (() -> Unit)?,
     agentName: String = "个人助理",
     avatarStyle: String = "sprout",
-    onGallery: (() -> Unit)? = null,
     onOpenAgentProfile: (() -> Unit)? = null,
 ) {
     Row(
@@ -153,25 +152,15 @@ internal fun TodayHeader(
                 }
             }
         }
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            if (onGallery != null) {
-                HeaderCircleButton(
-                    onClick = onGallery,
-                    contentDescription = "媒体与文件画廊",
-                ) {
-                    Text("🖼", fontSize = 15.sp)
-                }
+        if (onSearch != null) {
+            HeaderCircleButton(
+                onClick = onSearch,
+                contentDescription = "搜索",
+            ) {
+                Icon(Icons.Default.Search, contentDescription = "搜索", tint = TodayPalette.Ink, modifier = Modifier.size(19.dp))
             }
-            if (onSearch != null) {
-                HeaderCircleButton(
-                    onClick = onSearch,
-                    contentDescription = "搜索",
-                ) {
-                    Icon(Icons.Default.Search, contentDescription = "搜索", tint = TodayPalette.Ink, modifier = Modifier.size(19.dp))
-                }
-            } else if (onGallery == null) {
-                Spacer(Modifier.size(48.dp))
-            }
+        } else {
+            Spacer(Modifier.size(48.dp))
         }
     }
 }

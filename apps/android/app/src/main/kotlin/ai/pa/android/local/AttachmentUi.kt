@@ -1,14 +1,26 @@
 package ai.pa.android.local
 
+import android.content.ContentValues
+import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
 import android.media.ExifInterface
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
 import android.util.LruCache
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -18,19 +30,24 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -38,20 +55,34 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.core.content.FileProvider
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 
@@ -161,10 +192,10 @@ private fun SinglePhotoMessageBubble(asset: AttachmentAsset, onOpen: () -> Unit)
     val context = LocalContext.current
     val bitmap by produceState<Bitmap?>(initialValue = null, asset.id) {
         value = withContext(Dispatchers.IO) {
-            runCatching { LocalBitmapCache.load(AttachmentStore(context).originalFile(asset).absolutePath, 768) }.getOrNull()
+            runCatching { LocalBitmapCache.load(AttachmentStore(context).originalFile(asset).absolutePath, 1080) }.getOrNull()
         }
     }
-    val ratio = remember(asset.width, asset.height, bitmap) {
+    val (boxW, boxH) = remember(asset.width, asset.height, bitmap) {
         val w = when {
             bitmap != null && bitmap!!.width > 0 -> bitmap!!.width.toFloat()
             asset.width > 0 -> asset.width.toFloat()
@@ -175,18 +206,30 @@ private fun SinglePhotoMessageBubble(asset: AttachmentAsset, onOpen: () -> Unit)
             asset.height > 0 -> asset.height.toFloat()
             else -> 3f
         }
-        (w / h).coerceIn(0.62f, 1.75f)
+        val ratio = (w / h).coerceIn(0.55f, 2.0f)
+        when {
+            ratio < 0.92f -> {
+                // Portrait photo: sleek tall rounded card (~170-200dp wide x ~220-268dp tall)
+                val targetH = 252f
+                val targetW = (targetH * ratio).coerceIn(150f, 206f)
+                targetW.dp to (targetW / ratio).coerceIn(180f, 272f).dp
+            }
+            ratio > 1.12f -> {
+                // Landscape photo: wide full-bleed rounded card (~252dp wide)
+                val targetW = 252f
+                targetW.dp to (targetW / ratio).coerceIn(126f, 210f).dp
+            }
+            else -> 212.dp to (212f / ratio).coerceIn(186f, 224f).dp
+        }
     }
     Surface(
         modifier = Modifier
-            .widthIn(min = 136.dp, max = 216.dp)
-            .heightIn(min = 104.dp, max = 260.dp)
-            .aspectRatio(ratio)
+            .width(boxW)
+            .height(boxH)
             .clickable(onClick = onOpen),
-        shape = RoundedCornerShape(14.dp),
-        color = Color(0xFFE7EEF5),
-        border = BorderStroke(1.dp, TodayPalette.BorderSubtle),
-        shadowElevation = 1.dp,
+        shape = RoundedCornerShape(20.dp),
+        color = Color(0xFFDCE6F2),
+        shadowElevation = 1.5.dp,
     ) {
         if (bitmap != null) {
             Image(
@@ -208,13 +251,13 @@ private fun PhotoGridTile(asset: AttachmentAsset, onOpen: () -> Unit, modifier: 
     val context = LocalContext.current
     val bitmap by produceState<Bitmap?>(initialValue = null, asset.id) {
         value = withContext(Dispatchers.IO) {
-            runCatching { LocalBitmapCache.load(AttachmentStore(context).originalFile(asset).absolutePath, 420) }.getOrNull()
+            runCatching { LocalBitmapCache.load(AttachmentStore(context).originalFile(asset).absolutePath, 480) }.getOrNull()
         }
     }
     Box(
         modifier = modifier
-            .clip(RoundedCornerShape(8.dp))
-            .background(Color(0xFFE7EEF5))
+            .clip(RoundedCornerShape(12.dp))
+            .background(Color(0xFFDCE6F2))
             .clickable(onClick = onOpen),
         contentAlignment = Alignment.Center,
     ) {
@@ -227,6 +270,291 @@ private fun PhotoGridTile(asset: AttachmentAsset, onOpen: () -> Unit, modifier: 
             )
         } else {
             Text("图片", style = MaterialTheme.typography.labelSmall, color = TodayPalette.Muted)
+        }
+    }
+}
+
+internal object ImageMediaActions {
+    fun saveImageToGallery(context: Context, sourceFile: File, displayName: String, mimeType: String = "image/jpeg"): Result<String> = runCatching {
+        require(sourceFile.isFile) { "原图文件不存在" }
+        val safeBase = displayName.substringAfterLast('/').ifBlank { "PA_${System.currentTimeMillis()}.jpg" }
+        val resolvedMime = when {
+            mimeType.startsWith("image/") -> mimeType
+            safeBase.lowercase().endsWith(".png") -> "image/png"
+            safeBase.lowercase().endsWith(".webp") -> "image/webp"
+            else -> "image/jpeg"
+        }
+        val finalName = if (safeBase.contains('.')) safeBase else "$safeBase.jpg"
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val values = ContentValues().apply {
+                put(MediaStore.Images.Media.DISPLAY_NAME, finalName)
+                put(MediaStore.Images.Media.MIME_TYPE, resolvedMime)
+                put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/PersonalAssistant")
+                put(MediaStore.Images.Media.IS_PENDING, 1)
+            }
+            val resolver = context.contentResolver
+            val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+                ?: error("无法创建相册图片")
+            resolver.openOutputStream(uri)?.use { out ->
+                sourceFile.inputStream().use { it.copyTo(out) }
+            } ?: error("无法写入系统相册")
+            values.clear()
+            values.put(MediaStore.Images.Media.IS_PENDING, 0)
+            resolver.update(uri, values, null, null)
+            "已保存到系统相册（Pictures/PersonalAssistant）"
+        } else {
+            @Suppress("DEPRECATION")
+            val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES), "PersonalAssistant").apply { mkdirs() }
+            val dst = File(dir, finalName)
+            sourceFile.copyTo(dst, overwrite = true)
+            "已保存到相册：${dst.name}"
+        }
+    }
+
+    fun shareImageFile(context: Context, sourceFile: File, mimeType: String = "image/*"): Boolean = runCatching {
+        if (!sourceFile.isFile) return false
+        val authority = "${context.packageName}.fileprovider"
+        val uri = FileProvider.getUriForFile(context, authority, sourceFile)
+        val resolvedMime = if (mimeType.startsWith("image/")) mimeType else "image/*"
+        val shareIntent = Intent(Intent.ACTION_SEND).apply {
+            type = resolvedMime
+            putExtra(Intent.EXTRA_STREAM, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        val chooser = Intent.createChooser(shareIntent, "分享图片").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        context.startActivity(chooser)
+        true
+    }.getOrDefault(false)
+}
+
+/**
+ * Full-screen dark immersive image viewer matching modern chat apps:
+ * - Pure dark canvas (#141517), pinch-to-zoom + double-tap zoom + pan.
+ * - Top-left circular frosted close (×) button & top-right circular frosted more (⋮) button.
+ * - Floating dark rounded menu with 「保存图片」 (directly to system gallery) & 「分享」 (native Android share sheet).
+ */
+@Composable
+internal fun ImmersiveImageViewerDialog(
+    imagePath: String,
+    displayName: String,
+    mimeType: String = "image/jpeg",
+    onDismiss: () -> Unit,
+    onExtract: (() -> Unit)? = null,
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val bitmap by produceState<Bitmap?>(initialValue = null, imagePath) {
+        value = withContext(Dispatchers.IO) {
+            runCatching { LocalBitmapCache.load(imagePath, 2048) }.getOrNull()
+        }
+    }
+    var menuExpanded by remember { mutableStateOf(false) }
+    var toastText by remember { mutableStateOf<String?>(null) }
+    var scale by remember { mutableFloatStateOf(1f) }
+    var offset by remember { mutableStateOf(Offset.Zero) }
+
+    LaunchedEffect(toastText) {
+        if (toastText != null) {
+            delay(2200L)
+            toastText = null
+        }
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color(0xFF141517))
+                .pointerInput(Unit) {
+                    detectTapGestures(
+                        onTap = {
+                            if (menuExpanded) menuExpanded = false
+                        },
+                        onDoubleTap = {
+                            if (menuExpanded) {
+                                menuExpanded = false
+                            } else if (scale > 1.15f) {
+                                scale = 1f
+                                offset = Offset.Zero
+                            } else {
+                                scale = 2.4f
+                            }
+                        },
+                    )
+                }
+                .pointerInput(Unit) {
+                    detectTransformGestures { _, pan, zoom, _ ->
+                        val nextScale = (scale * zoom).coerceIn(1f, 4.5f)
+                        scale = nextScale
+                        offset = if (nextScale <= 1.01f) {
+                            Offset.Zero
+                        } else {
+                            val maxX = (size.width * (nextScale - 1f)) / 2f
+                            val maxY = (size.height * (nextScale - 1f)) / 2f
+                            Offset(
+                                x = (offset.x + pan.x).coerceIn(-maxX, maxX),
+                                y = (offset.y + pan.y).coerceIn(-maxY, maxY),
+                            )
+                        }
+                    }
+                },
+        ) {
+            if (bitmap != null) {
+                Image(
+                    bitmap = bitmap!!.asImageBitmap(),
+                    contentDescription = displayName,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .graphicsLayer {
+                            scaleX = scale
+                            scaleY = scale
+                            translationX = offset.x
+                            translationY = offset.y
+                        },
+                    contentScale = ContentScale.Fit,
+                )
+            } else {
+                Text(
+                    "正在加载图片…",
+                    color = Color.White.copy(alpha = 0.7f),
+                    style = MaterialTheme.typography.bodyMedium,
+                    modifier = Modifier.align(Alignment.Center),
+                )
+            }
+
+            // Top floating frosted circular buttons: left ×, right ⋮
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .align(Alignment.TopCenter)
+                    .statusBarsPadding()
+                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Surface(
+                    shape = CircleShape,
+                    color = Color(0xFF2D2F34).copy(alpha = 0.88f),
+                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.08f)),
+                    modifier = Modifier.size(44.dp).clickable(onClick = onDismiss),
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(Icons.Filled.Close, contentDescription = "关闭图片", tint = Color.White, modifier = Modifier.size(21.dp))
+                    }
+                }
+                Surface(
+                    shape = CircleShape,
+                    color = Color(0xFF2D2F34).copy(alpha = 0.88f),
+                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.08f)),
+                    modifier = Modifier.size(44.dp).clickable { menuExpanded = !menuExpanded },
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(Icons.Filled.MoreVert, contentDescription = "更多图片操作", tint = Color.White, modifier = Modifier.size(21.dp))
+                    }
+                }
+            }
+
+            // Floating dark rounded menu card (top-right, matching Screenshot 3)
+            AnimatedVisibility(
+                visible = menuExpanded,
+                enter = fadeIn(),
+                exit = fadeOut(),
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .statusBarsPadding()
+                    .padding(top = 68.dp, end = 16.dp),
+            ) {
+                Surface(
+                    color = Color(0xFF2B2C30),
+                    shape = RoundedCornerShape(22.dp),
+                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.07f)),
+                    shadowElevation = 12.dp,
+                    modifier = Modifier.width(220.dp),
+                ) {
+                    Column(Modifier.padding(vertical = 8.dp)) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable(
+                                    interactionSource = remember { MutableInteractionSource() },
+                                    indication = null,
+                                ) {
+                                    menuExpanded = false
+                                    scope.launch {
+                                        val res = withContext(Dispatchers.IO) {
+                                            ImageMediaActions.saveImageToGallery(context, File(imagePath), displayName, mimeType)
+                                        }
+                                        toastText = res.getOrElse { "保存失败：${it.message ?: "请检查存储权限"}" }
+                                    }
+                                }
+                                .padding(horizontal = 24.dp, vertical = 14.dp),
+                        ) {
+                            Text("保存图片", color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.Normal)
+                        }
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable(
+                                    interactionSource = remember { MutableInteractionSource() },
+                                    indication = null,
+                                ) {
+                                    menuExpanded = false
+                                    val ok = ImageMediaActions.shareImageFile(context, File(imagePath), mimeType)
+                                    if (!ok) toastText = "无法调用系统分享"
+                                }
+                                .padding(horizontal = 24.dp, vertical = 14.dp),
+                        ) {
+                            Text("分享", color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.Normal)
+                        }
+                        if (onExtract != null) {
+                            HorizontalDivider(color = Color.White.copy(alpha = 0.08f), modifier = Modifier.padding(horizontal = 18.dp, vertical = 4.dp))
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable(
+                                        interactionSource = remember { MutableInteractionSource() },
+                                        indication = null,
+                                    ) {
+                                        menuExpanded = false
+                                        onExtract()
+                                    }
+                                    .padding(horizontal = 24.dp, vertical = 12.dp),
+                            ) {
+                                Text("提取到个人资料", color = Color(0xFFB5C7E0), fontSize = 14.sp)
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Floating toast pill at bottom
+            AnimatedVisibility(
+                visible = toastText != null,
+                enter = fadeIn(),
+                exit = fadeOut(),
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .navigationBarsPadding()
+                    .padding(bottom = 36.dp),
+            ) {
+                toastText?.let { msg ->
+                    Surface(
+                        color = Color(0xFF2B2C30).copy(alpha = 0.94f),
+                        shape = RoundedCornerShape(999.dp),
+                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.1f)),
+                    ) {
+                        Text(
+                            msg,
+                            color = Color.White,
+                            fontSize = 13.sp,
+                            modifier = Modifier.padding(horizontal = 18.dp, vertical = 9.dp),
+                        )
+                    }
+                }
+            }
         }
     }
 }
@@ -323,13 +651,21 @@ internal fun AttachmentPreviewDialog(
 ) {
     val context = LocalContext.current
     val attachmentStore = remember(store, context) { store ?: AttachmentStore(context) }
-    val bitmap by produceState<Bitmap?>(initialValue = null, asset.id) {
-        if(asset.isImage) value = withContext(Dispatchers.IO) {
-            runCatching { decodeAttachmentBitmap(attachmentStore.originalFile(asset).absolutePath, 1800) }.getOrNull()
+    if (asset.isImage) {
+        val imagePath = remember(asset.id) {
+            runCatching { attachmentStore.originalFile(asset).absolutePath }.getOrDefault("")
         }
+        ImmersiveImageViewerDialog(
+            imagePath = imagePath,
+            displayName = asset.name,
+            mimeType = asset.mime,
+            onDismiss = onDismiss,
+            onExtract = onExtract,
+        )
+        return
     }
     val preview by produceState(initialValue = "", asset.id) {
-        if(!asset.isImage) value = withContext(Dispatchers.IO) {
+        value = withContext(Dispatchers.IO) {
             runCatching { attachmentStore.previewText(asset) }.getOrElse { "原文读取失败：${it.message ?: "未知错误"}" }
         }
     }
@@ -342,18 +678,10 @@ internal fun AttachmentPreviewDialog(
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 Text("${asset.kind.label} · ${asset.size} 字节", style = MaterialTheme.typography.bodySmall, color = TodayPalette.Muted)
-                if(asset.isImage) {
-                    bitmap?.let {
-                        Image(bitmap = it.asImageBitmap(), contentDescription = "原始图片 ${asset.name}",
-                            modifier = Modifier.fillMaxWidth().heightIn(max = 430.dp), contentScale = ContentScale.Fit)
-                        Text(asset.detail, style = MaterialTheme.typography.bodySmall, color = TodayPalette.Muted)
-                    } ?: Text("正在读取图片；若持续无法显示，请重新选择该图片。", style = MaterialTheme.typography.bodySmall)
-                } else {
-                    Text("以下为保存在手机上的提取文本，页码、行号或段落用于核对模型回答；不代表已上传全文。",
-                        style = MaterialTheme.typography.bodySmall, color = TodayPalette.Muted)
-                    SelectionContainer {
-                        Text(preview.ifBlank { "正在读取提取文本…" }, style = MaterialTheme.typography.bodySmall)
-                    }
+                Text("以下为保存在手机上的提取文本，页码、行号或段落用于核对模型回答；不代表已上传全文。",
+                    style = MaterialTheme.typography.bodySmall, color = TodayPalette.Muted)
+                SelectionContainer {
+                    Text(preview.ifBlank { "正在读取提取文本…" }, style = MaterialTheme.typography.bodySmall)
                 }
             }
         },

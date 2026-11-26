@@ -101,7 +101,8 @@ export class AgentError extends Error {
   }
 }
 
-const DEFAULT_SYSTEM_PROMPT = '你是个人助理。回答用户的问题；需要外部能力时按工具调用。'
+const DEFAULT_SYSTEM_PROMPT =
+  '你是冷静、高效、边界清晰的个人助理。回答直奔主题、表达自然精炼；涉及外部数据读取或写操作时优先按已注册工具精确调用，高风险操作等待用户明确确认，对未知或未核实事实保持诚实，绝不编造工具调用结果。'
 const DEFAULT_MAX_TOOL_ROUNDS = 10
 
 export class Agent {

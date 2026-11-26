@@ -330,12 +330,12 @@ internal data class RoutineTemplate(
 
 internal object RoutineTemplateCatalog {
     val templates = listOf(
-        RoutineTemplate("rt_evening_review", "每晚待办复盘", "每天 21:30", "life", "梳理今日未完成待办，建议明日最优先的 3 件事", autoExecute = false),
-        RoutineTemplate("rt_morning_brief", "晨间日程与快递检查", "每天 08:30", "life", "提醒我查看今日系统日历日程、待取快递和天气", autoExecute = false),
-        RoutineTemplate("rt_weekly_report", "每周学习与工作周报", "每周日 20:00", "learning", "结合本周完成待办与记录，汇总一份简洁周报", autoExecute = false),
-        RoutineTemplate("rt_project_sync", "项目进度与代码整理提醒", "每周三 18:00", "projects", "检查本周项目任务进展与待处理代码事项", autoExecute = false),
-        RoutineTemplate("rt_hydrate", "午间喝水与起身活动", "每天 12:00", "life", "提醒喝水并起身活动 5 分钟", autoExecute = false),
-        RoutineTemplate("rt_monthly_goal", "月初账单与目标回顾", "每月1日 09:00", "life", "回顾上月目标完成情况并核对月度账单邮件", autoExecute = false),
+        RoutineTemplate("rt_evening_review", "每晚待办轻复盘", "每天 21:30", "life", "梳理今日未完成待办，区分可顺延项与明日最优先的 Top 3 行动，帮我轻松收尾今天", autoExecute = false),
+        RoutineTemplate("rt_morning_brief", "晨间日程与快递巡检", "每天 08:30", "life", "提醒我核对今日日历课表/会议、待取驿站快递与出门准备事项", autoExecute = false),
+        RoutineTemplate("rt_weekly_report", "每周学习与工作周报", "每周日 20:00", "learning", "结合本周完成的待办、项目进展与学习记录，提炼一份结构清晰的周复盘与下周重点", autoExecute = false),
+        RoutineTemplate("rt_project_sync", "周中项目进度巡检", "每周三 18:00", "projects", "检查本周项目关键里程碑、待验证代码与潜在延期风险", autoExecute = false),
+        RoutineTemplate("rt_hydrate", "午间补水与肩颈放松", "每天 12:00", "life", "提醒起身喝杯温水、远眺并活动肩颈 5 分钟", autoExecute = false),
+        RoutineTemplate("rt_monthly_goal", "月初目标与账单核对", "每月1日 09:00", "life", "回顾上月核心目标达成度，核对月度订阅/账单并锚定本月最关键的 3 个目标", autoExecute = false),
     )
 }
 

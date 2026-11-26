@@ -146,7 +146,10 @@ internal fun HealthHubScreen(
                             val notesSummary = notes.take(5).joinToString("\n") { n ->
                                 "- ${n.date} ${if (n.weightKg.isNotBlank()) "体重 ${n.weightKg}kg " else ""}${n.mood} ${n.note}"
                             }
-                            onAskAiWeeklyReport("请根据我最近的健康数据生成一份简明的周健康简报与可执行改善建议：\n$daysSummary" + if (notesSummary.isNotBlank()) "\n手工健康笔记：\n$notesSummary" else "")
+                            onAskAiWeeklyReport(
+                                "请结合我最近的运动睡眠指标与手工记录，生成一份结构简明的「近期健康趋势简报」（按 1. 步数与作息趋势观察 2. 身体状态关联解读 3. 本周 3 条低门槛改善微习惯 输出，仅基于真实数据，不做医疗诊断）：\n$daysSummary" +
+                                    if (notesSummary.isNotBlank()) "\n手工健康笔记：\n$notesSummary" else "",
+                            )
                         },
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
                     ) { Text("生成 AI 健康周报", style = MaterialTheme.typography.labelMedium) }

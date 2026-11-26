@@ -75,7 +75,6 @@ internal fun LocalApp(
     var healthHub by rememberSaveable { mutableStateOf(false) }
     var agentProfileHub by rememberSaveable { mutableStateOf(false) }
     var accessibilityHub by rememberSaveable { mutableStateOf(false) }
-    var chatGallery by rememberSaveable { mutableStateOf(false) }
     var todayMenu by remember { mutableStateOf(false) }
     var widgetManager by rememberSaveable { mutableStateOf(false) }
     var routineTemplates by rememberSaveable { mutableStateOf(false) }
@@ -88,7 +87,7 @@ internal fun LocalApp(
     var briefingVersion by remember { mutableIntStateOf(0) }
     var taskMenu by remember { mutableStateOf(false) }
     var workTab by rememberSaveable { mutableIntStateOf(0) }
-    val anySubScreen = connectorsHub || skillsHub || mcpHub || healthHub || agentProfileHub || accessibilityHub || chatGallery
+    val anySubScreen = connectorsHub || skillsHub || mcpHub || healthHub || agentProfileHub || accessibilityHub
     fun clearSubScreens() {
         settingsHome = false
         connectorsHub = false
@@ -97,7 +96,6 @@ internal fun LocalApp(
         healthHub = false
         agentProfileHub = false
         accessibilityHub = false
-        chatGallery = false
     }
     LaunchedEffect(navTarget) {
         if (navTarget != null) {
@@ -343,7 +341,6 @@ internal fun LocalApp(
                         onSearch = if(!settingsHome) ({ searching = true }) else null,
                         agentName = m.agentProfile.name,
                         avatarStyle = m.agentProfile.avatarStyle,
-                        onGallery = if(!settingsHome && m.tab == 0) ({ m.refreshAssistantFiles(); chatGallery = true }) else null,
                         onOpenAgentProfile = if(!settingsHome) ({ clearSubScreens(); agentProfileHub = true }) else null,
                     )
                 }
@@ -484,16 +481,6 @@ internal fun LocalApp(
                         m.send()
                     },
                     onBack = { accessibilityHub = false },
-                ) else if(chatGallery) ChatGalleryScreen(
-                    events = chatEvents,
-                    assistantFiles = m.assistantFiles,
-                    onOpenAttachment = { viewingAttachment = it },
-                    onOpenAssistantFile = { rec ->
-                        if (!AssistantFilesManager.openWithSystemApp(context, rec)) {
-                            m.error = "手机上没有可打开「${rec.name}」的应用"
-                        }
-                    },
-                    onBack = { chatGallery = false },
                 ) else if(settingsHome) SettingsHome(
                     m = m,
                     back = { settingsHome = false },
@@ -506,7 +493,6 @@ internal fun LocalApp(
                     openSkills = { skillsHub = true },
                     openMcp = { mcpHub = true },
                     openHealthHub = { m.refreshConnectors(); healthHub = true },
-                    openGallery = { m.refreshAssistantFiles(); chatGallery = true },
                     openAccessibility = { accessibilityHub = true },
                 ) else when(m.tab) {
                     4 -> DiaryPage(m.store) { m.error = it }
@@ -562,14 +548,21 @@ internal fun LocalApp(
             onDismissRequest = { searching = false },
             properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
         ) {
-            Box(Modifier.fillMaxSize().background(TodayPalette.pageBrush).systemBarsPadding().imePadding()) {
-                TodaySearchPage(m, { searching = false }, onFile = { name ->
-                    val move = { searching = false; settingsHome = false; m.tab = 3; m.openFile(name) }
-                    if(m.dirty) { searching = false; discard = move } else move()
-                }, onMessage = { index ->
-                    val move = { searching = false; settingsHome = false; m.tab = 0; jumpMessage = index }
-                    if(m.dirty) { searching = false; discard = move } else move()
-                })
+            Box(Modifier.fillMaxSize().background(Color(0xFFF6F7F9)).systemBarsPadding().imePadding()) {
+                TodaySearchPage(
+                    m = m,
+                    onClose = { searching = false },
+                    onFile = { name ->
+                        val move = { searching = false; settingsHome = false; m.tab = 3; m.openFile(name) }
+                        if(m.dirty) { searching = false; discard = move } else move()
+                    },
+                    onMessage = { index ->
+                        val move = { searching = false; settingsHome = false; m.tab = 0; jumpMessage = index }
+                        if(m.dirty) { searching = false; discard = move } else move()
+                    },
+                    onOpenAttachment = { asset -> viewingAttachment = asset },
+                    onPreviewHtml = { html -> previewHtml = html },
+                )
             }
         }
         if(briefingEditor) BriefingPreferencesSheet(onDismiss = { briefingEditor = false }, onSaved = { briefingVersion++; m.syncReminders() })
