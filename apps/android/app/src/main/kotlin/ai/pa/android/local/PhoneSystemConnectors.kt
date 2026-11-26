@@ -160,6 +160,8 @@ internal data class ExpressItem(
     val pickupCode: String = "",
     val summary: String,
     val timestampMillis: Long,
+    val key: String = "",
+    val pickedUp: Boolean = false,
 )
 
 internal data class TaobaoExpressSnapshot(
@@ -1210,16 +1212,21 @@ internal object TaobaoExpressConnector {
     private const val PINDUODUO_PKG = "com.xunmeng.pinduoduo"
     private const val JD_PKG = "com.jingdong.app.mall"
     private const val CAINIAO_PKG = "com.cainiao.wireless"
-    private val EXPRESS_PACKAGES = setOf(
-        TAOBAO_PKG,
-        PINDUODUO_PKG,
-        JD_PKG,
-        CAINIAO_PKG,
-        "com.sf.activity",
-        "com.kuaidi100.android",
+    // Concrete shipment/delivery events only (intentionally excludes bare "发货" or bare courier names used in product ads like "48小时发货" / "顺丰包邮").
+    private val STRICT_LOGISTICS_EVENT = Regex(
+        "取件码|提货码|取货码|取件号|待取件|待收货|已到站|已到达|已存入|快递柜|外卖柜|驿站领取|请凭|前往.{0,12}领取|正在派送|派件中|派送中|快递员正在|已签收|本人签收|代签收|已发货|卖家已发货|商家已发货|已为您发货|已发出|已揽收|正在揽收|揽收成功|运单号|快递单号|物流更新|物流动态|物流提醒|订单发货|包裹已|快递已|快件已|您的快递|您的包裹|已入库|分拣中心|转运中心",
+        RegexOption.IGNORE_CASE,
     )
-    private val LOGISTICS_SIGNAL = Regex("取件码|提货码|取件号|菜鸟|驿站|丰巢|快递|包裹|派件|派送|已发货|发货|已签收|签收|运单|物流|揽收|已到达|已存入|快递柜|顺丰|中通|圆通|韵达|申通|极兔|邮政|EMS|兔喜|妈妈驿站|待收货|待取件", RegexOption.IGNORE_CASE)
-    private val PROMO_SPAM = Regex("红包|现金|提现|百亿补贴|砍一刀|免费领|大促|优惠券|满减|秒杀|立减|抽奖|签到领|直播间|抢购|金币|果园|多多牧场")
+    // Hard evidence of a physical parcel receipt that overrides incidental words.
+    private val HARD_PARCEL_RECEIPT = Regex(
+        "取件码|提货码|取货码|取件号|已到站|已存入|快递柜|外卖柜|正在派送|派件中|派送中|已签收|运单号|快递单号|卖家已发货|商家已发货|已为您发货|已揽收|正在揽收",
+        RegexOption.IGNORE_CASE,
+    )
+    // E-commerce product recommendations, shipping-promise ad copy, and marketing spam.
+    private val PROMO_OR_AD = Regex(
+        "红包|现金|提现|百亿补贴|砍一刀|免费领|大促|优惠券|寄件券|领券|满减|秒杀|立减|抽奖|签到领|直播间|抢购|金币|果园|多多牧场|\\d+\\s*(?:小时|天)内?发货|极速发货|闪电发货|现货速发|包邮|退货包运费|运费险|7天无理由|折起|直降|降价|低至|券后|到手价|预售|爆款|热卖|热销|好物|种草|猜你喜欢|为你推荐|精选推荐|每日推荐|限时特惠|下单立减|加购|进店|同款|买一送一|[¥￥]\\s*\\d+",
+        RegexOption.IGNORE_CASE,
+    )
 
     fun isInstalled(context: Context, pkg: String): Boolean =
         runCatching { context.packageManager.getPackageInfo(pkg, 0); true }.getOrDefault(false)
@@ -1250,16 +1257,18 @@ internal object TaobaoExpressConnector {
         return runCatching { context.startActivity(launch); true }.getOrDefault(false)
     }
 
+    private fun isRealLogisticsText(text: String): Boolean {
+        val hasPickup = extractPickupCode(text).isNotBlank()
+        val hasHardReceipt = hasPickup || HARD_PARCEL_RECEIPT.containsMatchIn(text)
+        // Reject product ads / shipping promises ("48小时发货", "顺丰包邮", "猜你喜欢", "¥299", "领券") unless there is undeniable parcel receipt evidence.
+        if (PROMO_OR_AD.containsMatchIn(text) && !hasHardReceipt) return false
+        return hasHardReceipt || STRICT_LOGISTICS_EVENT.containsMatchIn(text)
+    }
+
     fun isExpressNotification(pkg: String, title: String, text: String): Boolean {
         val combined = "$title $text"
-        val hasLogistics = LOGISTICS_SIGNAL.containsMatchIn(combined)
-        // Strictly reject e-commerce marketing/cash-red-packet spam (especially from Pinduoduo/Taobao/JD).
-        if (!hasLogistics && PROMO_SPAM.containsMatchIn(combined)) return false
-        if (pkg in setOf(TAOBAO_PKG, PINDUODUO_PKG, JD_PKG)) {
-            return hasLogistics
-        }
-        if (pkg in EXPRESS_PACKAGES) return true
-        return hasLogistics
+        // Even dedicated courier apps (e.g. Cainiao) push coupon/promo ads; require real logistics evidence everywhere.
+        return isRealLogisticsText(combined)
     }
 
     fun readSnapshot(context: Context, settings: ConnectorSettings, enabled: Boolean): TaobaoExpressSnapshot {
@@ -1282,7 +1291,8 @@ internal object TaobaoExpressConnector {
         }
         val notifs = if (hasNotif) settings.loadCapturedNotifications() else emptyList()
         val sms = if (hasSms) SmsConnector.readRecentInboxPublic(context, limit = 60) else emptyList()
-        val items = extractExpressUpdates(notifs, sms)
+        val pickedKeys = settings.loadPickedExpressKeys()
+        val items = extractExpressUpdates(notifs, sms, pickedKeys)
         return TaobaoExpressSnapshot(
             enabled = true,
             taobaoInstalled = tbInstalled,
@@ -1299,6 +1309,7 @@ internal object TaobaoExpressConnector {
     internal fun extractExpressUpdates(
         notifications: List<CapturedNotification>,
         smsMessages: List<SmsItem>,
+        pickedKeys: Set<String> = emptySet(),
     ): List<ExpressItem> {
         val out = mutableListOf<ExpressItem>()
         for (n in notifications) {
@@ -1311,38 +1322,43 @@ internal object TaobaoExpressConnector {
                 CAINIAO_PKG -> "菜鸟通知"
                 else -> "${n.appName}通知"
             }
-            out += buildItem(source, combined, n.timestampMillis)
+            out += buildItem(source, combined, n.timestampMillis, pickedKeys)
         }
         for (m in smsMessages) {
             val combined = "${m.sender} ${m.body}"
-            if (!LOGISTICS_SIGNAL.containsMatchIn(combined)) continue
+            if (!isRealLogisticsText(combined)) continue
             if (Regex("验证码|动态码|登录密码").containsMatchIn(m.body) && !Regex("取件|快递|包裹|驿站|丰巢|菜鸟").containsMatchIn(m.body)) continue
-            out += buildItem("快递短信", m.body, m.timestampMillis)
+            out += buildItem("快递短信", m.body, m.timestampMillis, pickedKeys)
         }
         return out
             .sortedByDescending { it.timestampMillis }
-            .distinctBy { if (it.pickupCode.isNotBlank()) "code:${it.pickupCode}" else "${it.source}:${it.summary.take(36)}" }
+            .distinctBy { it.key }
             .take(25)
     }
 
-    private fun buildItem(source: String, rawText: String, ts: Long): ExpressItem {
+    private fun buildItem(source: String, rawText: String, ts: Long, pickedKeys: Set<String>): ExpressItem {
         val text = rawText.replace(Regex("\\s+"), " ").trim()
         val pickupCode = extractPickupCode(text)
         val courier = detectCourier(text)
         val status = when {
-            pickupCode.isNotBlank() || Regex("待取件|已到站|已存入|请凭|前往.*领取|驿站领取|快递柜").containsMatchIn(text) -> "待取件"
+            pickupCode.isNotBlank() || Regex("待取件|已到站|已存入|请凭|前往.*领取|驿站领取|快递柜|外卖柜").containsMatchIn(text) -> "待取件"
             Regex("正在派送|派件中|派送中|快递员").containsMatchIn(text) -> "派件中"
             Regex("已签收|本人签收|代签收").containsMatchIn(text) -> "已签收"
-            Regex("已发货|卖家已发货|揽收|已发出").containsMatchIn(text) -> "已发货"
+            Regex("已发货|卖家已发货|商家已发货|揽收|已发出").containsMatchIn(text) -> "已发货"
             else -> "物流更新"
         }
+        val summary = text.take(140)
+        val key = if (pickupCode.isNotBlank()) "code:$pickupCode" else "$source:${summary.take(36)}"
+        val picked = status == "已签收" || key in pickedKeys
         return ExpressItem(
             source = source,
             courier = courier,
             status = status,
             pickupCode = pickupCode,
-            summary = text.take(140),
+            summary = summary,
             timestampMillis = ts,
+            key = key,
+            pickedUp = picked,
         )
     }
 

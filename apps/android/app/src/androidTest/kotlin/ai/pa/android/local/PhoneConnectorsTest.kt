@@ -118,16 +118,20 @@ class PhoneConnectorsTest : InstrumentationTestCase() {
         assertEquals(1, train.size)
         assertTrue(train[0].body.contains("G123"))
 
-        // 2b. Taobao / Pinduoduo / Express structured logistics + promo spam filtering
+        // 2b. Taobao / Pinduoduo / Express structured logistics + promo/ad recommendation filtering
         val expressNotifs = listOf(
             CapturedNotification("com.taobao.taobao", "淘宝", "物流更新", "您购买的降噪耳机已发货，顺丰速运运单号 SF123456", 3000L),
             CapturedNotification("com.xunmeng.pinduoduo", "拼多多", "订单发货", "您购买的鼠标垫卖家已发货，圆通快递正在揽收", 2900L),
             CapturedNotification("com.xunmeng.pinduoduo", "拼多多", "现金打款", "恭喜您获得 100 元现金红包，快来提现领福利！", 2800L),
+            CapturedNotification("com.taobao.taobao", "淘宝", "跪姿骑马椅", "人体工学跪姿骑马椅 48小时发货 顺丰包邮 ¥299", 2750L),
+            CapturedNotification("com.taobao.taobao", "淘宝", "猜你喜欢", "冬季保暖拖鞋 24小时内发货 退货包运费", 2700L),
+            CapturedNotification("com.cainiao.wireless", "菜鸟", "寄件福利", "送您一张5元寄件优惠券，满减立省，立即抢购！", 2650L),
             CapturedNotification("com.tencent.mm", "微信", "朋友", "晚上一起吃饭吗", 2500L),
         )
         val expressSms = listOf(
             SmsItem("1069001", "【菜鸟驿站】您的包裹已到站，请凭取件码 8-2-1043 领取。", 4000L),
             SmsItem("1069002", "【丰巢】您的快递已存入丰巢柜，取件码 482910。", 3500L),
+            SmsItem("1069003", "【顺丰速运】寄件立减10元优惠券已到账，点击领取！", 3300L),
             SmsItem("10086", "您的登录验证码为 998877，请勿泄露。", 3200L),
         )
         val expressItems = TaobaoExpressConnector.extractExpressUpdates(expressNotifs, expressSms)
@@ -143,6 +147,16 @@ class PhoneConnectorsTest : InstrumentationTestCase() {
         assertEquals("拼多多通知", expressItems[3].source)
         assertEquals("圆通", expressItems[3].courier)
         assertTrue(expressItems.none { it.summary.contains("现金红包") })
+        assertTrue(expressItems.none { it.summary.contains("跪姿骑马椅") })
+        assertTrue(expressItems.none { it.summary.contains("猜你喜欢") })
+        assertTrue(expressItems.none { it.summary.contains("寄件优惠券") })
+        assertTrue(expressItems.none { it.summary.contains("立减10元") })
+        // Marking a parcel as picked up via todo-style toggle updates pickedUp flag cleanly.
+        assertEquals("code:8-2-1043", expressItems[0].key)
+        assertFalse(expressItems[0].pickedUp)
+        val pickedItems = TaobaoExpressConnector.extractExpressUpdates(expressNotifs, expressSms, setOf("code:8-2-1043"))
+        assertTrue(pickedItems[0].pickedUp)
+        assertFalse(pickedItems[1].pickedUp)
 
         // 2c. NetEase Mail host mapping, RFC 2047 UTF-8/GBK decoding & IMAP FETCH parser
         assertEquals("imap.163.com", NeteaseMailConnector.resolveImapHost("test@163.com"))

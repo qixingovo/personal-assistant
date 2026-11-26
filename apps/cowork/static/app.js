@@ -568,6 +568,19 @@
         metaEl.className = 'phone-file-meta';
         metaEl.textContent = `${fmtSize(f.size)} · ${shortTime(f.createdAt)}`;
         info.append(nameEl, metaEl);
+        const wxBtn = document.createElement('button');
+        wxBtn.type = 'button';
+        wxBtn.className = 'btn ghost sm';
+        wxBtn.textContent = '发微信';
+        wxBtn.title = '直接作为微信文件发给 ClawBot';
+        wxBtn.addEventListener('click', async () => {
+          wxBtn.disabled = true;
+          try {
+            await api('/api/weixin/send-file', { method: 'POST', body: { file_id: f.id } });
+            toast(`已发送到微信：${f.name}`);
+          } catch (e) { toast(e.message || '发送微信失败'); }
+          finally { wxBtn.disabled = false; }
+        });
         const del = document.createElement('button');
         del.type = 'button';
         del.className = 'btn ghost sm';
@@ -580,7 +593,7 @@
             await loadPhoneFiles();
           } catch (e) { toast(e.message); }
         });
-        row.append(info, del);
+        row.append(info, wxBtn, del);
         list.appendChild(row);
       });
     } catch {}

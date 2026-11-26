@@ -418,6 +418,18 @@ internal class LocalViewModel @JvmOverloads constructor(app: Application, val ru
         }
     }
 
+    fun toggleExpressPicked(key: String, picked: Boolean) {
+        val currentTb = connectorsSnapshot.taobao
+        connectorsSnapshot = connectorsSnapshot.copy(
+            taobao = currentTb.copy(
+                items = currentTb.items.map { if (it.key == key) it.copy(pickedUp = picked) else it },
+            ),
+        )
+        viewModelScope.launch(Dispatchers.IO) {
+            runtime.connectors.settings.setExpressPicked(key, picked)
+        }
+    }
+
     fun connectNeteaseMail(email: String, authCode: String, onDone: (Boolean) -> Unit = {}) {
         if (neteaseMailBusy) return
         viewModelScope.launch {

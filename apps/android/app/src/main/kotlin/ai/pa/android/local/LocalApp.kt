@@ -832,6 +832,15 @@ private fun Today(
                     )
                 }
             }
+            if (m.connectorsSnapshot.taobao.enabled && m.connectorsSnapshot.taobao.items.isNotEmpty()) {
+                item(key = "today_express") {
+                    TodayExpressCard(
+                        items = m.connectorsSnapshot.taobao.items,
+                        onTogglePicked = m::toggleExpressPicked,
+                        onOpenConnectors = onOpenConnectors,
+                    )
+                }
+            }
             if (!reminderSummary.systemStatus.notificationsEnabled && reminderSummary.blockedCount > 0) {
                 item(key = "notif_warning") {
                     Surface(

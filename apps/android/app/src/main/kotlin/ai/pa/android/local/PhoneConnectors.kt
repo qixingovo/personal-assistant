@@ -215,7 +215,23 @@ internal class ConnectorSettings(context: Context) {
     }
 
     fun setTaobao(enabled: Boolean) {
-        prefs.edit().putBoolean(KEY_TAOBAO_ENABLED, enabled).apply()
+        prefs.edit().apply {
+            putBoolean(KEY_TAOBAO_ENABLED, enabled)
+            if (!enabled) remove(KEY_PICKED_EXPRESS_JSON)
+        }.apply()
+    }
+
+    fun loadPickedExpressKeys(): Set<String> {
+        val raw = prefs.getString(KEY_PICKED_EXPRESS_JSON, null) ?: return emptySet()
+        return runCatching { json.decodeFromString<List<String>>(raw).toSet() }.getOrDefault(emptySet())
+    }
+
+    fun setExpressPicked(key: String, picked: Boolean) {
+        if (key.isBlank()) return
+        val cur = loadPickedExpressKeys().toMutableList()
+        cur.remove(key)
+        if (picked) cur.add(key)
+        prefs.edit().putString(KEY_PICKED_EXPRESS_JSON, json.encodeToString(cur.takeLast(100))).apply()
     }
 
     fun saveNeteaseMailSync(email: String, sync: NeteaseMailConnector.SyncResult) {
@@ -339,6 +355,7 @@ internal class ConnectorSettings(context: Context) {
         private const val KEY_NOTIFS_BUFFER_JSON = "notifications_buffer_json"
         private const val KEY_SMS_ENABLED = "sms_enabled"
         private const val KEY_TAOBAO_ENABLED = "taobao_enabled"
+        private const val KEY_PICKED_EXPRESS_JSON = "picked_express_keys_json"
         private const val KEY_NETEASE_MAIL_ENABLED = "netease_mail_enabled"
         private const val KEY_NETEASE_MAIL_EMAIL = "netease_mail_email"
         private const val KEY_NETEASE_MAIL_TOTAL = "netease_mail_total"
@@ -1526,12 +1543,15 @@ internal class PhoneConnectorsManager(private val context: Context) {
             if (!tb.hasNotificationPermission && !tb.hasSmsPermission) {
                 parts += "【淘宝 / 拼多多 / 快递】已开启连接，但尚未授予「通知使用权」或「短信读取权限」（请在「设置 → 连接应用」授予至少一项即可自动查快递与取件码）。"
             } else {
-                val lines = tb.items.take(15).joinToString("\n") { item ->
+                val active = tb.items.filter { !it.pickedUp }
+                val done = tb.items.filter { it.pickedUp }
+                val activeLines = active.take(15).joinToString("\n") { item ->
                     val codeTag = if (item.pickupCode.isNotBlank()) "【取件码：${item.pickupCode}】" else ""
                     "- [${SmsConnector.formatTime(item.timestampMillis)}] [${item.status}] ${item.courier} $codeTag ${item.summary}（${item.source}）"
                 }
-                parts += "【淘宝 / 拼多多 / 快递物流聚合（共 ${tb.items.size} 条，仅本机只读）】\n" +
-                    (lines.ifBlank { "近期暂未捕获到淘宝/拼多多/菜鸟通知或快递短信（可确认手机短信或推送权限是否开启）。" })
+                val doneNote = if (done.isNotEmpty()) "\n（另有 ${done.size} 个用户已勾选「已取件/已签收」的历史包裹）" else ""
+                parts += "【淘宝 / 拼多多 / 快递物流聚合（未取/在途 ${active.size} 条，仅本机只读）】\n" +
+                    (activeLines.ifBlank { "当前没有待取或在途快递。" }) + doneNote
             }
         }
         if (wantsNeteaseMail) {

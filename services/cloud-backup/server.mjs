@@ -413,6 +413,16 @@ const weixinManager = createWeixinManager({
       return rec;
     });
   },
+  listAssistantFiles: (userId) => loadWorkbenchFilesIndex(userId),
+  readAssistantFileById: (userId, fileId) => {
+    const list = loadWorkbenchFilesIndex(userId);
+    const meta = list.find((f) => f.id === fileId);
+    if (!meta) return null;
+    const { files } = userWorkbenchDir(userId);
+    const binPath = path.join(files, `${fileId}.bin`);
+    if (!fs.existsSync(binPath)) return null;
+    return { meta, buf: fs.readFileSync(binPath) };
+  },
   countAssistantFiles: (userId) => loadWorkbenchFilesIndex(userId).length,
 });
 
@@ -960,6 +970,31 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 200, out);
       } catch (err) {
         return sendJson(res, 400, { error: 'WEIXIN_SEND_FAILED', message: String(err?.message || err) });
+      }
+    }
+    if (method === 'POST' && pathname === '/v1/weixin/send-file') {
+      let body;
+      try { body = await readJsonBody(req, 16 * 1024); } catch {
+        return sendJson(res, 400, { error: 'INVALID_JSON', message: '请求体格式错误' });
+      }
+      const fileId = String(body?.fileId || body?.file_id || '').trim();
+      const caption = String(body?.caption || '').trim().slice(0, 400);
+      if (!fileId) return sendJson(res, 400, { error: 'MISSING_FILE_ID', message: '缺少文件编号' });
+      const found = await withLock(async () => {
+        const list = loadWorkbenchFilesIndex(principal.userId);
+        const meta = list.find((f) => f.id === fileId);
+        if (!meta) return null;
+        const { files } = userWorkbenchDir(principal.userId);
+        const binPath = path.join(files, `${fileId}.bin`);
+        if (!fs.existsSync(binPath)) return null;
+        return { meta, buf: fs.readFileSync(binPath) };
+      });
+      if (!found) return sendJson(res, 404, { error: 'NOT_FOUND', message: '文件不存在或已过期' });
+      try {
+        const out = await weixinManager.sendManualFile(principal.userId, found.meta.name, found.buf, caption || `来自电脑端的文件：${found.meta.name}`);
+        return sendJson(res, 200, out);
+      } catch (err) {
+        return sendJson(res, 400, { error: 'WEIXIN_SEND_FILE_FAILED', message: String(err?.message || err) });
       }
     }
     if (method === 'POST' && pathname === '/v1/weixin/disconnect') {

@@ -1103,6 +1103,29 @@ def make_app(service=None, lan=False, token=None):
     def weixin_disconnect(request: Request):
         return _weixin_proxy(svc(request), 'POST', '/weixin/disconnect', {})
 
+    @app.post('/api/weixin/send-file')
+    async def weixin_send_file(request: Request):
+        import mimetypes
+        body = await request.json()
+        service = svc(request)
+        file_id = str((body or {}).get('file_id') or '').strip()
+        caption = str((body or {}).get('caption') or '').strip()
+        if not file_id:
+            task_id = str((body or {}).get('task_id') or '').strip()
+            rel_path = str((body or {}).get('path') or '').strip()
+            if not task_id or not rel_path:
+                raise HTTPException(400, '缺少文件编号或任务文件路径')
+            target = service.file_path(task_id, rel_path)
+            if not target.is_file():
+                raise HTTPException(404, '目标文件不存在')
+            raw = target.read_bytes()
+            mime = mimetypes.guess_type(target.name)[0] or 'application/octet-stream'
+            uploaded = _upload_bytes_to_phone(service, target.name, raw, mime, note=f'发往微信（任务 {task_id}）')
+            file_id = str((uploaded.get('file') or {}).get('id') or '')
+            if not caption:
+                caption = f'电脑任务产物：{target.name}'
+        return _weixin_proxy(service, 'POST', '/weixin/send-file', {'fileId': file_id, 'caption': caption})
+
     app.mount('/static', StaticFiles(directory=APP_ROOT / 'static', check_dir=False), name='static')
     return app
 

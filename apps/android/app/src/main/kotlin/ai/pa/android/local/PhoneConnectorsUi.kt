@@ -32,6 +32,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -685,17 +686,18 @@ internal fun ConnectorsHubScreen(
 
         // 9. 淘宝 / 拼多多 / 快递
         val tb = snap.taobao
-        val tbPending = tb.items.filter { it.status == "待取件" }
+        val tbPending = tb.items.filter { !it.pickedUp && it.status == "待取件" }
+        val tbActive = tb.items.filter { !it.pickedUp }
         val tbNeedsPerm = tb.enabled && !tb.hasNotificationPermission && !tb.hasSmsPermission
         ConnectorRowCard(
             id = "taobao",
             title = "淘宝 / 拼多多 / 快递",
             subtitle = when {
-                !tb.enabled -> "聚合淘宝、拼多多、京东与菜鸟物流，自动提取取件码"
+                !tb.enabled -> "聚合淘宝、拼多多、京东与菜鸟物流，支持待办式勾选已取"
                 tbNeedsPerm -> "待授权 · 授予通知使用权或短信权限即可查快递"
                 tbPending.isNotEmpty() -> "待取件 ${tbPending.size} 个 · 最新 ${tbPending.first().pickupCode.ifBlank { tbPending.first().courier }}"
-                tb.items.isNotEmpty() -> "已追踪 ${tb.items.size} 条物流动态"
-                else -> "已连接 · 自动汇总电商发货与快递取件码（过滤广告）"
+                tbActive.isNotEmpty() -> "在途快递 ${tbActive.size} 条"
+                else -> "已连接 · 自动汇总快递并在今日页待办式展示（已过滤广告）"
             },
             subtitleWarning = tbNeedsPerm,
             iconKind = ConnectorIconKind.TAOBAO,
@@ -1151,17 +1153,15 @@ internal fun TodayConnectorsCard(
     val cal = snapshot.calendar
     val usage = snapshot.usage
     val loc = snapshot.location
-    val tb = snapshot.taobao
     val mail = snapshot.neteaseMail
     val mi = snapshot.xiaomiHealth
-    val pendingPackages = if (tb.enabled) tb.items.filter { it.status == "待取件" } else emptyList()
     val hasUnreadMail = mail.enabled && mail.configured && mail.unreadCount > 0
     val hasCalEvents = cal.enabled && cal.hasReadPermission && cal.todayEvents.isNotEmpty()
     val hasConflicts = cal.enabled && cal.conflicts.isNotEmpty()
     val hasUsage = usage.enabled && usage.hasPermission && usage.totalMinutes > 0
     val hasLoc = loc.enabled && loc.hasPermission && loc.placeLabel.isNotBlank()
     val hasHealth = mi.enabled && mi.metrics != null
-    if (!hasCalEvents && !hasConflicts && !hasUsage && !hasLoc && pendingPackages.isEmpty() && !hasUnreadMail && !hasHealth) return
+    if (!hasCalEvents && !hasConflicts && !hasUsage && !hasLoc && !hasUnreadMail && !hasHealth) return
 
     Surface(
         color = TodayPalette.CardPure,
@@ -1190,18 +1190,6 @@ internal fun TodayConnectorsCard(
                     Text("⚠ ${c.reason}", style = MaterialTheme.typography.labelSmall, color = TodayPalette.Warning.text)
                 }
             }
-            if (pendingPackages.isNotEmpty()) {
-                pendingPackages.take(2).forEach { pkg ->
-                    val code = if (pkg.pickupCode.isNotBlank()) " 取件码 ${pkg.pickupCode}" else ""
-                    Text(
-                        "📦 待取件 · ${pkg.courier}$code",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = TodayPalette.Primary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-            }
             val pills = buildList {
                 if (hasLoc) add(loc.placeLabel)
                 if (hasUnreadMail) add("网易邮箱未读 ${mail.unreadCount} 封")
@@ -1216,6 +1204,167 @@ internal fun TodayConnectorsCard(
             if (pills.isNotEmpty()) {
                 Text(pills.joinToString(" · "), style = MaterialTheme.typography.labelMedium, color = TodayPalette.InkSecondary)
             }
+        }
+    }
+}
+
+/** Todo-style Today-tab checklist card for Express / Parcels (supports 1-tap check-off as picked up). */
+@Composable
+internal fun TodayExpressCard(
+    items: List<ExpressItem>,
+    onTogglePicked: (String, Boolean) -> Unit,
+    onOpenConnectors: () -> Unit,
+) {
+    if (items.isEmpty()) return
+    val active = items.filter { !it.pickedUp }
+    val done = items.filter { it.pickedUp }
+    var showDone by remember { mutableStateOf(false) }
+
+    Surface(
+        color = TodayPalette.CardPure,
+        shape = RoundedCornerShape(18.dp),
+        border = BorderStroke(1.dp, TodayPalette.BorderSubtle),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(Modifier.padding(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                Text(
+                    if (active.isNotEmpty()) "待取快递（${active.size}）" else "快递清单（已全部取完）",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = TodayPalette.Primary,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Text(
+                    "管理 ›",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = TodayPalette.Muted,
+                    modifier = Modifier.clickable(onClick = onOpenConnectors),
+                )
+            }
+            if (active.isEmpty()) {
+                Text("当前没有待取或在途快递。", style = MaterialTheme.typography.bodySmall, color = TodayPalette.Muted)
+            } else {
+                active.take(8).forEach { item ->
+                    ExpressTodoRow(item = item, onToggle = { onTogglePicked(item.key, true) })
+                }
+            }
+            if (done.isNotEmpty()) {
+                HorizontalDivider(color = TodayPalette.BorderSoft)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { showDone = !showDone }
+                        .padding(vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        "已取件 / 已签收（${done.size}）",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = TodayPalette.Muted,
+                    )
+                    Text(
+                        if (showDone) "收起 ▴" else "展开 ▾",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = TodayPalette.Muted,
+                    )
+                }
+                AnimatedVisibility(visible = showDone) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        done.take(8).forEach { item ->
+                            ExpressTodoRow(item = item, onToggle = { onTogglePicked(item.key, false) })
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ExpressTodoRow(
+    item: ExpressItem,
+    onToggle: () -> Unit,
+) {
+    val checked = item.pickedUp
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onToggle)
+            .padding(vertical = 2.dp),
+        verticalAlignment = Alignment.Top,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Surface(
+            shape = CircleShape,
+            color = if (checked) Color(0xFF28965A) else Color.Transparent,
+            border = BorderStroke(1.5.dp, if (checked) Color(0xFF28965A) else TodayPalette.Primary.copy(alpha = 0.55f)),
+            modifier = Modifier.padding(top = 2.dp).size(20.dp),
+        ) {
+            if (checked) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = Icons.Default.Check,
+                        contentDescription = "已取件",
+                        tint = Color.White,
+                        modifier = Modifier.size(13.dp),
+                    )
+                }
+            }
+        }
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                if (item.pickupCode.isNotBlank()) {
+                    Surface(
+                        color = if (checked) TodayPalette.CardSoft else TodayPalette.Primary.copy(alpha = 0.12f),
+                        shape = RoundedCornerShape(6.dp),
+                    ) {
+                        Text(
+                            item.pickupCode,
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = if (checked) TodayPalette.Muted else TodayPalette.Primary,
+                            textDecoration = if (checked) TextDecoration.LineThrough else TextDecoration.None,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
+                        )
+                    }
+                } else {
+                    Surface(
+                        color = TodayPalette.CardSoft,
+                        shape = RoundedCornerShape(6.dp),
+                    ) {
+                        Text(
+                            item.status,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = TodayPalette.InkSecondary,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
+                        )
+                    }
+                }
+                Text(
+                    item.courier,
+                    style = MaterialTheme.typography.bodySmall,
+                    fontWeight = FontWeight.Medium,
+                    color = if (checked) TodayPalette.Muted else TodayPalette.Ink,
+                    textDecoration = if (checked) TextDecoration.LineThrough else TextDecoration.None,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                Text(
+                    SmsConnector.formatTime(item.timestampMillis),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = TodayPalette.Muted,
+                )
+            }
+            Text(
+                item.summary,
+                style = MaterialTheme.typography.labelSmall,
+                color = TodayPalette.Muted,
+                textDecoration = if (checked) TextDecoration.LineThrough else TextDecoration.None,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
         }
     }
 }
