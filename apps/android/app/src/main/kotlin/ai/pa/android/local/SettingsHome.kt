@@ -98,14 +98,8 @@ internal fun SettingsHome(
             val enabledSkillsCount = m.skills.count { it.enabled }
             val enabledMcpCount = m.mcpServers.count { it.enabled }
             SettingsActionRow(
-                title = "助理形象与默契度",
-                subtitle = "${m.agentProfile.name} · 自定义昵称、头像、性格与成长档案",
-                onClick = openAgentProfile,
-            )
-            HorizontalDivider(color = TodayPalette.BorderSoft)
-            SettingsActionRow(
                 title = "技能中心",
-                subtitle = "已启用 $enabledSkillsCount / ${m.skills.size} 项（论文精读 · 简历润色 · 自定义技能）",
+                subtitle = "已启用 $enabledSkillsCount / ${m.skills.size} 项（内置技能 · 自定义 · GitHub 导入）",
                 onClick = openSkills,
             )
             HorizontalDivider(color = TodayPalette.BorderSoft)
@@ -123,13 +117,13 @@ internal fun SettingsHome(
             HorizontalDivider(color = TodayPalette.BorderSoft)
             SettingsActionRow(
                 title = "媒体与文件画廊",
-                subtitle = "集中浏览所有对话图片与助理文件夹文档",
+                subtitle = "微信式照片网格与助理文件夹文档",
                 onClick = openGallery,
             )
             HorizontalDivider(color = TodayPalette.BorderSoft)
             SettingsActionRow(
-                title = "无障碍屏幕感知（实验）",
-                subtitle = "默认关闭 · 仅内存保留非密码文本，绝不自动点击",
+                title = "无障碍屏幕感知与悬浮窗操控",
+                subtitle = "默认关闭 · 悬浮窗直连助理控制手机操作",
                 onClick = openAccessibility,
             )
         }

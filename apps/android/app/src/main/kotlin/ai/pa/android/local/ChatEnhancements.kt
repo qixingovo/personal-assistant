@@ -3,12 +3,15 @@ package ai.pa.android.local
 import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Build
 import android.speech.RecognizerIntent
 import android.webkit.WebView
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
@@ -19,6 +22,10 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -27,6 +34,8 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
 import java.util.Locale
 
@@ -206,13 +215,14 @@ internal fun FollowUpChipsBar(
     }
 }
 
-/** #4 Chat Media & Files Gallery aggregating chat attachments & Assistant Folder items. */
+/** #4 Chat Media & Files Gallery with WeChat-style 3-column photo grid + document cards. */
 internal data class GalleryEntry(
     val id: String,
     val name: String,
     val isImage: Boolean,
     val source: String,
     val sizeLabel: String,
+    val localPath: String = "",
     val asset: AttachmentAsset? = null,
     val assistantFile: AssistantFileRecord? = null,
 )
@@ -225,7 +235,11 @@ internal fun ChatGalleryScreen(
     onOpenAssistantFile: (AssistantFileRecord) -> Unit,
     onBack: () -> Unit,
 ) {
+    val context = LocalContext.current
+    val attachmentStore = remember(context) { AttachmentStore(context) }
     var filter by remember { mutableIntStateOf(0) } // 0=全部 1=图片 2=文档
+    var fullImageEntry by remember { mutableStateOf<GalleryEntry?>(null) }
+
     val allEntries = remember(events, assistantFiles) {
         val fromChat = events.asReversed().flatMap { ev ->
             AttachmentAsset.fromEvent(ev).map { a ->
@@ -233,8 +247,9 @@ internal fun ChatGalleryScreen(
                     id = "att:${a.id}",
                     name = a.name,
                     isImage = a.isImage,
-                    source = "对话附件",
+                    source = "对话",
                     sizeLabel = PhoneFilesConnector.formatSize(a.size),
+                    localPath = runCatching { attachmentStore.originalFile(a).absolutePath }.getOrDefault(""),
                     asset = a,
                 )
             }
@@ -249,15 +264,62 @@ internal fun ChatGalleryScreen(
                 isImage = img,
                 source = f.source,
                 sizeLabel = PhoneFilesConnector.formatSize(f.sizeBytes),
+                localPath = f.file.absolutePath,
                 assistantFile = f,
             )
         }
         fromChat + fromFolder
     }
-    val filtered = when (filter) {
-        1 -> allEntries.filter { it.isImage }
-        2 -> allEntries.filter { !it.isImage }
-        else -> allEntries
+    val imageEntries = remember(allEntries) { allEntries.filter { it.isImage } }
+    val docEntries = remember(allEntries) { allEntries.filterNot { it.isImage } }
+
+    fullImageEntry?.let { entry ->
+        val fullBmp by produceState<Bitmap?>(initialValue = null, entry.localPath) {
+            value = withContext(Dispatchers.IO) { LocalBitmapCache.load(entry.localPath, 1800) }
+        }
+        Dialog(
+            onDismissRequest = { fullImageEntry = null },
+            properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
+        ) {
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .background(Color.Black)
+                    .systemBarsPadding(),
+            ) {
+                if (fullBmp != null) {
+                    Image(
+                        bitmap = fullBmp!!.asImageBitmap(),
+                        contentDescription = entry.name,
+                        modifier = Modifier.fillMaxSize().clickable { fullImageEntry = null },
+                        contentScale = ContentScale.Fit,
+                    )
+                } else {
+                    Text("无法加载图片", color = Color.White, modifier = Modifier.align(Alignment.Center))
+                }
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .align(Alignment.TopCenter)
+                        .background(Color.Black.copy(alpha = 0.45f))
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(entry.name, color = Color.White, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                    if (entry.asset != null) {
+                        TextButton(onClick = { val a = entry.asset; fullImageEntry = null; onOpenAttachment(a) }) {
+                            Text("详情/操作", color = Color(0xFF9ED0FF))
+                        }
+                    } else if (entry.assistantFile != null) {
+                        TextButton(onClick = { val f = entry.assistantFile; fullImageEntry = null; onOpenAssistantFile(f) }) {
+                            Text("外部打开", color = Color(0xFF9ED0FF))
+                        }
+                    }
+                    TextButton(onClick = { fullImageEntry = null }) { Text("关闭", color = Color.White) }
+                }
+            }
+        }
     }
 
     BackHandler(onBack = onBack)
@@ -265,15 +327,15 @@ internal fun ChatGalleryScreen(
         Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(horizontal = 16.dp, vertical = 10.dp),
+            .padding(horizontal = 12.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             TextButton(onClick = onBack, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)) { Text("‹ 返回") }
             Text("媒体与文件画廊", fontSize = 20.sp, fontWeight = FontWeight.SemiBold, color = TodayPalette.Ink, modifier = Modifier.padding(start = 4.dp))
         }
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            listOf("全部 (${allEntries.size})", "图片", "文档").forEachIndexed { idx, label ->
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(horizontal = 4.dp)) {
+            listOf("全部 (${allEntries.size})", "图片 (${imageEntries.size})", "文档 (${docEntries.size})").forEachIndexed { idx, label ->
                 FilterChip(
                     selected = filter == idx,
                     onClick = { filter = idx },
@@ -281,39 +343,107 @@ internal fun ChatGalleryScreen(
                 )
             }
         }
-        if (filtered.isEmpty()) {
+
+        val showImages = (filter == 0 || filter == 1) && imageEntries.isNotEmpty()
+        val showDocs = (filter == 0 || filter == 2) && docEntries.isNotEmpty()
+
+        if (!showImages && !showDocs) {
             Surface(
                 color = TodayPalette.CardPure,
                 shape = RoundedCornerShape(16.dp),
                 border = BorderStroke(1.dp, TodayPalette.BorderSubtle),
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
             ) {
                 Text("暂无相关图片或文件记录。", style = MaterialTheme.typography.bodySmall, color = TodayPalette.Muted, modifier = Modifier.padding(16.dp))
             }
         } else {
-            filtered.forEach { entry ->
-                Surface(
-                    color = TodayPalette.CardPure,
-                    shape = RoundedCornerShape(14.dp),
-                    border = BorderStroke(1.dp, TodayPalette.BorderSubtle),
-                    modifier = Modifier.fillMaxWidth().clickable {
-                        entry.asset?.let(onOpenAttachment) ?: entry.assistantFile?.let(onOpenAssistantFile)
-                    },
-                ) {
-                    Row(
-                        Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 11.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        Text(if (entry.isImage) "🖼" else "📄", fontSize = 18.sp)
-                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            Text(entry.name, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium, color = TodayPalette.Ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Text("${entry.source} · ${entry.sizeLabel}", style = MaterialTheme.typography.labelSmall, color = TodayPalette.Muted)
+            if (showImages) {
+                if (filter == 0) {
+                    Text("照片（${imageEntries.size}）", style = MaterialTheme.typography.labelLarge, color = TodayPalette.Muted, modifier = Modifier.padding(horizontal = 4.dp))
+                }
+                Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    imageEntries.chunked(3).forEach { row ->
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                            row.forEach { entry ->
+                                GalleryPhotoGridCell(
+                                    entry = entry,
+                                    onClick = { fullImageEntry = entry },
+                                    modifier = Modifier.weight(1f).aspectRatio(1f),
+                                )
+                            }
+                            repeat(3 - row.size) {
+                                Box(Modifier.weight(1f).aspectRatio(1f))
+                            }
                         }
-                        Text("查看 ›", style = MaterialTheme.typography.labelSmall, color = TodayPalette.Primary)
                     }
                 }
             }
+            if (showDocs) {
+                if (filter == 0) {
+                    Text("文档与文件（${docEntries.size}）", style = MaterialTheme.typography.labelLarge, color = TodayPalette.Muted, modifier = Modifier.padding(start = 4.dp, top = 4.dp))
+                }
+                docEntries.forEach { entry ->
+                    Surface(
+                        color = TodayPalette.CardPure,
+                        shape = RoundedCornerShape(14.dp),
+                        border = BorderStroke(1.dp, TodayPalette.BorderSubtle),
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp).clickable {
+                            entry.asset?.let(onOpenAttachment) ?: entry.assistantFile?.let(onOpenAssistantFile)
+                        },
+                    ) {
+                        Row(
+                            Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 11.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Text("📄", fontSize = 18.sp)
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(entry.name, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium, color = TodayPalette.Ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text("${entry.source} · ${entry.sizeLabel}", style = MaterialTheme.typography.labelSmall, color = TodayPalette.Muted)
+                            }
+                            Text("查看 ›", style = MaterialTheme.typography.labelSmall, color = TodayPalette.Primary)
+                        }
+                    }
+                }
+            }
+        }
+        Spacer(Modifier.height(10.dp))
+    }
+}
+
+@Composable
+private fun GalleryPhotoGridCell(entry: GalleryEntry, onClick: () -> Unit, modifier: Modifier = Modifier) {
+    val bmp by produceState<Bitmap?>(initialValue = null, entry.localPath) {
+        value = withContext(Dispatchers.IO) { LocalBitmapCache.load(entry.localPath, 380) }
+    }
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(4.dp))
+            .background(Color(0xFFE4ECF4))
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        if (bmp != null) {
+            Image(
+                bitmap = bmp!!.asImageBitmap(),
+                contentDescription = entry.name,
+                modifier = Modifier.fillMaxSize(),
+                contentScale = ContentScale.Crop,
+            )
+        } else {
+            Text("🖼", fontSize = 20.sp)
+        }
+        Surface(
+            color = Color.Black.copy(alpha = 0.42f),
+            shape = RoundedCornerShape(4.dp),
+            modifier = Modifier.align(Alignment.BottomEnd).padding(4.dp),
+        ) {
+            Text(
+                entry.source.take(4),
+                color = Color.White,
+                fontSize = 9.sp,
+                modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp),
+            )
         }
     }
 }

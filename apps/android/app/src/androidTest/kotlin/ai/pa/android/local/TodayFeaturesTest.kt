@@ -280,4 +280,51 @@ class TodayFeaturesTest : InstrumentationTestCase() {
 
         ctx.deleteSharedPreferences("assistant_skills_v1")
     }
+
+    fun testPhoneAgentPlanParserAndRiskGuardrails() {
+        val ctx = instrumentation.targetContext
+        ctx.deleteSharedPreferences("accessibility_agent_v1")
+        val prefs = AccessibilityAgentPrefs(ctx)
+        assertFalse(prefs.isEnabled())
+        assertFalse(prefs.isOverlayEnabled())
+
+        // Fenced JSON plan parsing
+        val raw = """
+            ```json
+            {"say":"正在帮你点击搜索按钮","action":"click","node_id":2,"text":"","needs_confirm":false}
+            ```
+        """.trimIndent()
+        val plan = PhoneAgentEngine.parsePlan(raw)
+        assertEquals("click", plan.action)
+        assertEquals(2, plan.nodeId)
+        assertEquals("正在帮你点击搜索按钮", plan.say)
+        assertFalse(plan.needsConfirm)
+
+        // Risk guardrails: safe button vs payment/delete button
+        val safeNode = CapturedUiNode(2, "按钮", "搜索", "", true, false, android.graphics.Rect(0, 0, 100, 50))
+        val payNode = CapturedUiNode(3, "按钮", "立即支付 ¥99.00", "", true, false, android.graphics.Rect(0, 60, 100, 110))
+        assertFalse(PhoneAgentEngine.isHighRisk(plan, safeNode))
+        assertTrue(PhoneAgentEngine.isHighRisk(plan.copy(nodeId = 3), payNode))
+
+        // Structured screen dump formatting
+        val dump = StructuredScreenDump("com.example.shop", "购物", listOf(safeNode, payNode))
+        val promptText = dump.toPromptText()
+        assertTrue(promptText.contains("[2] 按钮 \"搜索\" (可点击)"))
+        assertTrue(promptText.contains("[3] 按钮 \"立即支付 ¥99.00\" (可点击)"))
+
+        // Disabling accessibility agent turns off overlay preference too
+        prefs.setEnabled(true)
+        prefs.setOverlayEnabled(true)
+        assertTrue(prefs.isOverlayEnabled())
+        prefs.setEnabled(false)
+        assertFalse(prefs.isOverlayEnabled())
+
+        PhoneAgentBus.clearMessages()
+        PhoneAgentBus.appendMessage("user", "帮我看看当前页面")
+        PhoneAgentBus.appendMessage("agent", "当前页面显示了购物首页。")
+        assertEquals(2, PhoneAgentBus.state.value.messages.size)
+        PhoneAgentBus.clearMessages()
+
+        ctx.deleteSharedPreferences("accessibility_agent_v1")
+    }
 }

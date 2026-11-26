@@ -343,7 +343,8 @@ internal fun LocalApp(
                         onSearch = if(!settingsHome) ({ searching = true }) else null,
                         agentName = m.agentProfile.name,
                         avatarStyle = m.agentProfile.avatarStyle,
-                        onGallery = if(!settingsHome && m.tab == 0) ({ chatGallery = true }) else null,
+                        onGallery = if(!settingsHome && m.tab == 0) ({ m.refreshAssistantFiles(); chatGallery = true }) else null,
+                        onOpenAgentProfile = if(!settingsHome) ({ clearSubScreens(); agentProfileHub = true }) else null,
                     )
                 }
             } }, bottomBar = { TodayDock(
@@ -742,10 +743,11 @@ private fun Chat(
                         horizontalAlignment = if(item.event.str("type") == "user") Alignment.End else Alignment.Start,
                     ) {
                         if(eventAttachments.isNotEmpty()) {
-                            AttachmentStrip(
+                            ChatAttachmentBubbles(
                                 assets = eventAttachments,
+                                isUser = item.event.str("type") == "user",
                                 onOpen = onOpenAttachment,
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp),
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
                             )
                         }
                         if(!(item.event.str("type") == "user" && item.event.str("content").isBlank() && eventAttachments.isNotEmpty())) {

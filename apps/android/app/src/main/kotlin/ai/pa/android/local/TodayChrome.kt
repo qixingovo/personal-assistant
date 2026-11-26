@@ -102,6 +102,7 @@ internal fun TodayHeader(
     agentName: String = "个人助理",
     avatarStyle: String = "sprout",
     onGallery: (() -> Unit)? = null,
+    onOpenAgentProfile: (() -> Unit)? = null,
 ) {
     Row(
         modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp).padding(horizontal = 12.dp, vertical = 4.dp),
@@ -115,7 +116,12 @@ internal fun TodayHeader(
         }
         Box(Modifier.weight(1f).padding(horizontal = 6.dp), contentAlignment = Alignment.Center) {
             Row(
-                modifier = Modifier.widthIn(max = 320.dp),
+                modifier = Modifier
+                    .widthIn(max = 320.dp)
+                    .clip(RoundedCornerShape(16.dp))
+                    .clickable(enabled = onOpenAgentProfile != null) { onOpenAgentProfile?.invoke() }
+                    .padding(horizontal = 8.dp, vertical = 3.dp)
+                    .semantics { contentDescription = "助理形象与默契度" },
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
