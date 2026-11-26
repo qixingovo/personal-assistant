@@ -758,13 +758,42 @@ internal class PhoneConnectorsManager(private val context: Context) {
         return PhoneConnectorsSnapshot(calendar = cal, usage = usage, xiaomiHealth = health, refreshedAt = now)
     }
 
+    /** Lightweight capability & live connection status manifest always injected into main chat (contains zero private data when OFF). */
+    fun statusSummaryPrompt(): String {
+        val cfg = settings.load()
+        val calState = when {
+            !cfg.calendarEnabled -> "未开启"
+            !SystemCalendarConnector.hasReadPermission(context) -> "已开启（待授予系统日历读取权限）"
+            cfg.calendarWriteEnabled && SystemCalendarConnector.hasWritePermission(context) -> "已连接（可读可写，已授权）"
+            else -> "已连接（只读，已授权）"
+        }
+        val usageState = when {
+            !cfg.usageStatsEnabled -> "未开启"
+            !AppUsageConnector.hasPermission(context) -> "已开启（待在系统设置授予「使用情况访问权限」）"
+            else -> "已连接（已授权，本机本地汇总）"
+        }
+        val miState = when {
+            !cfg.xiaomiHealthEnabled -> "未开启"
+            XiaomiHealthConnector.hasHealthConnectPermissions(context) -> "已连接（系统健康连接已授权）"
+            settings.loadImportedHealth() != null -> "已连接（已导入小米健康数据）"
+            XiaomiHealthConnector.hasActivityPermission(context) -> "已开启（本机计步已授权）"
+            else -> "已开启（暂未授权健康连接或导入数据）"
+        }
+        return "当前手机内置「连接应用」实时状态（用户可在「设置 → 连接应用」或「资料 → 右上角菜单 → 连接应用」开启或断开）：\n" +
+            "- 系统日历：$calState\n" +
+            "- 手机应用使用统计：$usageState\n" +
+            "- 小米运动健康：$miState\n" +
+            "回答“连接了什么应用 / 你支持连接哪些应用 / 某连接状态”时请严格以此实时状态为准，不要漏报已开启项，也不要声称本应用不支持这些内置连接。"
+    }
+
     /** Controlled, opt-in, read-only phone connector context for main chat. Returns empty unless connector is ON and query matches. */
     suspend fun chatContextFor(query: String, todos: List<JsonObject>): String {
         val cfg = settings.load()
         if (!cfg.calendarEnabled && !cfg.usageStatsEnabled && !cfg.xiaomiHealthEnabled) return ""
-        val wantsCal = cfg.calendarEnabled && Regex("日历|日程|课表|会议|安排|冲突|今天有什么|明天有什么|这周有什么").containsMatchIn(query)
-        val wantsUsage = cfg.usageStatsEnabled && Regex("手机使用|使用时长|屏幕时间|玩了多久|用了哪些|应用统计|沉迷|复盘|今日总结").containsMatchIn(query)
-        val wantsHealth = cfg.xiaomiHealthEnabled && Regex("小米健康|运动健康|步数|走了多少|睡眠|睡了多久|心率|运动|健康|卡路里").containsMatchIn(query)
+        val wantsOverview = Regex("连接.*应用|连了什么|连接了什么|应用连接|有哪些连接|还有连接").containsMatchIn(query)
+        val wantsCal = cfg.calendarEnabled && (wantsOverview || Regex("日历|日程|课表|会议|安排|冲突|今天有什么|明天有什么|这周有什么").containsMatchIn(query))
+        val wantsUsage = cfg.usageStatsEnabled && (wantsOverview || Regex("应用使用|使用情况|使用记录|手机使用|使用时长|屏幕时间|玩了多久|用了哪些|应用统计|沉迷|复盘|今日总结|app.*使用|软件.*使用", RegexOption.IGNORE_CASE).containsMatchIn(query))
+        val wantsHealth = cfg.xiaomiHealthEnabled && (wantsOverview || Regex("小米健康|运动健康|步数|走了多少|睡眠|睡了多久|心率|运动|健康|卡路里").containsMatchIn(query))
         if (!wantsCal && !wantsUsage && !wantsHealth) return ""
 
         val parts = mutableListOf<String>()
@@ -779,6 +808,8 @@ internal class PhoneConnectorsManager(private val context: Context) {
                 } else ""
                 parts += "【系统日历（只读，未来 7 天共 ${cal.upcomingEvents.size} 条）】\n" +
                     (lines.ifBlank { "未来 7 天暂无系统日历事件。" }) + conflictText
+            } else {
+                parts += "【系统日历】已开启连接，但尚未授予系统日历读取权限（请在「设置 → 连接应用」授权）。"
             }
         }
         if (wantsUsage) {
@@ -786,6 +817,8 @@ internal class PhoneConnectorsManager(private val context: Context) {
             if (usage.hasPermission) {
                 val top = usage.topApps.take(6).joinToString("、") { "${it.appName} ${AppUsageConnector.formatMinutes(it.minutes)}" }
                 parts += "【手机应用使用统计（今日本地汇总）】\n${usage.insight}" + (if (top.isNotBlank()) "\n明细：$top" else "")
+            } else {
+                parts += "【手机应用使用统计】已开启连接，但尚未在系统设置授予「使用情况访问权限」（请在「设置 → 连接应用」点击授权）。"
             }
         }
         if (wantsHealth) {

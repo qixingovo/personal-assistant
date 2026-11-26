@@ -27,8 +27,17 @@ class PhoneConnectorsTest : InstrumentationTestCase() {
             assertFalse(cfg.calendarWriteEnabled)
             assertFalse(cfg.usageStatsEnabled)
             assertFalse(cfg.xiaomiHealthEnabled)
-            // When connectors are OFF, main chat receives zero phone data.
+            // When connectors are OFF, main chat receives zero private phone data, while still knowing built-in connectors exist.
             assertEquals("", mgr.chatContextFor("今天日历有什么安排？手机用了多久？小米健康步数多少？", emptyList()))
+            val manifestOff = mgr.statusSummaryPrompt()
+            assertTrue(manifestOff.contains("系统日历：未开启"))
+            assertTrue(manifestOff.contains("手机应用使用统计：未开启"))
+            assertTrue(manifestOff.contains("小米运动健康：未开启"))
+            // Turning usage stats on makes both manifest and "应用使用情况呢？" reflect it immediately.
+            mgr.settings.setUsageStats(true)
+            assertTrue(mgr.statusSummaryPrompt().contains("手机应用使用统计：已"))
+            assertTrue(mgr.chatContextFor("应用使用情况呢？", emptyList()).contains("手机应用使用统计"))
+            assertTrue(mgr.chatContextFor("目前已经连接了什么应用了？", emptyList()).contains("手机应用使用统计"))
         } finally {
             real.deleteSharedPreferences("$prefix-phone_connectors_v1")
         }
