@@ -37,6 +37,40 @@ internal data class RelayFileItem(
     val createdAt: String,
 )
 
+internal data class WeixinMessageRecord(
+    val id: String,
+    val direction: String,
+    val text: String,
+    val createdAt: String,
+)
+
+internal data class WeixinStatusInfo(
+    val cloudSignedIn: Boolean = false,
+    val connected: Boolean = false,
+    val online: Boolean = false,
+    val botId: String = "",
+    val ilinkUserId: String = "",
+    val llmConfigured: Boolean = false,
+    val llmModel: String = "",
+    val connectedAt: String = "",
+    val lastError: String = "",
+    val recentMessages: List<WeixinMessageRecord> = emptyList(),
+)
+
+internal data class WeixinQrStartInfo(
+    val sessionId: String,
+    val qrcodeUrl: String,
+    val qrMatrix: List<String>,
+    val message: String,
+)
+
+internal data class WeixinQrPollInfo(
+    val status: String,
+    val connected: Boolean,
+    val botId: String,
+    val message: String,
+)
+
 internal data class ComputerHealth(
     val host: String,
     val codingRunner: String,
@@ -271,6 +305,77 @@ internal class ComputerBridge(context: Context) {
             .delete()
             .build()
         runCatching { relayClient.newCall(req).execute().close() }
+    }
+
+    suspend fun weixinStatus(): WeixinStatusInfo {
+        val cloud = activeCloudAccount() ?: return WeixinStatusInfo(cloudSignedIn = false)
+        val res = relayRequest(cloud, "GET", "weixin/status")
+        val msgs = (res["recentMessages"] as? JsonArray)?.mapNotNull { el ->
+            val obj = el as? JsonObject ?: return@mapNotNull null
+            val text = obj.str("text")
+            if (text.isBlank()) null else WeixinMessageRecord(
+                id = obj.str("id"),
+                direction = obj.str("direction").ifBlank { "in" },
+                text = text,
+                createdAt = obj.str("createdAt"),
+            )
+        }.orEmpty()
+        return WeixinStatusInfo(
+            cloudSignedIn = true,
+            connected = (res["connected"] as? JsonPrimitive)?.booleanOrNull ?: false,
+            online = (res["online"] as? JsonPrimitive)?.booleanOrNull ?: false,
+            botId = res.str("botId"),
+            ilinkUserId = res.str("ilinkUserId"),
+            llmConfigured = (res["llmConfigured"] as? JsonPrimitive)?.booleanOrNull ?: false,
+            llmModel = res.str("llmModel"),
+            connectedAt = res.str("connectedAt"),
+            lastError = res.str("lastError"),
+            recentMessages = msgs,
+        )
+    }
+
+    suspend fun weixinLoginStart(): WeixinQrStartInfo {
+        val cloud = activeCloudAccount() ?: error("请先在「设置 → 账号云备份」登录云账号，再扫码绑定微信 ClawBot")
+        val res = relayRequest(cloud, "POST", "weixin/login/start")
+        val matrix = (res["qrMatrix"] as? JsonArray)
+            ?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
+            .orEmpty()
+        val sessionId = res.str("sessionId")
+        require(sessionId.isNotBlank() && matrix.isNotEmpty()) { "云端未返回有效的微信绑定二维码" }
+        return WeixinQrStartInfo(
+            sessionId = sessionId,
+            qrcodeUrl = res.str("qrcodeUrl"),
+            qrMatrix = matrix,
+            message = res.str("message").ifBlank { "请使用微信扫描二维码并确认绑定" },
+        )
+    }
+
+    suspend fun weixinLoginPoll(sessionId: String, verifyCode: String = ""): WeixinQrPollInfo {
+        val cloud = activeCloudAccount() ?: error("尚未登录云账号")
+        val res = relayRequest(cloud, "POST", "weixin/login/poll", buildJsonObject {
+            put("sessionId", sessionId)
+            if (verifyCode.isNotBlank()) put("verifyCode", verifyCode.trim())
+        })
+        return WeixinQrPollInfo(
+            status = res.str("status").ifBlank { "wait" },
+            connected = (res["connected"] as? JsonPrimitive)?.booleanOrNull ?: false,
+            botId = res.str("botId"),
+            message = res.str("message").ifBlank { "等待微信扫码…" },
+        )
+    }
+
+    suspend fun weixinSyncLlm(endpoint: String, model: String, apiKey: String) {
+        val cloud = activeCloudAccount() ?: error("请先登录云账号")
+        relayRequest(cloud, "POST", "weixin/llm", buildJsonObject {
+            put("endpoint", endpoint.trim())
+            put("model", model.trim())
+            put("apiKey", apiKey.trim())
+        })
+    }
+
+    suspend fun weixinDisconnect() {
+        val cloud = activeCloudAccount() ?: return
+        relayRequest(cloud, "POST", "weixin/disconnect")
     }
 
     companion object {

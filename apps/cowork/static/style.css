@@ -344,6 +344,80 @@ html, body {
   transition: .14s;
 }
 .phone-send-btn:hover { background: var(--primary-soft); }
+.weixin-btn {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 8px;
+  padding: 8px 11px;
+  border: 1px solid rgba(7, 193, 96, 0.34);
+  border-radius: 10px;
+  background: #f2fcf6;
+  color: #067a3d;
+  font: 12.5px/1.2 inherit;
+  font-weight: 600;
+  cursor: pointer;
+  transition: .14s;
+}
+.weixin-btn:hover { background: #e4f8ec; }
+.weixin-badge {
+  background: rgba(7, 193, 96, 0.14);
+  color: #067a3d;
+  border-radius: 99px;
+  padding: 2px 7px;
+  font-size: 11px;
+  font-weight: 600;
+}
+.weixin-badge.offline {
+  background: var(--soft);
+  color: var(--muted);
+}
+.weixin-status-box {
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--soft);
+  font-size: 12.5px;
+  color: var(--ink-2);
+  line-height: 1.55;
+}
+.weixin-status-box.ok {
+  background: #effbf4;
+  color: #066e37;
+  border: 1px solid rgba(7, 193, 96, 0.25);
+}
+.weixin-qr-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  padding: 14px;
+  border-radius: 12px;
+  background: #ffffff;
+  border: 1px solid var(--border);
+}
+.weixin-qr-wrap canvas {
+  display: block;
+  width: 220px;
+  height: 220px;
+  image-rendering: pixelated;
+  border-radius: 8px;
+}
+.weixin-qr-hint {
+  font-size: 12.5px;
+  color: var(--ink-2);
+  font-weight: 500;
+  text-align: center;
+}
+.weixin-verify-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+}
+.weixin-verify-row input { flex: 1; min-width: 0; }
+.weixin-msgs-wrap { display: flex; flex-direction: column; gap: 6px; }
+.weixin-msgs-title { font-size: 12px; font-weight: 600; color: var(--muted); }
 .phone-badge {
   background: var(--primary-soft);
   color: var(--primary);

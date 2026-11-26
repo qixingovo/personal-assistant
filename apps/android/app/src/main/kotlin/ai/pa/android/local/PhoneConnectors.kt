@@ -61,6 +61,7 @@ internal data class ConnectorConfig(
     val smsEnabled: Boolean = false,
     val taobaoEnabled: Boolean = false,
     val neteaseMailEnabled: Boolean = false,
+    val weixinEnabled: Boolean = false,
     val xiaomiHealthEnabled: Boolean = false,
 )
 
@@ -81,6 +82,7 @@ internal class ConnectorSettings(context: Context) {
         smsEnabled = prefs.getBoolean(KEY_SMS_ENABLED, false),
         taobaoEnabled = prefs.getBoolean(KEY_TAOBAO_ENABLED, false),
         neteaseMailEnabled = prefs.getBoolean(KEY_NETEASE_MAIL_ENABLED, false),
+        weixinEnabled = prefs.getBoolean(KEY_WEIXIN_ENABLED, false),
         xiaomiHealthEnabled = prefs.getBoolean(KEY_MI_HEALTH_ENABLED, false),
     )
 
@@ -252,6 +254,22 @@ internal class ConnectorSettings(context: Context) {
         return runCatching { json.decodeFromString<List<MailSummaryItem>>(raw) }.getOrDefault(emptyList())
     }
 
+    fun setWeixin(enabled: Boolean, botId: String = "", llmModel: String = "") {
+        prefs.edit().apply {
+            putBoolean(KEY_WEIXIN_ENABLED, enabled)
+            if (!enabled) {
+                remove(KEY_WEIXIN_BOT_ID)
+                remove(KEY_WEIXIN_LLM_MODEL)
+            } else {
+                if (botId.isNotBlank()) putString(KEY_WEIXIN_BOT_ID, botId.trim())
+                if (llmModel.isNotBlank()) putString(KEY_WEIXIN_LLM_MODEL, llmModel.trim())
+            }
+        }.apply()
+    }
+
+    fun loadWeixinBotId(): String = prefs.getString(KEY_WEIXIN_BOT_ID, "").orEmpty()
+    fun loadWeixinLlmModel(): String = prefs.getString(KEY_WEIXIN_LLM_MODEL, "").orEmpty()
+
     fun setXiaomiHealth(enabled: Boolean) {
         prefs.edit().apply {
             putBoolean(KEY_MI_HEALTH_ENABLED, enabled)
@@ -327,6 +345,9 @@ internal class ConnectorSettings(context: Context) {
         private const val KEY_NETEASE_MAIL_LAST_SYNC = "netease_mail_last_sync"
         private const val KEY_NETEASE_MAIL_LAST_SYNC_MS = "netease_mail_last_sync_ms"
         private const val KEY_NETEASE_MAIL_CACHE_JSON = "netease_mail_cache_json"
+        private const val KEY_WEIXIN_ENABLED = "weixin_enabled"
+        private const val KEY_WEIXIN_BOT_ID = "weixin_bot_id"
+        private const val KEY_WEIXIN_LLM_MODEL = "weixin_llm_model"
         private const val KEY_MI_HEALTH_ENABLED = "xiaomi_health_enabled"
         private const val KEY_MI_IMPORT_JSON = "mi_health_import_json"
         private const val KEY_STEP_BASE_DATE = "step_base_date"
@@ -421,6 +442,18 @@ internal data class XiaomiHealthSnapshot(
     val note: String = "",
 )
 
+internal data class WeixinConnectorSnapshot(
+    val enabled: Boolean = false,
+    val cloudSignedIn: Boolean = false,
+    val connected: Boolean = false,
+    val online: Boolean = false,
+    val botId: String = "",
+    val llmConfigured: Boolean = false,
+    val llmModel: String = "",
+    val lastError: String = "",
+    val recentMessages: List<WeixinMessageRecord> = emptyList(),
+)
+
 internal data class PhoneConnectorsSnapshot(
     val alarmClock: SystemAlarmSnapshot = SystemAlarmSnapshot(),
     val calendar: CalendarSnapshot = CalendarSnapshot(),
@@ -432,6 +465,7 @@ internal data class PhoneConnectorsSnapshot(
     val sms: SmsSnapshot = SmsSnapshot(),
     val taobao: TaobaoExpressSnapshot = TaobaoExpressSnapshot(),
     val neteaseMail: NeteaseMailSnapshot = NeteaseMailSnapshot(),
+    val weixin: WeixinConnectorSnapshot = WeixinConnectorSnapshot(),
     val xiaomiHealth: XiaomiHealthSnapshot = XiaomiHealthSnapshot(),
     val refreshedAt: String = "",
 ) {
@@ -447,11 +481,12 @@ internal data class PhoneConnectorsSnapshot(
             sms.enabled,
             taobao.enabled,
             neteaseMail.enabled,
+            weixin.enabled,
             xiaomiHealth.enabled,
         ).count { it }
 
     companion object {
-        const val TOTAL_CONNECTORS = 11
+        const val TOTAL_CONNECTORS = 12
     }
 }
 
@@ -1194,6 +1229,39 @@ internal class PhoneConnectorsManager(private val context: Context) {
         val sms = SmsConnector.readSnapshot(context, cfg.smsEnabled)
         val taobao = TaobaoExpressConnector.readSnapshot(context, settings, cfg.taobaoEnabled)
         val neteaseMail = NeteaseMailConnector.readSnapshot(context, settings, cfg.neteaseMailEnabled)
+        val bridge = ComputerBridge(context)
+        val weixin = if (bridge.isCloudRelayMode) {
+            runCatching {
+                val st = bridge.weixinStatus()
+                if (st.connected) {
+                    settings.setWeixin(true, st.botId, st.llmModel)
+                } else if (cfg.weixinEnabled && st.cloudSignedIn) {
+                    settings.setWeixin(false)
+                }
+                WeixinConnectorSnapshot(
+                    enabled = st.connected,
+                    cloudSignedIn = st.cloudSignedIn,
+                    connected = st.connected,
+                    online = st.online,
+                    botId = st.botId,
+                    llmConfigured = st.llmConfigured,
+                    llmModel = st.llmModel,
+                    lastError = st.lastError,
+                    recentMessages = st.recentMessages,
+                )
+            }.getOrElse { e ->
+                WeixinConnectorSnapshot(
+                    enabled = cfg.weixinEnabled,
+                    cloudSignedIn = true,
+                    connected = cfg.weixinEnabled,
+                    botId = settings.loadWeixinBotId(),
+                    llmModel = settings.loadWeixinLlmModel(),
+                    lastError = e.message ?: "无法连接云端微信网关",
+                )
+            }
+        } else {
+            WeixinConnectorSnapshot(enabled = cfg.weixinEnabled, cloudSignedIn = false)
+        }
         val health = XiaomiHealthConnector.readSnapshot(context, settings, cfg.xiaomiHealthEnabled)
         val now = LocalDateTime.now().format(DateTimeFormatter.ofPattern("HH:mm"))
         return PhoneConnectorsSnapshot(
@@ -1207,6 +1275,7 @@ internal class PhoneConnectorsManager(private val context: Context) {
             sms = sms,
             taobao = taobao,
             neteaseMail = neteaseMail,
+            weixin = weixin,
             xiaomiHealth = health,
             refreshedAt = now,
         )
@@ -1272,6 +1341,14 @@ internal class PhoneConnectorsManager(private val context: Context) {
             settings.loadNeteaseMailEmail().isBlank() -> "已开启（待填写网易邮箱地址与 IMAP 授权码）"
             else -> "已连接（${settings.loadNeteaseMailEmail()}，只读 IMAP，最近同步 ${settings.loadNeteaseMailLastSync().ifBlank { "待同步" }}）"
         }
+        val weixinState = when {
+            !cfg.weixinEnabled -> "未开启"
+            settings.loadWeixinBotId().isNotBlank() -> {
+                val llmTag = settings.loadWeixinLlmModel().takeIf { it.isNotBlank() }?.let { "，24×7 AI 模型：$it" } ?: ""
+                "已连接（官方 OpenClaw ClawBot · ${settings.loadWeixinBotId()}$llmTag，支持微信内直接对话与 /电脑 派发任务）"
+            }
+            else -> "已开启（待扫码绑定微信 ClawBot）"
+        }
         val miState = when {
             !cfg.xiaomiHealthEnabled -> "未开启"
             XiaomiHealthConnector.hasHealthConnectPermissions(context) -> "已连接（系统健康连接已授权）"
@@ -1290,6 +1367,7 @@ internal class PhoneConnectorsManager(private val context: Context) {
             "- 短信：$smsState\n" +
             "- 淘宝 / 拼多多 / 快递：$taobaoState\n" +
             "- 网易邮箱：$neteaseMailState\n" +
+            "- 微信（官方 ClawBot）：$weixinState\n" +
             "- 小米运动健康：$miState\n" +
             "回答“连接了什么应用 / 你支持连接哪些应用 / 某连接状态”时请严格以此实时状态为准，不要漏报已开启项，也不要声称本应用不支持这些内置连接。"
     }
@@ -1307,6 +1385,7 @@ internal class PhoneConnectorsManager(private val context: Context) {
             if (cfg.smsEnabled) add("sms")
             if (cfg.taobaoEnabled) add("taobao")
             if (cfg.neteaseMailEnabled) add("netease_mail")
+            if (cfg.weixinEnabled) add("weixin")
             if (cfg.xiaomiHealthEnabled) add("health")
         }
     }
@@ -1337,6 +1416,7 @@ internal class PhoneConnectorsManager(private val context: Context) {
         val wantsSms = cfg.smsEnabled && if (useAgentRoute) "sms" in route!!.connectors else (wantsOverview || Regex("短信|取件码|快递|菜鸟|丰巢|驿站|验证码|火车票|高铁|12306|航班|登机|账单短信").containsMatchIn(query))
         val wantsTaobao = cfg.taobaoEnabled && if (useAgentRoute) "taobao" in route!!.connectors else (wantsOverview || Regex("淘宝|拼多多|京东|快递|包裹|取件码|菜鸟|丰巢|驿站|发货|派件|物流|签收").containsMatchIn(query))
         val wantsNeteaseMail = cfg.neteaseMailEnabled && if (useAgentRoute) "netease_mail" in route!!.connectors else (wantsOverview || Regex("网易邮箱|163|126|yeah|邮箱|邮件|收件箱|发票|offer", RegexOption.IGNORE_CASE).containsMatchIn(query))
+        val wantsWeixin = cfg.weixinEnabled && if (useAgentRoute) "weixin" in route!!.connectors else (wantsOverview || Regex("微信|clawbot|openclaw|微信机器人|微信助理", RegexOption.IGNORE_CASE).containsMatchIn(query))
         val wantsHealth = cfg.xiaomiHealthEnabled && if (useAgentRoute) "health" in route!!.connectors else (wantsOverview || Regex("小米健康|运动健康|步数|走了多少|睡眠|睡了多久|心率|运动|健康|卡路里").containsMatchIn(query))
 
         val parts = mutableListOf<String>()
@@ -1486,6 +1566,22 @@ internal class PhoneConnectorsManager(private val context: Context) {
                 } else ""
                 parts += "【网易邮箱（$email，只读 IMAP，收件箱最新匹配 ${hits.size} 封）】\n" +
                     (lines.ifBlank { "收件箱暂无匹配邮件。" }) + snippet
+            }
+        }
+        if (wantsWeixin) {
+            val bridge = ComputerBridge(context)
+            val st = runCatching { bridge.weixinStatus() }.getOrNull()
+            if (st != null && st.connected) {
+                val recent = st.recentMessages.takeLast(8).joinToString("\n") { m ->
+                    val role = if (m.direction == "in") "用户(微信)" else "助理回复"
+                    "- $role：${m.text.take(180)}"
+                }
+                val llmDesc = if (st.llmConfigured) "24×7 AI 对话已就绪（${st.llmModel}）" else "尚未同步 AI 模型"
+                parts += "【微信（官方 OpenClaw ClawBot，${if (st.online) "云端 24×7 在线" else "已绑定"}，Bot: ${st.botId}，$llmDesc）】\n" +
+                    "微信内支持指令：/电脑 <需求>（派发到电脑并自动回传结果）、/存文件 <名称> <内容>（存入手机助理文件夹）、/状态、/帮助。\n" +
+                    (if (recent.isNotBlank()) "近期微信交互：\n$recent" else "暂无近期微信对话记录。")
+            } else {
+                parts += "【微信（官方 ClawBot）】已开启连接，但当前未绑定或云端离线（请在「设置 → 连接应用 → 微信（官方 ClawBot）」扫码绑定）。"
             }
         }
         if (wantsHealth) {

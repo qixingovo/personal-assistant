@@ -627,8 +627,193 @@
     } catch (e) { toast(e.message); }
   });
 
+  // --- Official WeChat iLink (OpenClaw ClawBot) ---
+  let wxSessionId = '';
+  let wxPollTimer = null;
+
+  function stopWeixinPoll() {
+    if (wxPollTimer) {
+      clearTimeout(wxPollTimer);
+      wxPollTimer = null;
+    }
+  }
+
+  function drawQrMatrix(canvas, matrix) {
+    if (!canvas || !Array.isArray(matrix) || !matrix.length) return;
+    const count = matrix.length;
+    const quiet = 4;
+    const total = count + quiet * 2;
+    const scale = Math.max(4, Math.floor(220 / total));
+    const size = total * scale;
+    canvas.width = size;
+    canvas.height = size;
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, size, size);
+    ctx.fillStyle = '#111827';
+    for (let r = 0; r < count; r++) {
+      const row = matrix[r] || '';
+      for (let c = 0; c < row.length; c++) {
+        if (row[c] === '1') {
+          ctx.fillRect((c + quiet) * scale, (r + quiet) * scale, scale, scale);
+        }
+      }
+    }
+  }
+
+  async function loadWeixinStatus() {
+    try {
+      const st = await api('/api/weixin/status');
+      const badge = $('weixin-badge');
+      const box = $('weixin-status-box');
+      const btnStart = $('btn-weixin-start');
+      const btnDisc = $('btn-weixin-disconnect');
+      const msgsWrap = $('weixin-msgs-wrap');
+      const msgsList = $('weixin-msgs-list');
+      if (!st.cloud_connected) {
+        badge.textContent = '未登录';
+        badge.classList.add('offline');
+        box.className = 'weixin-status-box';
+        box.textContent = '桌面端尚未登录云账号，请先完成同账号登录后再绑定微信。';
+        btnStart.disabled = true;
+        btnDisc.hidden = true;
+        msgsWrap.hidden = true;
+        return st;
+      }
+      btnStart.disabled = false;
+      if (st.connected) {
+        badge.textContent = st.online ? '在线' : '已绑定';
+        badge.classList.remove('offline');
+        box.className = 'weixin-status-box ok';
+        const llmDesc = st.llmConfigured ? `24×7 AI 对话已就绪（${st.llmModel}）` : '尚未同步 AI 模型（可在手机端连接页一键同步）';
+        box.textContent = `已绑定微信 ClawBot（${st.botId || '已连接'}）· ${st.online ? '云端长轮询在线' : '待激活'} · ${llmDesc}`;
+        btnStart.textContent = '重新扫码绑定';
+        btnDisc.hidden = false;
+      } else {
+        badge.textContent = '未绑定';
+        badge.classList.add('offline');
+        box.className = 'weixin-status-box';
+        box.textContent = '尚未绑定微信 ClawBot。点击下方「生成绑定二维码」，用手机微信扫一扫即可完成绑定。';
+        btnStart.textContent = '生成绑定二维码';
+        btnDisc.hidden = true;
+      }
+      const msgs = Array.isArray(st.recentMessages) ? st.recentMessages : [];
+      msgsList.innerHTML = '';
+      if (msgs.length) {
+        msgsWrap.hidden = false;
+        msgs.slice(-8).reverse().forEach((m) => {
+          const row = document.createElement('div');
+          row.className = 'phone-file-row';
+          const info = document.createElement('div');
+          info.className = 'phone-file-info';
+          const title = document.createElement('div');
+          title.className = 'phone-file-name';
+          title.textContent = `${m.direction === 'in' ? '微信来信' : '助理回复'} · ${shortTime(m.createdAt)}`;
+          const meta = document.createElement('div');
+          meta.className = 'phone-file-meta';
+          meta.textContent = String(m.text || '').slice(0, 120);
+          info.append(title, meta);
+          row.append(info);
+          msgsList.appendChild(row);
+        });
+      } else {
+        msgsWrap.hidden = true;
+      }
+      return st;
+    } catch {
+      return null;
+    }
+  }
+
+  async function pollWeixinOnce(verifyCode = '') {
+    if (!wxSessionId) return;
+    try {
+      const res = await api('/api/weixin/login/poll', {
+        method: 'POST',
+        body: { sessionId: wxSessionId, verifyCode },
+      });
+      $('weixin-qr-hint').textContent = res.message || '等待微信扫码…';
+      if (res.status === 'need_verifycode') {
+        $('weixin-verify-row').hidden = false;
+        stopWeixinPoll();
+        return;
+      }
+      if (res.status === 'confirmed') {
+        wxSessionId = '';
+        stopWeixinPoll();
+        $('weixin-qr-wrap').hidden = true;
+        $('weixin-verify-row').hidden = true;
+        toast('微信 ClawBot 绑定成功');
+        await loadWeixinStatus();
+        return;
+      }
+      if (res.status === 'expired' || res.status === 'verify_code_blocked') {
+        wxSessionId = '';
+        stopWeixinPoll();
+        $('weixin-verify-row').hidden = true;
+        return;
+      }
+      if ($('weixin-dialog').open) {
+        wxPollTimer = setTimeout(() => pollWeixinOnce(), 2000);
+      }
+    } catch (e) {
+      $('weixin-qr-hint').textContent = e.message || '轮询失败，请重试';
+      stopWeixinPoll();
+    }
+  }
+
+  $('btn-weixin').addEventListener('click', async () => {
+    $('weixin-dialog').showModal();
+    await loadWeixinStatus();
+  });
+
+  $('weixin-dialog').addEventListener('close', () => {
+    stopWeixinPoll();
+  });
+
+  $('btn-weixin-start').addEventListener('click', async () => {
+    stopWeixinPoll();
+    const btn = $('btn-weixin-start');
+    btn.disabled = true;
+    btn.textContent = '生成中…';
+    try {
+      const res = await api('/api/weixin/login/start', { method: 'POST', body: {} });
+      wxSessionId = res.sessionId || '';
+      drawQrMatrix($('weixin-qr-canvas'), res.qrMatrix);
+      $('weixin-qr-wrap').hidden = false;
+      $('weixin-verify-row').hidden = true;
+      $('weixin-verify-input').value = '';
+      $('weixin-qr-hint').textContent = res.message || '请用手机微信扫描二维码并确认';
+      wxPollTimer = setTimeout(() => pollWeixinOnce(), 2000);
+    } catch (e) {
+      toast(e.message || '获取二维码失败');
+    } finally {
+      btn.disabled = false;
+      btn.textContent = '刷新二维码';
+    }
+  });
+
+  $('btn-weixin-verify').addEventListener('click', async () => {
+    const code = $('weixin-verify-input').value.trim();
+    if (!code) { toast('请输入微信显示的验证码'); return; }
+    $('weixin-verify-row').hidden = true;
+    await pollWeixinOnce(code);
+  });
+
+  $('btn-weixin-disconnect').addEventListener('click', async () => {
+    try {
+      await api('/api/weixin/disconnect', { method: 'POST', body: {} });
+      wxSessionId = '';
+      stopWeixinPoll();
+      $('weixin-qr-wrap').hidden = true;
+      toast('已解绑微信 ClawBot');
+      await loadWeixinStatus();
+    } catch (e) { toast(e.message || '解绑失败'); }
+  });
+
   loadHealthAndRunners();
   loadTasks();
   loadPhoneFiles();
+  loadWeixinStatus();
   setInterval(loadTasks, 4000);
 })();

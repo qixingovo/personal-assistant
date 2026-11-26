@@ -1055,6 +1055,54 @@ def make_app(service=None, lan=False, token=None):
             raise HTTPException(r.status_code, '删除云端传送记录失败')
         return {'ok': True, 'id': file_id}
 
+    def _weixin_proxy(service: Workbench, method: str, subpath: str, payload: dict | None = None):
+        from relay_worker import load_session
+        sess = load_session(service.data / 'account-session.json')
+        if not sess:
+            if method == 'GET' and subpath == '/weixin/status':
+                return {'cloud_connected': False, 'connected': False, 'online': False, 'recentMessages': []}
+            raise HTTPException(400, '尚未登录云账号，无法绑定微信 ClawBot')
+        url = sess['endpoint'].rstrip('/') + subpath
+        headers = {'Authorization': f"Bearer {sess['token']}"}
+        try:
+            if method == 'GET':
+                r = requests.get(url, headers=headers, timeout=15)
+            else:
+                r = requests.post(url, headers=headers, json=(payload or {}), timeout=20)
+        except Exception as exc:
+            raise HTTPException(502, f'云端微信网关连接失败：{exc}')
+        data = r.json() if r.content else {}
+        if not r.ok:
+            raise HTTPException(r.status_code if r.status_code >= 400 else 502, data.get('message') or data.get('error') or '微信网关请求失败')
+        if isinstance(data, dict):
+            data.setdefault('cloud_connected', True)
+        return data
+
+    @app.get('/api/weixin/status')
+    def weixin_status(request: Request):
+        return _weixin_proxy(svc(request), 'GET', '/weixin/status')
+
+    @app.post('/api/weixin/login/start')
+    def weixin_login_start(request: Request):
+        return _weixin_proxy(svc(request), 'POST', '/weixin/login/start', {})
+
+    @app.post('/api/weixin/login/poll')
+    async def weixin_login_poll(request: Request):
+        body = await request.json()
+        return _weixin_proxy(
+            svc(request),
+            'POST',
+            '/weixin/login/poll',
+            {
+                'sessionId': str((body or {}).get('sessionId') or '').strip(),
+                'verifyCode': str((body or {}).get('verifyCode') or '').strip(),
+            },
+        )
+
+    @app.post('/api/weixin/disconnect')
+    def weixin_disconnect(request: Request):
+        return _weixin_proxy(svc(request), 'POST', '/weixin/disconnect', {})
+
     app.mount('/static', StaticFiles(directory=APP_ROOT / 'static', check_dir=False), name='static')
     return app
 

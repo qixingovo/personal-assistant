@@ -205,6 +205,11 @@ internal class LocalViewModel @JvmOverloads constructor(app: Application, val ru
     var syncingAssistantFiles by mutableStateOf(false); private set
     var openAssistantFilesHub by mutableStateOf(false)
     var neteaseMailBusy by mutableStateOf(false); private set
+    var weixinQrSession by mutableStateOf<WeixinQrStartInfo?>(null); private set
+    var weixinQrHint by mutableStateOf(""); private set
+    var weixinNeedVerifyCode by mutableStateOf(false); private set
+    var weixinBusy by mutableStateOf(false); private set
+    private var weixinPollJob: Job? = null
 
     fun refreshConnectors() {
         viewModelScope.launch {
@@ -469,6 +474,151 @@ internal class LocalViewModel @JvmOverloads constructor(app: Application, val ru
             }
             connectorsSnapshot = snap
             connectorMessage = "已断开网易邮箱连接，并彻底清除本机加密授权码与邮件缓存。"
+        }
+    }
+
+    fun startWeixinQrLogin() {
+        if (weixinBusy) return
+        weixinPollJob?.cancel()
+        viewModelScope.launch {
+            weixinBusy = true
+            weixinNeedVerifyCode = false
+            try {
+                val qr = withContext(Dispatchers.IO) { computer.weixinLoginStart() }
+                weixinQrSession = qr
+                weixinQrHint = qr.message
+                startWeixinPollLoop(qr.sessionId)
+            } catch (e: Exception) {
+                connectorMessage = "生成微信绑定二维码失败：${e.message ?: "请检查云账号登录与网络"}"
+            } finally {
+                weixinBusy = false
+            }
+        }
+    }
+
+    private fun startWeixinPollLoop(sessionId: String) {
+        weixinPollJob?.cancel()
+        weixinPollJob = viewModelScope.launch {
+            repeat(120) {
+                kotlinx.coroutines.delay(2_000L)
+                if (weixinQrSession?.sessionId != sessionId) return@launch
+                val res = runCatching { withContext(Dispatchers.IO) { computer.weixinLoginPoll(sessionId) } }.getOrNull()
+                    ?: return@repeat
+                weixinQrHint = res.message
+                when (res.status) {
+                    "need_verifycode" -> {
+                        weixinNeedVerifyCode = true
+                        return@launch
+                    }
+                    "confirmed" -> {
+                        handleWeixinConfirmed(res.botId)
+                        return@launch
+                    }
+                    "expired", "verify_code_blocked" -> {
+                        return@launch
+                    }
+                }
+            }
+        }
+    }
+
+    fun submitWeixinVerifyCode(code: String) {
+        val sess = weixinQrSession ?: return
+        val clean = code.trim()
+        if (clean.isBlank() || weixinBusy) return
+        viewModelScope.launch {
+            weixinBusy = true
+            try {
+                val res = withContext(Dispatchers.IO) { computer.weixinLoginPoll(sess.sessionId, clean) }
+                weixinQrHint = res.message
+                when (res.status) {
+                    "confirmed" -> handleWeixinConfirmed(res.botId)
+                    "need_verifycode" -> weixinNeedVerifyCode = true
+                    "expired", "verify_code_blocked" -> weixinNeedVerifyCode = false
+                    else -> {
+                        weixinNeedVerifyCode = false
+                        startWeixinPollLoop(sess.sessionId)
+                    }
+                }
+            } catch (e: Exception) {
+                weixinQrHint = "提交验证码失败：${e.message ?: "请重试"}"
+            } finally {
+                weixinBusy = false
+            }
+        }
+    }
+
+    private suspend fun handleWeixinConfirmed(botId: String) {
+        weixinPollJob?.cancel()
+        weixinQrSession = null
+        weixinNeedVerifyCode = false
+        val (llmSynced, snap) = withContext(Dispatchers.IO) {
+            var syncedModel = ""
+            val modelCfg = runCatching { settings.load() }.getOrNull()
+            if (modelCfg != null && modelCfg.configured) {
+                runCatching {
+                    computer.weixinSyncLlm(modelCfg.endpoint, modelCfg.model, modelCfg.apiKey)
+                    syncedModel = modelCfg.model
+                }
+            }
+            runtime.connectors.settings.setWeixin(true, botId, syncedModel)
+            syncedModel to runtime.connectors.refresh(store.snapshot().rows("todos"))
+        }
+        connectorsSnapshot = snap
+        connectorMessage = if (llmSynced.isNotBlank()) {
+            "微信 ClawBot 绑定成功！已自动同步本机模型（$llmSynced），现在可在微信直接 24×7 对话或发 /电脑 派发任务。"
+        } else {
+            "微信 ClawBot 绑定成功！配置本机 AI 模型后点击「同步本机 AI 模型」即可开启微信 24×7 对话。"
+        }
+    }
+
+    fun cancelWeixinQrDialog() {
+        weixinPollJob?.cancel()
+        weixinQrSession = null
+        weixinNeedVerifyCode = false
+        weixinQrHint = ""
+    }
+
+    fun syncWeixinLlmFromLocalModel() {
+        if (weixinBusy) return
+        viewModelScope.launch {
+            weixinBusy = true
+            try {
+                val (modelNameSynced, snap) = withContext(Dispatchers.IO) {
+                    val cfg = settings.load()
+                    require(cfg.configured) { "请先在「设置 → 模型」配置 API Key 与模型" }
+                    computer.weixinSyncLlm(cfg.endpoint, cfg.model, cfg.apiKey)
+                    runtime.connectors.settings.setWeixin(true, runtime.connectors.settings.loadWeixinBotId(), cfg.model)
+                    cfg.model to runtime.connectors.refresh(store.snapshot().rows("todos"))
+                }
+                connectorsSnapshot = snap
+                connectorMessage = "已同步本机 AI 模型（$modelNameSynced）到云端微信网关，微信 24×7 AI 对话已就绪。"
+            } catch (e: Exception) {
+                connectorMessage = "同步模型失败：${e.message ?: "请检查网络或模型配置"}"
+            } finally {
+                weixinBusy = false
+            }
+        }
+    }
+
+    fun disconnectWeixin() {
+        if (weixinBusy) return
+        weixinPollJob?.cancel()
+        viewModelScope.launch {
+            weixinBusy = true
+            try {
+                val snap = withContext(Dispatchers.IO) {
+                    runCatching { computer.weixinDisconnect() }
+                    runtime.connectors.settings.setWeixin(false)
+                    runtime.connectors.refresh(store.snapshot().rows("todos"))
+                }
+                connectorsSnapshot = snap
+                weixinQrSession = null
+                weixinNeedVerifyCode = false
+                connectorMessage = "已解绑微信 ClawBot，云端长轮询已停止并清除机器人凭据。"
+            } finally {
+                weixinBusy = false
+            }
         }
     }
 

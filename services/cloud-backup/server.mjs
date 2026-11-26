@@ -16,6 +16,7 @@ import http from 'node:http';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { createWeixinManager } from './weixin-ilink.mjs';
 
 const HOST = process.env.PA_BACKUP_HOST || '127.0.0.1';
 const PORT = Number.parseInt(process.env.PA_BACKUP_PORT || '3018', 10);
@@ -351,6 +352,69 @@ function makeBackupId() {
 function clientIp(req) {
   return sanitizeHeader(req.headers['x-real-ip'] || req.socket.remoteAddress || 'unknown', 64);
 }
+
+const weixinManager = createWeixinManager({
+  usersDir: USERS_DIR,
+  userDirs,
+  readJsonOrDefault,
+  writeJsonAtomic,
+  withLock,
+  loadWorkbenchDevice,
+  createWorkbenchTaskFromWeixin: async (userId, title, prompt) => {
+    return withLock(async () => {
+      const nowIso = new Date().toISOString();
+      const created = {
+        id: `wb_${crypto.randomBytes(8).toString('hex')}`,
+        requestId: `wx_${Date.now()}`,
+        title: String(title || '微信任务').slice(0, 200),
+        prompt: String(prompt || '').slice(0, 16000),
+        kind: 'coding',
+        domain: 'projects',
+        status: 'queued',
+        final: '',
+        error: '',
+        artifacts: null,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+      saveWorkbenchTaskAtomic(userId, created);
+      return created;
+    });
+  },
+  saveAssistantFileFromWeixin: async (userId, name, buf, mime, note) => {
+    const fileId = `wf_${crypto.randomBytes(8).toString('hex')}`;
+    const cleanName = sanitizeTransferFileName(name);
+    const sha = sha256Hex(buf);
+    return withLock(async () => {
+      const { files } = userWorkbenchDir(userId);
+      const existing = loadWorkbenchFilesIndex(userId);
+      const target = path.join(files, `${fileId}.bin`);
+      const tmp = `${target}.tmp-${process.pid}-${Date.now()}`;
+      const fd = fs.openSync(tmp, 'w', 0o600);
+      try {
+        fs.writeFileSync(fd, buf);
+        fs.fsyncSync(fd);
+      } finally {
+        fs.closeSync(fd);
+      }
+      fs.renameSync(tmp, target);
+      const rec = {
+        id: fileId,
+        name: cleanName,
+        mime: mime || 'text/plain',
+        size: buf.length,
+        sha256: sha,
+        sourceHost: '微信 ClawBot',
+        note: note || '',
+        createdAt: new Date().toISOString(),
+      };
+      const updated = [rec, ...existing].slice(0, 30);
+      saveWorkbenchFilesIndexAtomic(userId, updated);
+      return rec;
+    });
+  },
+  countAssistantFiles: (userId) => loadWorkbenchFilesIndex(userId).length,
+});
 
 const server = http.createServer(async (req, res) => {
   try {
@@ -750,6 +814,7 @@ const server = http.createServer(async (req, res) => {
           return cur;
         });
         if (!task) return sendJson(res, 404, { error: 'NOT_FOUND', message: '未找到该云中继任务' });
+        weixinManager.onTaskCompleted(principal.userId, task).catch(() => {});
         return sendJson(res, 200, { ok: true, task });
       }
     }
@@ -853,6 +918,55 @@ const server = http.createServer(async (req, res) => {
       }
     }
 
+    // --- Official WeChat iLink (OpenClaw ClawBot) 24x7 Gateway Endpoints ---
+    if (method === 'GET' && pathname === '/v1/weixin/status') {
+      return sendJson(res, 200, { ok: true, ...weixinManager.getStatus(principal.userId) });
+    }
+    if (method === 'POST' && pathname === '/v1/weixin/login/start') {
+      try {
+        const resQr = await weixinManager.startQrLogin(principal.userId);
+        return sendJson(res, 200, { ok: true, ...resQr });
+      } catch (err) {
+        return sendJson(res, 502, { error: 'WEIXIN_QR_FAILED', message: String(err?.message || err) });
+      }
+    }
+    if (method === 'POST' && pathname === '/v1/weixin/login/poll') {
+      let body;
+      try { body = await readJsonBody(req, 8 * 1024); } catch { body = {}; }
+      const sessionId = String(body.sessionId || body.session_id || '').trim();
+      const verifyCode = String(body.verifyCode || body.verify_code || '').trim();
+      const result = await weixinManager.pollQrLogin(principal.userId, sessionId, verifyCode);
+      return sendJson(res, 200, { ok: true, ...result });
+    }
+    if (method === 'POST' && pathname === '/v1/weixin/llm') {
+      let body;
+      try { body = await readJsonBody(req, 16 * 1024); } catch {
+        return sendJson(res, 400, { error: 'INVALID_JSON', message: '请求体格式错误' });
+      }
+      try {
+        const out = await weixinManager.saveLlmConfig(principal.userId, body || {});
+        return sendJson(res, 200, out);
+      } catch (err) {
+        return sendJson(res, 400, { error: 'WEIXIN_LLM_INVALID', message: String(err?.message || err) });
+      }
+    }
+    if (method === 'POST' && pathname === '/v1/weixin/send') {
+      let body;
+      try { body = await readJsonBody(req, 16 * 1024); } catch {
+        return sendJson(res, 400, { error: 'INVALID_JSON', message: '请求体格式错误' });
+      }
+      try {
+        const out = await weixinManager.sendManualMessage(principal.userId, String(body?.text || ''));
+        return sendJson(res, 200, out);
+      } catch (err) {
+        return sendJson(res, 400, { error: 'WEIXIN_SEND_FAILED', message: String(err?.message || err) });
+      }
+    }
+    if (method === 'POST' && pathname === '/v1/weixin/disconnect') {
+      const out = await weixinManager.disconnect(principal.userId);
+      return sendJson(res, 200, out);
+    }
+
     return sendJson(res, 404, { error: 'NOT_FOUND', message: 'Endpoint not found' });
   } catch (err) {
     console.error('Unhandled request error:', err);
@@ -861,5 +975,6 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, HOST, () => {
-  console.log(`pa-cloud-backup v2 (multi-account) listening on http://${HOST}:${PORT} (retention=${RETENTION}, dir=${DATA_DIR})`);
+  console.log(`pa-cloud-backup v2 (multi-account + weixin-ilink) listening on http://${HOST}:${PORT} (retention=${RETENTION}, dir=${DATA_DIR})`);
+  weixinManager.startAllMonitors();
 });

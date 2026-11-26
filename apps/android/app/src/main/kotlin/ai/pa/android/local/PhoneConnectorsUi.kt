@@ -37,7 +37,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
 private enum class ConnectorIconKind {
-    ALARM, USAGE, CALENDAR, CONTACTS, FILES, LOCATION, NOTIFICATIONS, SMS, TAOBAO, NETEASE_MAIL, HEALTH
+    ALARM, USAGE, CALENDAR, CONTACTS, FILES, LOCATION, NOTIFICATIONS, SMS, TAOBAO, NETEASE_MAIL, WEIXIN, HEALTH
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -64,9 +64,91 @@ internal fun ConnectorsHubScreen(
     var showNeteaseDialog by remember { mutableStateOf(false) }
     var neteaseEmail by remember(snap.neteaseMail.email) { mutableStateOf(snap.neteaseMail.email) }
     var neteaseAuthCode by remember { mutableStateOf("") }
+    var weixinVerifyCode by remember { mutableStateOf("") }
 
     LaunchedEffect(Unit) { m.refreshConnectors() }
     BackHandler(onBack = back)
+
+    m.weixinQrSession?.let { qr ->
+        AlertDialog(
+            onDismissRequest = { m.cancelWeixinQrDialog() },
+            title = { Text("微信扫码绑定 ClawBot") },
+            text = {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Surface(
+                        color = Color.White,
+                        shape = RoundedCornerShape(14.dp),
+                        border = BorderStroke(1.dp, TodayPalette.BorderSoft),
+                    ) {
+                        Canvas(modifier = Modifier.padding(10.dp).size(200.dp)) {
+                            val rows = qr.qrMatrix
+                            val count = rows.size
+                            if (count > 0) {
+                                val quiet = 2
+                                val total = count + quiet * 2
+                                val cell = size.width / total.toFloat()
+                                drawRect(Color.White)
+                                for (r in 0 until count) {
+                                    val row = rows[r]
+                                    for (c in 0 until row.length) {
+                                        if (row[c] == '1') {
+                                            drawRect(
+                                                color = Color(0xFF111827),
+                                                topLeft = Offset((c + quiet) * cell, (r + quiet) * cell),
+                                                size = Size(cell + 0.5f, cell + 0.5f),
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Text(
+                        m.weixinQrHint.ifBlank { qr.message },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TodayPalette.Ink,
+                    )
+                    Text(
+                        "提示：可用微信「扫一扫」扫描此码，也可直接截屏后在微信「扫一扫 → 相册」识别，或在电脑工作台点「💬 微信 ClawBot」扫码。",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = TodayPalette.Muted,
+                    )
+                    if (m.weixinNeedVerifyCode) {
+                        OutlinedTextField(
+                            value = weixinVerifyCode,
+                            onValueChange = { weixinVerifyCode = it },
+                            label = { Text("输入微信显示的验证码") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(14.dp),
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                if (m.weixinNeedVerifyCode) {
+                    TextButton(
+                        onClick = {
+                            m.submitWeixinVerifyCode(weixinVerifyCode)
+                            weixinVerifyCode = ""
+                        },
+                        enabled = weixinVerifyCode.isNotBlank() && !m.weixinBusy,
+                    ) { Text("提交验证码") }
+                } else {
+                    TextButton(onClick = { m.startWeixinQrLogin() }, enabled = !m.weixinBusy) {
+                        Text("刷新二维码")
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { m.cancelWeixinQrDialog() }) { Text("关闭") }
+            },
+        )
+    }
 
     if (showWriteDialog) {
         AlertDialog(
@@ -732,7 +814,79 @@ internal fun ConnectorsHubScreen(
             }
         }
 
-        // 11. 小米运动健康
+        // 11. 微信（官方 OpenClaw ClawBot）
+        val wx = snap.weixin
+        ConnectorRowCard(
+            id = "weixin",
+            title = "微信（官方 ClawBot）",
+            subtitle = when {
+                !wx.cloudSignedIn -> "需先登录云账号 · 支持 24×7 微信对话与远程派任务"
+                !wx.connected -> "微信扫码绑定腾讯官方 ClawBot 机器人"
+                wx.online && wx.llmConfigured -> "云端 24×7 在线 · AI 对话已就绪（${wx.llmModel}）"
+                wx.online -> "云端 24×7 在线 · 点击同步本机模型开启 AI 对话"
+                else -> "已绑定 · ${wx.botId.ifBlank { "等待云端重连" }}"
+            },
+            subtitleWarning = wx.connected && (!wx.online || !wx.llmConfigured),
+            iconKind = ConnectorIconKind.WEIXIN,
+            enabled = wx.enabled,
+            expanded = expandedId == "weixin",
+            onExpandToggle = { expandedId = if (expandedId == "weixin") null else "weixin" },
+            onActionClick = {
+                if (wx.connected) {
+                    expandedId = "weixin"
+                } else {
+                    m.startWeixinQrLogin()
+                }
+            },
+        ) {
+            Text(
+                "接入腾讯官方 OpenClaw 微信 iLink 接口（ClawBot），由云端 24×7 保持在线。绑定后在微信内支持直接 AI 对话，以及 /电脑 <需求>（派发本机任务并自动回传结果）、/存文件 <名称> <内容>（存入手机助理文件夹）、/状态。",
+                style = MaterialTheme.typography.labelSmall,
+                color = TodayPalette.InkSecondary,
+            )
+            if (wx.lastError.isNotBlank()) {
+                Text("网关提示：${wx.lastError}", style = MaterialTheme.typography.labelSmall, color = TodayPalette.Warning.text)
+            }
+            if (wx.recentMessages.isNotEmpty()) {
+                wx.recentMessages.takeLast(4).reversed().forEach { msg ->
+                    val prefix = if (msg.direction == "in") "微信来信" else "助理回复"
+                    Text(
+                        "· $prefix：${msg.text}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (msg.direction == "in") TodayPalette.Ink else TodayPalette.Muted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                TextButton(
+                    onClick = { m.startWeixinQrLogin() },
+                    enabled = !m.weixinBusy,
+                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
+                ) {
+                    Text(if (m.weixinBusy) "处理中…" else if (wx.connected) "重新扫码绑定 ›" else "微信扫码绑定 ›")
+                }
+                if (wx.connected) {
+                    TextButton(
+                        onClick = { m.syncWeixinLlmFromLocalModel() },
+                        enabled = !m.weixinBusy,
+                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
+                    ) {
+                        Text(if (wx.llmConfigured) "更新云端 AI 模型" else "同步本机 AI 模型（开启 24×7 对话）")
+                    }
+                    TextButton(
+                        onClick = { m.disconnectWeixin(); expandedId = null },
+                        enabled = !m.weixinBusy,
+                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
+                    ) {
+                        Text("解绑微信", color = TodayPalette.Danger.text)
+                    }
+                }
+            }
+        }
+
+        // 12. 小米运动健康
         val mi = snap.xiaomiHealth
         ConnectorRowCard(
             id = "mi_health",
@@ -866,6 +1020,7 @@ private fun ConnectorIconBadge(kind: ConnectorIconKind) {
         ConnectorIconKind.SMS -> Color(0xFF69C193) to Color(0xFF3B9266)
         ConnectorIconKind.TAOBAO -> Color(0xFFFF8833) to Color(0xFFE64A19)
         ConnectorIconKind.NETEASE_MAIL -> Color(0xFFEF473A) to Color(0xFFCB2D3E)
+        ConnectorIconKind.WEIXIN -> Color(0xFF07C160) to Color(0xFF059E4E)
         ConnectorIconKind.HEALTH -> Color(0xFFF29A52) to Color(0xFFD66A25)
     }
     Box(
@@ -960,6 +1115,15 @@ private fun ConnectorIconBadge(kind: ConnectorIconKind) {
                         lineTo(w * 0.84f, h * 0.28f)
                     }
                     drawPath(flap, white, style = stroke)
+                }
+                ConnectorIconKind.WEIXIN -> {
+                    // Dual chat bubbles icon
+                    drawOval(white, topLeft = Offset(w * 0.10f, h * 0.16f), size = Size(w * 0.56f, h * 0.46f), style = stroke)
+                    drawCircle(white, radius = w * 0.045f, center = Offset(w * 0.29f, h * 0.37f))
+                    drawCircle(white, radius = w * 0.045f, center = Offset(w * 0.46f, h * 0.37f))
+                    drawOval(white, topLeft = Offset(w * 0.36f, h * 0.42f), size = Size(w * 0.54f, h * 0.42f), style = stroke)
+                    drawCircle(white, radius = w * 0.04f, center = Offset(w * 0.55f, h * 0.62f))
+                    drawCircle(white, radius = w * 0.04f, center = Offset(w * 0.71f, h * 0.62f))
                 }
                 ConnectorIconKind.HEALTH -> {
                     val p = Path().apply {

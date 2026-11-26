@@ -34,9 +34,10 @@ class PhoneConnectorsTest : InstrumentationTestCase() {
             assertFalse(cfg.smsEnabled)
             assertFalse(cfg.taobaoEnabled)
             assertFalse(cfg.neteaseMailEnabled)
+            assertFalse(cfg.weixinEnabled)
             assertFalse(cfg.xiaomiHealthEnabled)
             // When connectors are OFF, main chat receives zero private phone data, while still knowing built-in connectors exist.
-            assertEquals("", mgr.chatContextFor("今天日历有什么安排？手机用了多久？查下通讯录、短信、淘宝快递、网易邮箱、通知和当前位置", emptyList()))
+            assertEquals("", mgr.chatContextFor("今天日历有什么安排？手机用了多久？查下通讯录、短信、淘宝快递、网易邮箱、微信机器人、通知和当前位置", emptyList()))
             val manifestOff = mgr.statusSummaryPrompt()
             assertTrue(manifestOff.contains("闹钟和计时器：未开启"))
             assertTrue(manifestOff.contains("安卓日历（系统日历）：未开启"))
@@ -48,7 +49,23 @@ class PhoneConnectorsTest : InstrumentationTestCase() {
             assertTrue(manifestOff.contains("短信：未开启"))
             assertTrue(manifestOff.contains("淘宝 / 拼多多 / 快递：未开启"))
             assertTrue(manifestOff.contains("网易邮箱：未开启"))
+            assertTrue(manifestOff.contains("微信（官方 ClawBot）：未开启"))
             assertTrue(manifestOff.contains("小米运动健康：未开启"))
+            // Hard privacy invariant: weixin route stripped when OFF, allowed when ON.
+            val wxDenied = BoundaryAuditor.parseConnectorRoute(
+                """{"connectors":["weixin"],"reason":"查询微信状态"}""",
+                enabledConnectors = mgr.enabledConnectorIds(),
+            )
+            assertFalse("weixin" in wxDenied.connectors)
+            mgr.settings.setWeixin(true, botId = "bot_test_1", llmModel = "deepseek-chat")
+            assertTrue(mgr.statusSummaryPrompt().contains("微信（官方 ClawBot）：已连接"))
+            val wxAllowed = BoundaryAuditor.parseConnectorRoute(
+                """{"connectors":["weixin"],"reason":"查询微信状态"}""",
+                enabledConnectors = mgr.enabledConnectorIds(),
+            )
+            assertTrue("weixin" in wxAllowed.connectors)
+            mgr.settings.setWeixin(false)
+            assertEquals("", mgr.settings.loadWeixinBotId())
             // Turning usage stats on makes both manifest and "应用使用情况呢？" reflect it immediately.
             mgr.settings.setUsageStats(true)
             assertTrue(mgr.statusSummaryPrompt().contains("安卓使用时间（手机应用使用统计）：已"))
