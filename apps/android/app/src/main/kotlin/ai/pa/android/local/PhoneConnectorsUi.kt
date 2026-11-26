@@ -31,12 +31,13 @@ import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
 private enum class ConnectorIconKind {
-    ALARM, USAGE, CALENDAR, CONTACTS, FILES, LOCATION, NOTIFICATIONS, SMS, TAOBAO, HEALTH
+    ALARM, USAGE, CALENDAR, CONTACTS, FILES, LOCATION, NOTIFICATIONS, SMS, TAOBAO, NETEASE_MAIL, HEALTH
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -60,6 +61,9 @@ internal fun ConnectorsHubScreen(
     var showWriteDialog by remember { mutableStateOf(false) }
     var writeTitle by remember { mutableStateOf("") }
     var writeMinutesLater by remember { mutableStateOf("60") }
+    var showNeteaseDialog by remember { mutableStateOf(false) }
+    var neteaseEmail by remember(snap.neteaseMail.email) { mutableStateOf(snap.neteaseMail.email) }
+    var neteaseAuthCode by remember { mutableStateOf("") }
 
     LaunchedEffect(Unit) { m.refreshConnectors() }
     BackHandler(onBack = back)
@@ -102,6 +106,56 @@ internal fun ConnectorsHubScreen(
                 ) { Text("确认写入") }
             },
             dismissButton = { TextButton(onClick = { showWriteDialog = false }) { Text("取消") } },
+        )
+    }
+
+    if (showNeteaseDialog) {
+        AlertDialog(
+            onDismissRequest = { if (!m.neteaseMailBusy) showNeteaseDialog = false },
+            title = { Text("连接网易邮箱（只读 IMAP）") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "支持 @163.com / @126.com / @yeah.net。请先在网易邮箱网页版「设置 → POP3/SMTP/IMAP」开启 IMAP 服务并生成授权码（不要填网页登录密码）。授权码经硬件 Keystore 加密存储，仅只读不改未读状态。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TodayPalette.InkSecondary,
+                    )
+                    OutlinedTextField(
+                        value = neteaseEmail,
+                        onValueChange = { neteaseEmail = it },
+                        label = { Text("网易邮箱地址（如 name@163.com）") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(14.dp),
+                    )
+                    OutlinedTextField(
+                        value = neteaseAuthCode,
+                        onValueChange = { neteaseAuthCode = it },
+                        label = { Text("IMAP 授权码") },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(14.dp),
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        m.connectNeteaseMail(neteaseEmail, neteaseAuthCode) { ok ->
+                            if (ok) {
+                                neteaseAuthCode = ""
+                                showNeteaseDialog = false
+                                expandedId = "netease_mail"
+                            }
+                        }
+                    },
+                    enabled = neteaseEmail.isNotBlank() && neteaseAuthCode.isNotBlank() && !m.neteaseMailBusy,
+                ) { Text(if (m.neteaseMailBusy) "连接中…" else "测试连接并开启") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showNeteaseDialog = false }, enabled = !m.neteaseMailBusy) { Text("取消") }
+            },
         )
     }
 
@@ -547,19 +601,19 @@ internal fun ConnectorsHubScreen(
             }
         }
 
-        // 9. 淘宝 / 快递
+        // 9. 淘宝 / 拼多多 / 快递
         val tb = snap.taobao
         val tbPending = tb.items.filter { it.status == "待取件" }
         val tbNeedsPerm = tb.enabled && !tb.hasNotificationPermission && !tb.hasSmsPermission
         ConnectorRowCard(
             id = "taobao",
-            title = "淘宝 / 快递",
+            title = "淘宝 / 拼多多 / 快递",
             subtitle = when {
-                !tb.enabled -> "聚合淘宝通知与快递短信，自动提取取件码"
+                !tb.enabled -> "聚合淘宝、拼多多、京东与菜鸟物流，自动提取取件码"
                 tbNeedsPerm -> "待授权 · 授予通知使用权或短信权限即可查快递"
                 tbPending.isNotEmpty() -> "待取件 ${tbPending.size} 个 · 最新 ${tbPending.first().pickupCode.ifBlank { tbPending.first().courier }}"
                 tb.items.isNotEmpty() -> "已追踪 ${tb.items.size} 条物流动态"
-                else -> "已连接 · 收到淘宝/菜鸟通知或快递短信后自动汇总"
+                else -> "已连接 · 自动汇总电商发货与快递取件码（过滤广告）"
             },
             subtitleWarning = tbNeedsPerm,
             iconKind = ConnectorIconKind.TAOBAO,
@@ -573,7 +627,7 @@ internal fun ConnectorsHubScreen(
             },
         ) {
             Text(
-                "仅在本机只读聚合淘宝/菜鸟推送通知与快递短信（不登录账号、不抓取订单），自动提取取件码与派件动态。",
+                "本机只读聚合淘宝、拼多多、京东、菜鸟推送与快递短信，自动过滤红包/促销广告，只保留发货、派件与取件码。",
                 style = MaterialTheme.typography.labelSmall,
                 color = TodayPalette.InkSecondary,
             )
@@ -595,12 +649,17 @@ internal fun ConnectorsHubScreen(
                 }
                 if (!tb.hasNotificationPermission) {
                     TextButton(onClick = { NotificationConnector.openListenerSettings(context) }, contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)) {
-                        Text("开启通知使用权（读淘宝推送） ›")
+                        Text("开启通知使用权（读电商推送） ›")
                     }
                 }
                 if (tb.taobaoInstalled) {
                     TextButton(onClick = { TaobaoExpressConnector.openTaobaoLogistics(context) }, contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)) {
-                        Text("打开淘宝查物流 ›")
+                        Text("打开淘宝 ›")
+                    }
+                }
+                if (tb.pinduoduoInstalled) {
+                    TextButton(onClick = { TaobaoExpressConnector.openPinduoduoLogistics(context) }, contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)) {
+                        Text("打开拼多多 ›")
                     }
                 }
                 if (tb.cainiaoInstalled) {
@@ -616,7 +675,64 @@ internal fun ConnectorsHubScreen(
             }
         }
 
-        // 10. 小米运动健康
+        // 10. 网易邮箱（163 / 126 / yeah.net）
+        val mail = snap.neteaseMail
+        ConnectorRowCard(
+            id = "netease_mail",
+            title = "网易邮箱",
+            subtitle = when {
+                !mail.enabled -> "查找邮件，梳理重点（163 / 126 / yeah.net）"
+                !mail.configured -> "待配置 · 点击填写邮箱与 IMAP 授权码"
+                mail.unreadCount > 0 -> "${mail.email} · 最近 ${mail.recentMails.size} 封（未读 ${mail.unreadCount}）"
+                else -> "${mail.email} · 已同步 ${mail.recentMails.size} 封"
+            },
+            subtitleWarning = mail.enabled && !mail.configured,
+            iconKind = ConnectorIconKind.NETEASE_MAIL,
+            enabled = mail.enabled,
+            expanded = expandedId == "netease_mail",
+            onExpandToggle = { expandedId = if (expandedId == "netease_mail") null else "netease_mail" },
+            onActionClick = {
+                if (mail.enabled) {
+                    m.disconnectNeteaseMail()
+                    expandedId = null
+                } else {
+                    showNeteaseDialog = true
+                }
+            },
+        ) {
+            Text(
+                "通过官方 TLS IMAP（端口 993，只读 EXAMINE）拉取收件箱主题与正文摘要，绝不修改、不删除邮件，不改变未读状态。",
+                style = MaterialTheme.typography.labelSmall,
+                color = TodayPalette.InkSecondary,
+            )
+            mail.recentMails.take(4).forEach { item ->
+                val dot = if (item.unseen) "● " else "· "
+                Text(
+                    "$dot${item.subject} — ${item.from}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (item.unseen) TodayPalette.Ink else TodayPalette.Muted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                if (mail.configured) {
+                    TextButton(onClick = m::syncNeteaseMail, enabled = !m.neteaseMailBusy, contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)) {
+                        Text(if (m.neteaseMailBusy) "同步中…" else "立即同步邮件")
+                    }
+                }
+                TextButton(onClick = { showNeteaseDialog = true }, contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)) {
+                    Text(if (mail.configured) "修改授权码" else "配置邮箱与授权码 ›")
+                }
+                if (mail.enabled) {
+                    TextButton(onClick = { m.disconnectNeteaseMail(); expandedId = null }, contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)) {
+                        Text("断开并清除凭据", color = TodayPalette.Danger.text)
+                    }
+                }
+            }
+        }
+
+        // 11. 小米运动健康
         val mi = snap.xiaomiHealth
         ConnectorRowCard(
             id = "mi_health",
@@ -749,6 +865,7 @@ private fun ConnectorIconBadge(kind: ConnectorIconKind) {
         ConnectorIconKind.NOTIFICATIONS -> Color(0xFF8A7DD8) to Color(0xFF5D50B0)
         ConnectorIconKind.SMS -> Color(0xFF69C193) to Color(0xFF3B9266)
         ConnectorIconKind.TAOBAO -> Color(0xFFFF8833) to Color(0xFFE64A19)
+        ConnectorIconKind.NETEASE_MAIL -> Color(0xFFEF473A) to Color(0xFFCB2D3E)
         ConnectorIconKind.HEALTH -> Color(0xFFF29A52) to Color(0xFFD66A25)
     }
     Box(
@@ -834,6 +951,16 @@ private fun ConnectorIconBadge(kind: ConnectorIconKind) {
                     drawLine(white, Offset(w * 0.16f, h * 0.44f), Offset(w * 0.84f, h * 0.44f), strokeWidth = stroke.width)
                     drawLine(white, Offset(w * 0.50f, h * 0.24f), Offset(w * 0.50f, h * 0.56f), strokeWidth = stroke.width, cap = StrokeCap.Round)
                 }
+                ConnectorIconKind.NETEASE_MAIL -> {
+                    // Envelope icon
+                    drawRoundRect(white, topLeft = Offset(w * 0.12f, h * 0.22f), size = Size(w * 0.76f, h * 0.56f), cornerRadius = CornerRadius(w * 0.12f), style = stroke)
+                    val flap = Path().apply {
+                        moveTo(w * 0.16f, h * 0.28f)
+                        lineTo(w * 0.50f, h * 0.54f)
+                        lineTo(w * 0.84f, h * 0.28f)
+                    }
+                    drawPath(flap, white, style = stroke)
+                }
                 ConnectorIconKind.HEALTH -> {
                     val p = Path().apply {
                         moveTo(w * 0.12f, h * 0.54f)
@@ -861,14 +988,16 @@ internal fun TodayConnectorsCard(
     val usage = snapshot.usage
     val loc = snapshot.location
     val tb = snapshot.taobao
+    val mail = snapshot.neteaseMail
     val mi = snapshot.xiaomiHealth
     val pendingPackages = if (tb.enabled) tb.items.filter { it.status == "待取件" } else emptyList()
+    val hasUnreadMail = mail.enabled && mail.configured && mail.unreadCount > 0
     val hasCalEvents = cal.enabled && cal.hasReadPermission && cal.todayEvents.isNotEmpty()
     val hasConflicts = cal.enabled && cal.conflicts.isNotEmpty()
     val hasUsage = usage.enabled && usage.hasPermission && usage.totalMinutes > 0
     val hasLoc = loc.enabled && loc.hasPermission && loc.placeLabel.isNotBlank()
     val hasHealth = mi.enabled && mi.metrics != null
-    if (!hasCalEvents && !hasConflicts && !hasUsage && !hasLoc && pendingPackages.isEmpty() && !hasHealth) return
+    if (!hasCalEvents && !hasConflicts && !hasUsage && !hasLoc && pendingPackages.isEmpty() && !hasUnreadMail && !hasHealth) return
 
     Surface(
         color = TodayPalette.CardPure,
@@ -911,6 +1040,7 @@ internal fun TodayConnectorsCard(
             }
             val pills = buildList {
                 if (hasLoc) add(loc.placeLabel)
+                if (hasUnreadMail) add("网易邮箱未读 ${mail.unreadCount} 封")
                 if (hasHealth) {
                     val m = mi.metrics!!
                     if (m.steps > 0) add("步数 ${m.steps}")

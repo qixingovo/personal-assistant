@@ -165,6 +165,8 @@ internal data class ExpressItem(
 internal data class TaobaoExpressSnapshot(
     val enabled: Boolean = false,
     val taobaoInstalled: Boolean = false,
+    val pinduoduoInstalled: Boolean = false,
+    val jdInstalled: Boolean = false,
     val cainiaoInstalled: Boolean = false,
     val hasNotificationPermission: Boolean = false,
     val hasSmsPermission: Boolean = false,
@@ -1205,16 +1207,19 @@ internal object SmsConnector {
  */
 internal object TaobaoExpressConnector {
     private const val TAOBAO_PKG = "com.taobao.taobao"
+    private const val PINDUODUO_PKG = "com.xunmeng.pinduoduo"
+    private const val JD_PKG = "com.jingdong.app.mall"
     private const val CAINIAO_PKG = "com.cainiao.wireless"
     private val EXPRESS_PACKAGES = setOf(
         TAOBAO_PKG,
+        PINDUODUO_PKG,
+        JD_PKG,
         CAINIAO_PKG,
         "com.sf.activity",
-        "com.jingdong.app.mall",
-        "com.xunmeng.pinduoduo",
         "com.kuaidi100.android",
     )
-    private val EXPRESS_KEYWORDS = Regex("取件码|提货码|取件号|菜鸟|驿站|丰巢|快递|包裹|派件|派送|已发货|已签收|运单|物流|顺丰|中通|圆通|韵达|申通|极兔|邮政|EMS|兔喜|妈妈驿站|快递柜|淘宝", RegexOption.IGNORE_CASE)
+    private val LOGISTICS_SIGNAL = Regex("取件码|提货码|取件号|菜鸟|驿站|丰巢|快递|包裹|派件|派送|已发货|发货|已签收|签收|运单|物流|揽收|已到达|已存入|快递柜|顺丰|中通|圆通|韵达|申通|极兔|邮政|EMS|兔喜|妈妈驿站|待收货|待取件", RegexOption.IGNORE_CASE)
+    private val PROMO_SPAM = Regex("红包|现金|提现|百亿补贴|砍一刀|免费领|大促|优惠券|满减|秒杀|立减|抽奖|签到领|直播间|抢购|金币|果园|多多牧场")
 
     fun isInstalled(context: Context, pkg: String): Boolean =
         runCatching { context.packageManager.getPackageInfo(pkg, 0); true }.getOrDefault(false)
@@ -1229,6 +1234,16 @@ internal object TaobaoExpressConnector {
         return runCatching { context.startActivity(launch); true }.getOrDefault(false)
     }
 
+    fun openPinduoduoLogistics(context: Context): Boolean {
+        val deepLink = Intent(Intent.ACTION_VIEW, Uri.parse("pinduoduo://com.xunmeng.pinduoduo/orders.html")).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        if (runCatching { context.startActivity(deepLink); true }.getOrDefault(false)) return true
+        val launch = context.packageManager.getLaunchIntentForPackage(PINDUODUO_PKG) ?: return false
+        launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        return runCatching { context.startActivity(launch); true }.getOrDefault(false)
+    }
+
     fun openCainiao(context: Context): Boolean {
         val launch = context.packageManager.getLaunchIntentForPackage(CAINIAO_PKG) ?: return false
         launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -1236,12 +1251,21 @@ internal object TaobaoExpressConnector {
     }
 
     fun isExpressNotification(pkg: String, title: String, text: String): Boolean {
+        val combined = "$title $text"
+        val hasLogistics = LOGISTICS_SIGNAL.containsMatchIn(combined)
+        // Strictly reject e-commerce marketing/cash-red-packet spam (especially from Pinduoduo/Taobao/JD).
+        if (!hasLogistics && PROMO_SPAM.containsMatchIn(combined)) return false
+        if (pkg in setOf(TAOBAO_PKG, PINDUODUO_PKG, JD_PKG)) {
+            return hasLogistics
+        }
         if (pkg in EXPRESS_PACKAGES) return true
-        return EXPRESS_KEYWORDS.containsMatchIn("$title $text")
+        return hasLogistics
     }
 
     fun readSnapshot(context: Context, settings: ConnectorSettings, enabled: Boolean): TaobaoExpressSnapshot {
         val tbInstalled = isInstalled(context, TAOBAO_PKG)
+        val pddInstalled = isInstalled(context, PINDUODUO_PKG)
+        val jdInstalled = isInstalled(context, JD_PKG)
         val cnInstalled = isInstalled(context, CAINIAO_PKG)
         val hasNotif = NotificationConnector.hasPermission(context)
         val hasSms = SmsConnector.hasPermission(context)
@@ -1249,6 +1273,8 @@ internal object TaobaoExpressConnector {
             return TaobaoExpressSnapshot(
                 enabled = false,
                 taobaoInstalled = tbInstalled,
+                pinduoduoInstalled = pddInstalled,
+                jdInstalled = jdInstalled,
                 cainiaoInstalled = cnInstalled,
                 hasNotificationPermission = hasNotif,
                 hasSmsPermission = hasSms,
@@ -1260,6 +1286,8 @@ internal object TaobaoExpressConnector {
         return TaobaoExpressSnapshot(
             enabled = true,
             taobaoInstalled = tbInstalled,
+            pinduoduoInstalled = pddInstalled,
+            jdInstalled = jdInstalled,
             cainiaoInstalled = cnInstalled,
             hasNotificationPermission = hasNotif,
             hasSmsPermission = hasSms,
@@ -1267,7 +1295,7 @@ internal object TaobaoExpressConnector {
         )
     }
 
-    /** Pure, testable logistics & pickup-code extractor over local notifications + SMS. */
+    /** Pure, testable logistics & pickup-code extractor over local notifications + SMS (filters out promo spam). */
     internal fun extractExpressUpdates(
         notifications: List<CapturedNotification>,
         smsMessages: List<SmsItem>,
@@ -1278,6 +1306,8 @@ internal object TaobaoExpressConnector {
             val combined = listOf(n.title, n.text).filter { it.isNotBlank() }.joinToString("：")
             val source = when (n.packageName) {
                 TAOBAO_PKG -> "淘宝通知"
+                PINDUODUO_PKG -> "拼多多通知"
+                JD_PKG -> "京东通知"
                 CAINIAO_PKG -> "菜鸟通知"
                 else -> "${n.appName}通知"
             }
@@ -1285,8 +1315,7 @@ internal object TaobaoExpressConnector {
         }
         for (m in smsMessages) {
             val combined = "${m.sender} ${m.body}"
-            if (!EXPRESS_KEYWORDS.containsMatchIn(combined)) continue
-            // Skip pure marketing promos or login verification codes unrelated to packages
+            if (!LOGISTICS_SIGNAL.containsMatchIn(combined)) continue
             if (Regex("验证码|动态码|登录密码").containsMatchIn(m.body) && !Regex("取件|快递|包裹|驿站|丰巢|菜鸟").containsMatchIn(m.body)) continue
             out += buildItem("快递短信", m.body, m.timestampMillis)
         }
@@ -1343,6 +1372,7 @@ internal object TaobaoExpressConnector {
         text.contains("极兔") -> "极兔"
         text.contains("邮政") || text.contains("EMS", ignoreCase = true) -> "中国邮政"
         text.contains("淘宝") -> "淘宝物流"
+        text.contains("拼多多") -> "拼多多物流"
         text.contains("抖音") -> "抖音商城"
         text.contains("驿站") -> "驿站"
         else -> "快递"

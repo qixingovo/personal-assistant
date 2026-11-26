@@ -60,6 +60,7 @@ internal data class ConnectorConfig(
     val notificationsEnabled: Boolean = false,
     val smsEnabled: Boolean = false,
     val taobaoEnabled: Boolean = false,
+    val neteaseMailEnabled: Boolean = false,
     val xiaomiHealthEnabled: Boolean = false,
 )
 
@@ -79,6 +80,7 @@ internal class ConnectorSettings(context: Context) {
         notificationsEnabled = prefs.getBoolean(KEY_NOTIFS_ENABLED, false),
         smsEnabled = prefs.getBoolean(KEY_SMS_ENABLED, false),
         taobaoEnabled = prefs.getBoolean(KEY_TAOBAO_ENABLED, false),
+        neteaseMailEnabled = prefs.getBoolean(KEY_NETEASE_MAIL_ENABLED, false),
         xiaomiHealthEnabled = prefs.getBoolean(KEY_MI_HEALTH_ENABLED, false),
     )
 
@@ -214,6 +216,42 @@ internal class ConnectorSettings(context: Context) {
         prefs.edit().putBoolean(KEY_TAOBAO_ENABLED, enabled).apply()
     }
 
+    fun saveNeteaseMailSync(email: String, sync: NeteaseMailConnector.SyncResult) {
+        prefs.edit()
+            .putBoolean(KEY_NETEASE_MAIL_ENABLED, true)
+            .putString(KEY_NETEASE_MAIL_EMAIL, email.trim().lowercase())
+            .putInt(KEY_NETEASE_MAIL_TOTAL, sync.totalInboxCount)
+            .putString(KEY_NETEASE_MAIL_LAST_SYNC, sync.syncedAt)
+            .putLong(KEY_NETEASE_MAIL_LAST_SYNC_MS, System.currentTimeMillis())
+            .putString(KEY_NETEASE_MAIL_CACHE_JSON, json.encodeToString(sync.recentMails.take(20)))
+            .apply()
+    }
+
+    fun setNeteaseMail(enabled: Boolean) {
+        if (!enabled) {
+            NeteaseMailSecretStore(appContext).clear()
+            prefs.edit()
+                .putBoolean(KEY_NETEASE_MAIL_ENABLED, false)
+                .remove(KEY_NETEASE_MAIL_EMAIL)
+                .remove(KEY_NETEASE_MAIL_TOTAL)
+                .remove(KEY_NETEASE_MAIL_LAST_SYNC)
+                .remove(KEY_NETEASE_MAIL_LAST_SYNC_MS)
+                .remove(KEY_NETEASE_MAIL_CACHE_JSON)
+                .apply()
+        } else {
+            prefs.edit().putBoolean(KEY_NETEASE_MAIL_ENABLED, true).apply()
+        }
+    }
+
+    fun loadNeteaseMailEmail(): String = prefs.getString(KEY_NETEASE_MAIL_EMAIL, "").orEmpty()
+    fun loadNeteaseMailTotal(): Int = prefs.getInt(KEY_NETEASE_MAIL_TOTAL, 0)
+    fun loadNeteaseMailLastSync(): String = prefs.getString(KEY_NETEASE_MAIL_LAST_SYNC, "").orEmpty()
+    fun loadNeteaseMailLastSyncMs(): Long = prefs.getLong(KEY_NETEASE_MAIL_LAST_SYNC_MS, 0L)
+    fun loadNeteaseMailCache(): List<MailSummaryItem> {
+        val raw = prefs.getString(KEY_NETEASE_MAIL_CACHE_JSON, null) ?: return emptyList()
+        return runCatching { json.decodeFromString<List<MailSummaryItem>>(raw) }.getOrDefault(emptyList())
+    }
+
     fun setXiaomiHealth(enabled: Boolean) {
         prefs.edit().apply {
             putBoolean(KEY_MI_HEALTH_ENABLED, enabled)
@@ -283,6 +321,12 @@ internal class ConnectorSettings(context: Context) {
         private const val KEY_NOTIFS_BUFFER_JSON = "notifications_buffer_json"
         private const val KEY_SMS_ENABLED = "sms_enabled"
         private const val KEY_TAOBAO_ENABLED = "taobao_enabled"
+        private const val KEY_NETEASE_MAIL_ENABLED = "netease_mail_enabled"
+        private const val KEY_NETEASE_MAIL_EMAIL = "netease_mail_email"
+        private const val KEY_NETEASE_MAIL_TOTAL = "netease_mail_total"
+        private const val KEY_NETEASE_MAIL_LAST_SYNC = "netease_mail_last_sync"
+        private const val KEY_NETEASE_MAIL_LAST_SYNC_MS = "netease_mail_last_sync_ms"
+        private const val KEY_NETEASE_MAIL_CACHE_JSON = "netease_mail_cache_json"
         private const val KEY_MI_HEALTH_ENABLED = "xiaomi_health_enabled"
         private const val KEY_MI_IMPORT_JSON = "mi_health_import_json"
         private const val KEY_STEP_BASE_DATE = "step_base_date"
@@ -387,6 +431,7 @@ internal data class PhoneConnectorsSnapshot(
     val notifications: NotificationsSnapshot = NotificationsSnapshot(),
     val sms: SmsSnapshot = SmsSnapshot(),
     val taobao: TaobaoExpressSnapshot = TaobaoExpressSnapshot(),
+    val neteaseMail: NeteaseMailSnapshot = NeteaseMailSnapshot(),
     val xiaomiHealth: XiaomiHealthSnapshot = XiaomiHealthSnapshot(),
     val refreshedAt: String = "",
 ) {
@@ -401,11 +446,12 @@ internal data class PhoneConnectorsSnapshot(
             notifications.enabled,
             sms.enabled,
             taobao.enabled,
+            neteaseMail.enabled,
             xiaomiHealth.enabled,
         ).count { it }
 
     companion object {
-        const val TOTAL_CONNECTORS = 10
+        const val TOTAL_CONNECTORS = 11
     }
 }
 
@@ -1147,6 +1193,7 @@ internal class PhoneConnectorsManager(private val context: Context) {
         val notifs = NotificationConnector.readSnapshot(context, settings, cfg.notificationsEnabled)
         val sms = SmsConnector.readSnapshot(context, cfg.smsEnabled)
         val taobao = TaobaoExpressConnector.readSnapshot(context, settings, cfg.taobaoEnabled)
+        val neteaseMail = NeteaseMailConnector.readSnapshot(context, settings, cfg.neteaseMailEnabled)
         val health = XiaomiHealthConnector.readSnapshot(context, settings, cfg.xiaomiHealthEnabled)
         val now = LocalDateTime.now().format(DateTimeFormatter.ofPattern("HH:mm"))
         return PhoneConnectorsSnapshot(
@@ -1159,6 +1206,7 @@ internal class PhoneConnectorsManager(private val context: Context) {
             notifications = notifs,
             sms = sms,
             taobao = taobao,
+            neteaseMail = neteaseMail,
             xiaomiHealth = health,
             refreshedAt = now,
         )
@@ -1212,12 +1260,17 @@ internal class PhoneConnectorsManager(private val context: Context) {
             !cfg.taobaoEnabled -> "未开启"
             NotificationConnector.hasPermission(context) || SmsConnector.hasPermission(context) -> {
                 val sources = listOfNotNull(
-                    if (NotificationConnector.hasPermission(context)) "淘宝/菜鸟通知" else null,
+                    if (NotificationConnector.hasPermission(context)) "淘宝/拼多多/京东/菜鸟通知" else null,
                     if (SmsConnector.hasPermission(context)) "快递短信" else null,
                 ).joinToString("+")
-                "已连接（本机聚合 $sources，可查快递与取件码）"
+                "已连接（本机聚合 $sources，可查快递与取件码，自动过滤广告）"
             }
             else -> "已开启（待授予通知使用权或短信权限以聚合快递动态）"
+        }
+        val neteaseMailState = when {
+            !cfg.neteaseMailEnabled -> "未开启"
+            settings.loadNeteaseMailEmail().isBlank() -> "已开启（待填写网易邮箱地址与 IMAP 授权码）"
+            else -> "已连接（${settings.loadNeteaseMailEmail()}，只读 IMAP，最近同步 ${settings.loadNeteaseMailLastSync().ifBlank { "待同步" }}）"
         }
         val miState = when {
             !cfg.xiaomiHealthEnabled -> "未开启"
@@ -1235,7 +1288,8 @@ internal class PhoneConnectorsManager(private val context: Context) {
             "- 安卓位置：$locationState\n" +
             "- 通知：$notifsState\n" +
             "- 短信：$smsState\n" +
-            "- 淘宝 / 快递：$taobaoState\n" +
+            "- 淘宝 / 拼多多 / 快递：$taobaoState\n" +
+            "- 网易邮箱：$neteaseMailState\n" +
             "- 小米运动健康：$miState\n" +
             "回答“连接了什么应用 / 你支持连接哪些应用 / 某连接状态”时请严格以此实时状态为准，不要漏报已开启项，也不要声称本应用不支持这些内置连接。"
     }
@@ -1252,6 +1306,7 @@ internal class PhoneConnectorsManager(private val context: Context) {
             if (cfg.notificationsEnabled) add("notifications")
             if (cfg.smsEnabled) add("sms")
             if (cfg.taobaoEnabled) add("taobao")
+            if (cfg.neteaseMailEnabled) add("netease_mail")
             if (cfg.xiaomiHealthEnabled) add("health")
         }
     }
@@ -1280,7 +1335,8 @@ internal class PhoneConnectorsManager(private val context: Context) {
         val wantsLocation = cfg.locationEnabled && if (useAgentRoute) "location" in route!!.connectors else (wantsOverview || Regex("我在哪|当前位置|定位|位置|所在城市|城市|附近|周边|这里天气|本地天气|今天天气|天气").containsMatchIn(query))
         val wantsNotifs = cfg.notificationsEnabled && if (useAgentRoute) "notifications" in route!!.connectors else (wantsOverview || Regex("通知|推送|提醒消息|未读消息|刚才.*消息|最近.*通知|梳理.*通知|重要通知").containsMatchIn(query))
         val wantsSms = cfg.smsEnabled && if (useAgentRoute) "sms" in route!!.connectors else (wantsOverview || Regex("短信|取件码|快递|菜鸟|丰巢|驿站|验证码|火车票|高铁|12306|航班|登机|账单短信").containsMatchIn(query))
-        val wantsTaobao = cfg.taobaoEnabled && if (useAgentRoute) "taobao" in route!!.connectors else (wantsOverview || Regex("淘宝|快递|包裹|取件码|菜鸟|丰巢|驿站|发货|派件|物流|签收").containsMatchIn(query))
+        val wantsTaobao = cfg.taobaoEnabled && if (useAgentRoute) "taobao" in route!!.connectors else (wantsOverview || Regex("淘宝|拼多多|京东|快递|包裹|取件码|菜鸟|丰巢|驿站|发货|派件|物流|签收").containsMatchIn(query))
+        val wantsNeteaseMail = cfg.neteaseMailEnabled && if (useAgentRoute) "netease_mail" in route!!.connectors else (wantsOverview || Regex("网易邮箱|163|126|yeah|邮箱|邮件|收件箱|发票|offer", RegexOption.IGNORE_CASE).containsMatchIn(query))
         val wantsHealth = cfg.xiaomiHealthEnabled && if (useAgentRoute) "health" in route!!.connectors else (wantsOverview || Regex("小米健康|运动健康|步数|走了多少|睡眠|睡了多久|心率|运动|健康|卡路里").containsMatchIn(query))
 
         val parts = mutableListOf<String>()
@@ -1388,14 +1444,48 @@ internal class PhoneConnectorsManager(private val context: Context) {
         if (wantsTaobao) {
             val tb = TaobaoExpressConnector.readSnapshot(context, settings, enabled = true)
             if (!tb.hasNotificationPermission && !tb.hasSmsPermission) {
-                parts += "【淘宝 / 快递】已开启连接，但尚未授予「通知使用权」或「短信读取权限」（请在「设置 → 连接应用 → 淘宝 / 快递」授予至少一项即可自动查快递与取件码）。"
+                parts += "【淘宝 / 拼多多 / 快递】已开启连接，但尚未授予「通知使用权」或「短信读取权限」（请在「设置 → 连接应用」授予至少一项即可自动查快递与取件码）。"
             } else {
                 val lines = tb.items.take(15).joinToString("\n") { item ->
                     val codeTag = if (item.pickupCode.isNotBlank()) "【取件码：${item.pickupCode}】" else ""
                     "- [${SmsConnector.formatTime(item.timestampMillis)}] [${item.status}] ${item.courier} $codeTag ${item.summary}（${item.source}）"
                 }
-                parts += "【淘宝 / 快递物流聚合（共 ${tb.items.size} 条，仅本机只读）】\n" +
-                    (lines.ifBlank { "近期暂未捕获到淘宝/菜鸟通知或快递短信（可确认手机短信或淘宝推送权限是否开启）。" })
+                parts += "【淘宝 / 拼多多 / 快递物流聚合（共 ${tb.items.size} 条，仅本机只读）】\n" +
+                    (lines.ifBlank { "近期暂未捕获到淘宝/拼多多/菜鸟通知或快递短信（可确认手机短信或推送权限是否开启）。" })
+            }
+        }
+        if (wantsNeteaseMail) {
+            val email = settings.loadNeteaseMailEmail()
+            val secretStore = NeteaseMailSecretStore(context)
+            val authCode = if (email.isNotBlank()) secretStore.loadAuthCode(email) else null
+            if (email.isBlank() || authCode.isNullOrBlank()) {
+                parts += "【网易邮箱】已开启，但尚未配置邮箱地址与 IMAP 授权码（请在「设置 → 连接应用 → 网易邮箱」配置）。"
+            } else {
+                // Auto-refresh over TLS IMAP if cache is empty or older than 5 minutes
+                val ageMs = System.currentTimeMillis() - settings.loadNeteaseMailLastSyncMs()
+                var mails = settings.loadNeteaseMailCache()
+                if (mails.isEmpty() || ageMs > 5 * 60_000L) {
+                    runCatching {
+                        val sync = NeteaseMailConnector.syncInbox(email, authCode, limit = 20)
+                        settings.saveNeteaseMailSync(email, sync)
+                        mails = sync.recentMails
+                    }
+                }
+                val hits = NeteaseMailConnector.searchCached(mails, effectiveQuery, maxResults = 10)
+                val lines = hits.joinToString("\n") { m ->
+                    val tag = if (m.unseen) "[未读] " else ""
+                    "- [${m.date}] $tag${m.subject}（发件人：${m.from}）"
+                }
+                val wantsBody = Regex("内容|正文|写了什么|说了什么|详情|具体|读一下|看下这封|总结一下这封").containsMatchIn(query)
+                val snippet = if (wantsBody && hits.isNotEmpty()) {
+                    runCatching { NeteaseMailConnector.fetchBodySnippet(email, authCode, hits.first().uid) }
+                        .getOrNull().orEmpty()
+                        .takeIf { it.isNotBlank() }
+                        ?.let { "\n\n最相关邮件「${hits.first().subject}」正文节选：\n$it" }
+                        .orEmpty()
+                } else ""
+                parts += "【网易邮箱（$email，只读 IMAP，收件箱最新匹配 ${hits.size} 封）】\n" +
+                    (lines.ifBlank { "收件箱暂无匹配邮件。" }) + snippet
             }
         }
         if (wantsHealth) {

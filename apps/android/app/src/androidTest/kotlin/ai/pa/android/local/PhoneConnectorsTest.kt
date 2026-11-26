@@ -33,9 +33,10 @@ class PhoneConnectorsTest : InstrumentationTestCase() {
             assertFalse(cfg.notificationsEnabled)
             assertFalse(cfg.smsEnabled)
             assertFalse(cfg.taobaoEnabled)
+            assertFalse(cfg.neteaseMailEnabled)
             assertFalse(cfg.xiaomiHealthEnabled)
             // When connectors are OFF, main chat receives zero private phone data, while still knowing built-in connectors exist.
-            assertEquals("", mgr.chatContextFor("今天日历有什么安排？手机用了多久？查下通讯录、短信、淘宝快递、通知和当前位置", emptyList()))
+            assertEquals("", mgr.chatContextFor("今天日历有什么安排？手机用了多久？查下通讯录、短信、淘宝快递、网易邮箱、通知和当前位置", emptyList()))
             val manifestOff = mgr.statusSummaryPrompt()
             assertTrue(manifestOff.contains("闹钟和计时器：未开启"))
             assertTrue(manifestOff.contains("安卓日历（系统日历）：未开启"))
@@ -45,7 +46,8 @@ class PhoneConnectorsTest : InstrumentationTestCase() {
             assertTrue(manifestOff.contains("安卓位置：未开启"))
             assertTrue(manifestOff.contains("通知：未开启"))
             assertTrue(manifestOff.contains("短信：未开启"))
-            assertTrue(manifestOff.contains("淘宝 / 快递：未开启"))
+            assertTrue(manifestOff.contains("淘宝 / 拼多多 / 快递：未开启"))
+            assertTrue(manifestOff.contains("网易邮箱：未开启"))
             assertTrue(manifestOff.contains("小米运动健康：未开启"))
             // Turning usage stats on makes both manifest and "应用使用情况呢？" reflect it immediately.
             mgr.settings.setUsageStats(true)
@@ -99,9 +101,11 @@ class PhoneConnectorsTest : InstrumentationTestCase() {
         assertEquals(1, train.size)
         assertTrue(train[0].body.contains("G123"))
 
-        // 2b. Taobao & Express structured logistics + pickup code extraction
+        // 2b. Taobao / Pinduoduo / Express structured logistics + promo spam filtering
         val expressNotifs = listOf(
             CapturedNotification("com.taobao.taobao", "淘宝", "物流更新", "您购买的降噪耳机已发货，顺丰速运运单号 SF123456", 3000L),
+            CapturedNotification("com.xunmeng.pinduoduo", "拼多多", "订单发货", "您购买的鼠标垫卖家已发货，圆通快递正在揽收", 2900L),
+            CapturedNotification("com.xunmeng.pinduoduo", "拼多多", "现金打款", "恭喜您获得 100 元现金红包，快来提现领福利！", 2800L),
             CapturedNotification("com.tencent.mm", "微信", "朋友", "晚上一起吃饭吗", 2500L),
         )
         val expressSms = listOf(
@@ -110,7 +114,7 @@ class PhoneConnectorsTest : InstrumentationTestCase() {
             SmsItem("10086", "您的登录验证码为 998877，请勿泄露。", 3200L),
         )
         val expressItems = TaobaoExpressConnector.extractExpressUpdates(expressNotifs, expressSms)
-        assertEquals(3, expressItems.size)
+        assertEquals(4, expressItems.size)
         assertEquals("待取件", expressItems[0].status)
         assertEquals("8-2-1043", expressItems[0].pickupCode)
         assertEquals("菜鸟驿站", expressItems[0].courier)
@@ -119,6 +123,38 @@ class PhoneConnectorsTest : InstrumentationTestCase() {
         assertEquals("丰巢", expressItems[1].courier)
         assertEquals("已发货", expressItems[2].status)
         assertEquals("顺丰", expressItems[2].courier)
+        assertEquals("拼多多通知", expressItems[3].source)
+        assertEquals("圆通", expressItems[3].courier)
+        assertTrue(expressItems.none { it.summary.contains("现金红包") })
+
+        // 2c. NetEase Mail host mapping, RFC 2047 UTF-8/GBK decoding & IMAP FETCH parser
+        assertEquals("imap.163.com", NeteaseMailConnector.resolveImapHost("test@163.com"))
+        assertEquals("imap.126.com", NeteaseMailConnector.resolveImapHost("test@126.com"))
+        assertEquals("imap.yeah.net", NeteaseMailConnector.resolveImapHost("test@yeah.net"))
+        val utf8Subj = "=?UTF-8?B?5a6e6aqM5oql5ZGK5o+Q6YaS?=" // "实验报告提醒"
+        assertEquals("实验报告提醒", NeteaseMailConnector.decodeMimeHeader(utf8Subj))
+        val rawFetch = """
+            * 12 FETCH (UID 501 FLAGS () INTERNALDATE "26-Nov-2026 17:45:00 +0800" BODY[HEADER.FIELDS (FROM SUBJECT DATE)] {90}
+            From: =?UTF-8?B?546L6ICB5biI?= <prof@edu.cn>
+            Subject: =?UTF-8?B?5a6e6aqM5oql5ZGK5o+Q6YaS?=
+            Date: Thu, 26 Nov 2026 17:45:00 +0800
+            )
+            * 13 FETCH (UID 502 FLAGS (\Seen) INTERNALDATE "26-Nov-2026 18:00:00 +0800" BODY[HEADER.FIELDS (FROM SUBJECT DATE)] {70}
+            From: billing@service.com
+            Subject: Invoice November
+            Date: Thu, 26 Nov 2026 18:00:00 +0800
+            )
+        """.trimIndent()
+        val parsedMails = NeteaseMailConnector.parseFetchHeaders(rawFetch)
+        assertEquals(2, parsedMails.size)
+        assertEquals(501L, parsedMails[0].uid)
+        assertTrue(parsedMails[0].unseen)
+        assertTrue(parsedMails[0].from.contains("王老师"))
+        assertEquals("实验报告提醒", parsedMails[0].subject)
+        assertEquals("11-26 17:45", parsedMails[0].date)
+        assertFalse(parsedMails[1].unseen)
+        val matchedMail = NeteaseMailConnector.searchCached(parsedMails, "查下王老师发的实验报告邮件")
+        assertEquals(501L, matchedMail.first().uid)
 
         // 3. Notifications ring buffer & disconnect wipe + dry-run alarm execution
         val real = instrumentation.targetContext

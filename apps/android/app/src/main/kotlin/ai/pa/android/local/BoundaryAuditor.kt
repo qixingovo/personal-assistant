@@ -234,7 +234,8 @@ internal object BoundaryAuditor {
         "location" to "安卓位置（当前所在城市/区县，用于回答当地天气、周边、我在哪、出行建议）",
         "notifications" to "手机通知（近期各 App 推送通知、未读提醒、消息摘要）",
         "sms" to "手机短信（快递取件码、12306/航班票务、验证码、银行账单通知）",
-        "taobao" to "淘宝与快递物流（聚合淘宝/菜鸟通知与快递短信，提取取件码、发货/派件/签收状态）",
+        "taobao" to "淘宝、拼多多、京东与快递物流（聚合电商发货/派件通知与快递取件码短信，自动过滤营销广告）",
+        "netease_mail" to "网易邮箱（163/126/yeah.net 收件箱只读检索，查找邮件、梳理近期重要邮件与正文摘要）",
         "health" to "小米运动健康（步数、睡眠、心率、运动热量）",
     )
 
@@ -244,7 +245,7 @@ internal object BoundaryAuditor {
 {"connectors":[],"search_hint":"","multi_day_usage":false,"reason":"不超过25字的中文理由"}
 规则：
 1. connectors 只能填写提供清单中出现的编号；不需要读取本机数据时返回 []。
-2. 结合自然语义判断，不依赖死板关键词：例如“周末有空吗”选 calendar，“帮我联系王老师”选 contacts 且 search_hint="王老师”，“刚才电脑传来的那个帮我看眼”选 files，“淘宝买的快递到哪了/有几个包裹/取件码是多少”优先选 taobao（若未开则选 sms/notifications），“出门要带伞吗”选 location，“这两天是不是玩手机太久”选 usage 且 multi_day_usage=true。
+2. 结合自然语义判断，不依赖死板关键词：例如“周末有空吗”选 calendar，“帮我联系王老师”选 contacts 且 search_hint="王老师”，“刚才电脑传来的那个帮我看眼”选 files，“淘宝/拼多多买的快递到哪了/有几个包裹/取件码是多少”优先选 taobao（若未开则选 sms/notifications），“最近有什么重要邮件/导师发邮件了吗/发票发邮箱了吗”选 netease_mail，“出门要带伞吗”选 location，“这两天是不是玩手机太久”选 usage 且 multi_day_usage=true。
 3. 若用户问“连了什么应用 / 目前有哪些连接”，把已开启清单全部选入。
 4. search_hint 仅在需要检索具体人名、文件名或短信主题时填写精简关键词，否则为空字符串。"""
 

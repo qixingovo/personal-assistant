@@ -204,6 +204,7 @@ internal class LocalViewModel @JvmOverloads constructor(app: Application, val ru
     var assistantFiles by mutableStateOf<List<AssistantFileRecord>>(emptyList()); private set
     var syncingAssistantFiles by mutableStateOf(false); private set
     var openAssistantFilesHub by mutableStateOf(false)
+    var neteaseMailBusy by mutableStateOf(false); private set
 
     fun refreshConnectors() {
         viewModelScope.launch {
@@ -408,7 +409,66 @@ internal class LocalViewModel @JvmOverloads constructor(app: Application, val ru
                 runtime.connectors.refresh(store.snapshot().rows("todos"))
             }
             connectorsSnapshot = snap
-            connectorMessage = if (!enabled) "已断开淘宝 / 快递连接。" else null
+            connectorMessage = if (!enabled) "已断开淘宝 / 拼多多 / 快递连接。" else null
+        }
+    }
+
+    fun connectNeteaseMail(email: String, authCode: String, onDone: (Boolean) -> Unit = {}) {
+        if (neteaseMailBusy) return
+        viewModelScope.launch {
+            neteaseMailBusy = true
+            try {
+                val (sync, snap) = withContext(Dispatchers.IO) {
+                    val cleanEmail = email.trim().lowercase()
+                    val cleanCode = authCode.trim()
+                    val res = NeteaseMailConnector.syncInbox(cleanEmail, cleanCode, limit = 20)
+                    NeteaseMailSecretStore(getApplication()).saveAuthCode(cleanEmail, cleanCode)
+                    runtime.connectors.settings.saveNeteaseMailSync(cleanEmail, res)
+                    res to runtime.connectors.refresh(store.snapshot().rows("todos"))
+                }
+                connectorsSnapshot = snap
+                connectorMessage = "网易邮箱已连接（共 ${sync.totalInboxCount} 封收件箱邮件，已拉取最近 ${sync.recentMails.size} 封，只读不改未读状态）。"
+                onDone(true)
+            } catch (e: Exception) {
+                connectorMessage = "连接网易邮箱失败：${e.message ?: "请检查邮箱地址、IMAP 开关与授权码"}"
+                onDone(false)
+            } finally {
+                neteaseMailBusy = false
+            }
+        }
+    }
+
+    fun syncNeteaseMail() {
+        if (neteaseMailBusy) return
+        viewModelScope.launch {
+            neteaseMailBusy = true
+            try {
+                val (sync, snap) = withContext(Dispatchers.IO) {
+                    val email = runtime.connectors.settings.loadNeteaseMailEmail()
+                    val code = NeteaseMailSecretStore(getApplication()).loadAuthCode(email)
+                        ?: throw IllegalStateException("请重新填写网易邮箱授权码")
+                    val res = NeteaseMailConnector.syncInbox(email, code, limit = 20)
+                    runtime.connectors.settings.saveNeteaseMailSync(email, res)
+                    res to runtime.connectors.refresh(store.snapshot().rows("todos"))
+                }
+                connectorsSnapshot = snap
+                connectorMessage = "已同步网易邮箱最新 ${sync.recentMails.size} 封收件箱邮件（未读 ${sync.recentMails.count { it.unseen }} 封）。"
+            } catch (e: Exception) {
+                connectorMessage = "同步网易邮箱失败：${e.message ?: "请检查网络或授权码"}"
+            } finally {
+                neteaseMailBusy = false
+            }
+        }
+    }
+
+    fun disconnectNeteaseMail() {
+        viewModelScope.launch {
+            val snap = withContext(Dispatchers.IO) {
+                runtime.connectors.settings.setNeteaseMail(false)
+                runtime.connectors.refresh(store.snapshot().rows("todos"))
+            }
+            connectorsSnapshot = snap
+            connectorMessage = "已断开网易邮箱连接，并彻底清除本机加密授权码与邮件缓存。"
         }
     }
 
