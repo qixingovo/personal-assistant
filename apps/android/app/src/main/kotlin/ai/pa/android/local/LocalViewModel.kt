@@ -211,6 +211,17 @@ internal class LocalViewModel @JvmOverloads constructor(app: Application, val ru
         }
     }
 
+    fun setAlarmClockConnector(enabled: Boolean) {
+        viewModelScope.launch {
+            val snap = withContext(Dispatchers.IO) {
+                runtime.connectors.settings.setAlarmClock(enabled)
+                runtime.connectors.refresh(store.snapshot().rows("todos"))
+            }
+            connectorsSnapshot = snap
+            connectorMessage = if (!enabled) "已断开闹钟和计时器连接。" else "已连接闹钟和计时器，可在对话中直接设置系统闹钟或倒计时。"
+        }
+    }
+
     fun setCalendarConnector(enabled: Boolean, writeEnabled: Boolean? = null) {
         viewModelScope.launch {
             val snap = withContext(Dispatchers.IO) {
@@ -218,7 +229,7 @@ internal class LocalViewModel @JvmOverloads constructor(app: Application, val ru
                 runtime.connectors.refresh(store.snapshot().rows("todos"))
             }
             connectorsSnapshot = snap
-            connectorMessage = if (!enabled) "已断开系统日历连接，停止读取日程。" else null
+            connectorMessage = if (!enabled) "已断开安卓日历连接，停止读取日程。" else null
         }
     }
 
@@ -229,7 +240,97 @@ internal class LocalViewModel @JvmOverloads constructor(app: Application, val ru
                 runtime.connectors.refresh(store.snapshot().rows("todos"))
             }
             connectorsSnapshot = snap
-            connectorMessage = if (!enabled) "已断开应用使用统计，停止本地汇总。" else null
+            connectorMessage = if (!enabled) "已断开安卓使用时间，停止本地汇总。" else null
+        }
+    }
+
+    fun setContactsConnector(enabled: Boolean) {
+        viewModelScope.launch {
+            val snap = withContext(Dispatchers.IO) {
+                runtime.connectors.settings.setContacts(enabled)
+                runtime.connectors.refresh(store.snapshot().rows("todos"))
+            }
+            connectorsSnapshot = snap
+            connectorMessage = if (!enabled) "已断开通讯录连接，停止读取联系人。" else null
+        }
+    }
+
+    fun setFilesConnector(enabled: Boolean) {
+        viewModelScope.launch {
+            val snap = withContext(Dispatchers.IO) {
+                runtime.connectors.settings.setFiles(enabled)
+                runtime.connectors.refresh(store.snapshot().rows("todos"))
+            }
+            connectorsSnapshot = snap
+            connectorMessage = if (!enabled) "已断开安卓文件系统连接，并已释放已授权目录权限。" else null
+        }
+    }
+
+    fun addGrantedFolder(uri: Uri) = action {
+        val app = getApplication<Application>()
+        runCatching {
+            app.contentResolver.takePersistableUriPermission(uri, android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        runtime.connectors.settings.addGrantedFolder(uri)
+        val snap = runtime.connectors.refresh(store.snapshot().rows("todos"))
+        withContext(Dispatchers.Main) {
+            connectorsSnapshot = snap
+            connectorMessage = "已授权目录「${PhoneFilesConnector.labelFromTreeUri(uri)}」，可在对话中检索其中的文件。"
+        }
+    }
+
+    fun removeGrantedFolder(uriStr: String) {
+        viewModelScope.launch {
+            val snap = withContext(Dispatchers.IO) {
+                runtime.connectors.settings.removeGrantedFolder(uriStr)
+                runtime.connectors.refresh(store.snapshot().rows("todos"))
+            }
+            connectorsSnapshot = snap
+            connectorMessage = "已移除该授权目录。"
+        }
+    }
+
+    fun setLocationConnector(enabled: Boolean) {
+        viewModelScope.launch {
+            val snap = withContext(Dispatchers.IO) {
+                runtime.connectors.settings.setLocation(enabled)
+                runtime.connectors.refresh(store.snapshot().rows("todos"))
+            }
+            connectorsSnapshot = snap
+            connectorMessage = if (!enabled) "已断开安卓位置连接，停止读取位置参考。" else null
+        }
+    }
+
+    fun setNotificationsConnector(enabled: Boolean) {
+        viewModelScope.launch {
+            val snap = withContext(Dispatchers.IO) {
+                runtime.connectors.settings.setNotifications(enabled)
+                runtime.connectors.refresh(store.snapshot().rows("todos"))
+            }
+            connectorsSnapshot = snap
+            connectorMessage = if (!enabled) "已断开通知连接，并已清空通知缓存。" else null
+        }
+    }
+
+    fun clearCapturedNotifications() {
+        viewModelScope.launch {
+            val snap = withContext(Dispatchers.IO) {
+                runtime.connectors.settings.clearCapturedNotifications()
+                runtime.connectors.refresh(store.snapshot().rows("todos"))
+            }
+            connectorsSnapshot = snap
+            connectorMessage = "已清空本地通知缓存。"
+        }
+    }
+
+    fun setSmsConnector(enabled: Boolean) {
+        viewModelScope.launch {
+            val snap = withContext(Dispatchers.IO) {
+                runtime.connectors.settings.setSms(enabled)
+                runtime.connectors.refresh(store.snapshot().rows("todos"))
+            }
+            connectorsSnapshot = snap
+            connectorMessage = if (!enabled) "已断开短信连接，停止读取收件箱。" else null
         }
     }
 

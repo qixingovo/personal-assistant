@@ -248,6 +248,18 @@ internal fun LocalApp(
     val calendarPermissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
         m.refreshConnectors()
     }
+    val contactsPermissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
+        m.refreshConnectors()
+    }
+    val locationPermissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
+        m.refreshConnectors()
+    }
+    val smsPermissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
+        m.refreshConnectors()
+    }
+    val openFolderTreeLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        if (uri != null) m.addGrantedFolder(uri)
+    }
     val activityPermissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
         m.refreshConnectors()
     }
@@ -316,6 +328,18 @@ internal fun LocalApp(
                     onRequestCalendarPermission = { write ->
                         val perms = if (write) arrayOf(Manifest.permission.READ_CALENDAR, Manifest.permission.WRITE_CALENDAR) else arrayOf(Manifest.permission.READ_CALENDAR)
                         calendarPermissionLauncher.launch(perms)
+                    },
+                    onRequestContactsPermission = {
+                        contactsPermissionLauncher.launch(Manifest.permission.READ_CONTACTS)
+                    },
+                    onPickFolder = {
+                        openFolderTreeLauncher.launch(null)
+                    },
+                    onRequestLocationPermission = {
+                        locationPermissionLauncher.launch(Manifest.permission.ACCESS_COARSE_LOCATION)
+                    },
+                    onRequestSmsPermission = {
+                        smsPermissionLauncher.launch(Manifest.permission.READ_SMS)
                     },
                     onRequestActivityPermission = {
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {

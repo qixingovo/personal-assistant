@@ -698,6 +698,16 @@ class LocalRuntime(context: Context, val store: LocalStore, val settings: ModelS
                 }
             } catch(e: Exception) { throw IllegalStateException("LOCAL_PLAN_PENDING", e) }
         }
+        // Opt-in System Alarm & Timer connector: execute real Android Clock intent when enabled.
+        val alarmOutcome = SystemAlarmConnector.tryExecuteChatCommand(
+            context = appContext,
+            settings = connectors.settings,
+            userMessage = userMessage,
+            dryRun = LocalReminderScheduler.isIsolatedTestStore(appContext),
+        )
+        if (alarmOutcome.handled && alarmOutcome.receipt.isNotBlank()) {
+            receipts += alarmOutcome.receipt
+        }
         val reminder = ExecutionPolicy.reminderText(userMessage).ifBlank {
             if (auditVerdict.todoDefaultOnTime) "准时提醒" else ""
         }
@@ -707,9 +717,9 @@ class LocalRuntime(context: Context, val store: LocalStore, val settings: ModelS
             priorUsers.takeLast(2).reversed() + priorReplies.reversed()
         } else emptyList()
         val todoGroundingEvidence = (listOf(userMessage) + priorTodoContext).joinToString("\n")
-        val todos = plan.todos.toMutableList()
+        val todos = if (alarmOutcome.handled && alarmOutcome.isTimer) mutableListOf() else plan.todos.toMutableList()
         // An explicit reminder/todo command must not silently fall back to "我在听" when the model omits `todos`.
-        if (todos.isEmpty() && plan.schedules.isEmpty() && plan.tasks.isEmpty() && todoAuthorized) {
+        if (!alarmOutcome.handled && todos.isEmpty() && plan.schedules.isEmpty() && plan.tasks.isEmpty() && todoAuthorized) {
             ExecutionPolicy.extractDirectTodo(userMessage)?.let { todos.add(it) }
         }
         val createdTodoIds = mutableListOf<Pair<String, String>>()

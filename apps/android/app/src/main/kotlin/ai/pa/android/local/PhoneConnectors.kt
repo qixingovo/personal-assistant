@@ -50,22 +50,48 @@ import kotlin.math.abs
  */
 
 internal data class ConnectorConfig(
+    val alarmClockEnabled: Boolean = false,
     val calendarEnabled: Boolean = false,
     val calendarWriteEnabled: Boolean = false,
     val usageStatsEnabled: Boolean = false,
+    val contactsEnabled: Boolean = false,
+    val filesEnabled: Boolean = false,
+    val locationEnabled: Boolean = false,
+    val notificationsEnabled: Boolean = false,
+    val smsEnabled: Boolean = false,
     val xiaomiHealthEnabled: Boolean = false,
 )
 
 internal class ConnectorSettings(context: Context) {
-    private val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val appContext = context.applicationContext ?: context
+    private val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     private val json = Json { ignoreUnknownKeys = true }
 
     fun load(): ConnectorConfig = ConnectorConfig(
+        alarmClockEnabled = prefs.getBoolean(KEY_ALARM_ENABLED, false),
         calendarEnabled = prefs.getBoolean(KEY_CAL_ENABLED, false),
         calendarWriteEnabled = prefs.getBoolean(KEY_CAL_WRITE, false),
         usageStatsEnabled = prefs.getBoolean(KEY_USAGE_ENABLED, false),
+        contactsEnabled = prefs.getBoolean(KEY_CONTACTS_ENABLED, false),
+        filesEnabled = prefs.getBoolean(KEY_FILES_ENABLED, false),
+        locationEnabled = prefs.getBoolean(KEY_LOCATION_ENABLED, false),
+        notificationsEnabled = prefs.getBoolean(KEY_NOTIFS_ENABLED, false),
+        smsEnabled = prefs.getBoolean(KEY_SMS_ENABLED, false),
         xiaomiHealthEnabled = prefs.getBoolean(KEY_MI_HEALTH_ENABLED, false),
     )
+
+    fun setAlarmClock(enabled: Boolean) {
+        prefs.edit().apply {
+            putBoolean(KEY_ALARM_ENABLED, enabled)
+            if (!enabled) remove(KEY_ALARM_LAST_ACTION)
+        }.apply()
+    }
+
+    fun setLastAlarmAction(desc: String) {
+        prefs.edit().putString(KEY_ALARM_LAST_ACTION, desc.take(120)).apply()
+    }
+
+    fun loadLastAlarmAction(): String = prefs.getString(KEY_ALARM_LAST_ACTION, "").orEmpty()
 
     fun setCalendar(enabled: Boolean, writeEnabled: Boolean? = null) {
         prefs.edit().apply {
@@ -77,6 +103,88 @@ internal class ConnectorSettings(context: Context) {
 
     fun setUsageStats(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_USAGE_ENABLED, enabled).apply()
+    }
+
+    fun setContacts(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_CONTACTS_ENABLED, enabled).apply()
+    }
+
+    fun setFiles(enabled: Boolean) {
+        if (!enabled) {
+            for (folder in loadGrantedFolders()) {
+                runCatching {
+                    appContext.contentResolver.releasePersistableUriPermission(
+                        Uri.parse(folder.uri),
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                    )
+                }
+            }
+            prefs.edit().putBoolean(KEY_FILES_ENABLED, false).remove(KEY_FILES_FOLDERS_JSON).apply()
+        } else {
+            prefs.edit().putBoolean(KEY_FILES_ENABLED, true).apply()
+        }
+    }
+
+    fun addGrantedFolder(uri: Uri) {
+        val label = PhoneFilesConnector.labelFromTreeUri(uri)
+        val updated = (loadGrantedFolders().filterNot { it.uri == uri.toString() } + GrantedFolder(uri.toString(), label)).takeLast(5)
+        prefs.edit()
+            .putBoolean(KEY_FILES_ENABLED, true)
+            .putString(KEY_FILES_FOLDERS_JSON, json.encodeToString(updated))
+            .apply()
+    }
+
+    fun removeGrantedFolder(uriStr: String) {
+        runCatching {
+            appContext.contentResolver.releasePersistableUriPermission(
+                Uri.parse(uriStr),
+                Intent.FLAG_GRANT_READ_URI_PERMISSION,
+            )
+        }
+        val updated = loadGrantedFolders().filterNot { it.uri == uriStr }
+        prefs.edit().putString(KEY_FILES_FOLDERS_JSON, json.encodeToString(updated)).apply()
+    }
+
+    fun loadGrantedFolders(): List<GrantedFolder> {
+        val raw = prefs.getString(KEY_FILES_FOLDERS_JSON, null) ?: return emptyList()
+        return runCatching { json.decodeFromString<List<GrantedFolder>>(raw) }.getOrDefault(emptyList())
+    }
+
+    fun setLocation(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_LOCATION_ENABLED, enabled).apply()
+    }
+
+    fun setNotifications(enabled: Boolean) {
+        prefs.edit().apply {
+            putBoolean(KEY_NOTIFS_ENABLED, enabled)
+            if (!enabled) remove(KEY_NOTIFS_BUFFER_JSON)
+        }.apply()
+    }
+
+    fun appendCapturedNotification(item: CapturedNotification) {
+        val current = loadCapturedNotifications()
+        val isDup = current.any {
+            it.packageName == item.packageName &&
+                it.title == item.title &&
+                it.text == item.text &&
+                abs(it.timestampMillis - item.timestampMillis) < 60_000L
+        }
+        if (isDup) return
+        val next = (current + item).sortedBy { it.timestampMillis }.takeLast(40)
+        prefs.edit().putString(KEY_NOTIFS_BUFFER_JSON, json.encodeToString(next)).apply()
+    }
+
+    fun loadCapturedNotifications(): List<CapturedNotification> {
+        val raw = prefs.getString(KEY_NOTIFS_BUFFER_JSON, null) ?: return emptyList()
+        return runCatching { json.decodeFromString<List<CapturedNotification>>(raw) }.getOrDefault(emptyList())
+    }
+
+    fun clearCapturedNotifications() {
+        prefs.edit().remove(KEY_NOTIFS_BUFFER_JSON).apply()
+    }
+
+    fun setSms(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_SMS_ENABLED, enabled).apply()
     }
 
     fun setXiaomiHealth(enabled: Boolean) {
@@ -134,9 +242,18 @@ internal class ConnectorSettings(context: Context) {
 
     companion object {
         private const val PREFS_NAME = "phone_connectors_v1"
+        private const val KEY_ALARM_ENABLED = "alarm_clock_enabled"
+        private const val KEY_ALARM_LAST_ACTION = "alarm_last_action"
         private const val KEY_CAL_ENABLED = "calendar_enabled"
         private const val KEY_CAL_WRITE = "calendar_write_enabled"
         private const val KEY_USAGE_ENABLED = "usage_stats_enabled"
+        private const val KEY_CONTACTS_ENABLED = "contacts_enabled"
+        private const val KEY_FILES_ENABLED = "files_enabled"
+        private const val KEY_FILES_FOLDERS_JSON = "files_folders_json"
+        private const val KEY_LOCATION_ENABLED = "location_enabled"
+        private const val KEY_NOTIFS_ENABLED = "notifications_enabled"
+        private const val KEY_NOTIFS_BUFFER_JSON = "notifications_buffer_json"
+        private const val KEY_SMS_ENABLED = "sms_enabled"
         private const val KEY_MI_HEALTH_ENABLED = "xiaomi_health_enabled"
         private const val KEY_MI_IMPORT_JSON = "mi_health_import_json"
         private const val KEY_STEP_BASE_DATE = "step_base_date"
@@ -232,13 +349,33 @@ internal data class XiaomiHealthSnapshot(
 )
 
 internal data class PhoneConnectorsSnapshot(
+    val alarmClock: SystemAlarmSnapshot = SystemAlarmSnapshot(),
     val calendar: CalendarSnapshot = CalendarSnapshot(),
     val usage: AppUsageSnapshot = AppUsageSnapshot(),
+    val contacts: ContactsSnapshot = ContactsSnapshot(),
+    val files: PhoneFilesSnapshot = PhoneFilesSnapshot(),
+    val location: LocationSnapshot = LocationSnapshot(),
+    val notifications: NotificationsSnapshot = NotificationsSnapshot(),
+    val sms: SmsSnapshot = SmsSnapshot(),
     val xiaomiHealth: XiaomiHealthSnapshot = XiaomiHealthSnapshot(),
     val refreshedAt: String = "",
 ) {
     val enabledCount: Int
-        get() = listOf(calendar.enabled, usage.enabled, xiaomiHealth.enabled).count { it }
+        get() = listOf(
+            alarmClock.enabled,
+            calendar.enabled,
+            usage.enabled,
+            contacts.enabled,
+            files.enabled,
+            location.enabled,
+            notifications.enabled,
+            sms.enabled,
+            xiaomiHealth.enabled,
+        ).count { it }
+
+    companion object {
+        const val TOTAL_CONNECTORS = 9
+    }
 }
 
 internal object SystemCalendarConnector {
@@ -970,16 +1107,34 @@ internal class PhoneConnectorsManager(private val context: Context) {
 
     suspend fun refresh(todos: List<JsonObject>): PhoneConnectorsSnapshot {
         val cfg = settings.load()
+        val alarm = SystemAlarmConnector.readSnapshot(context, cfg.alarmClockEnabled, settings.loadLastAlarmAction())
         val cal = SystemCalendarConnector.readSnapshot(context, cfg.calendarEnabled, cfg.calendarWriteEnabled, todos)
         val usage = AppUsageConnector.readSnapshot(context, cfg.usageStatsEnabled)
+        val contacts = ContactsConnector.readSnapshot(context, cfg.contactsEnabled)
+        val files = PhoneFilesConnector.readSnapshot(context, settings, cfg.filesEnabled)
+        val location = LocationConnector.readSnapshot(context, cfg.locationEnabled)
+        val notifs = NotificationConnector.readSnapshot(context, settings, cfg.notificationsEnabled)
+        val sms = SmsConnector.readSnapshot(context, cfg.smsEnabled)
         val health = XiaomiHealthConnector.readSnapshot(context, settings, cfg.xiaomiHealthEnabled)
         val now = LocalDateTime.now().format(DateTimeFormatter.ofPattern("HH:mm"))
-        return PhoneConnectorsSnapshot(calendar = cal, usage = usage, xiaomiHealth = health, refreshedAt = now)
+        return PhoneConnectorsSnapshot(
+            alarmClock = alarm,
+            calendar = cal,
+            usage = usage,
+            contacts = contacts,
+            files = files,
+            location = location,
+            notifications = notifs,
+            sms = sms,
+            xiaomiHealth = health,
+            refreshedAt = now,
+        )
     }
 
     /** Lightweight capability & live connection status manifest always injected into main chat (contains zero private data when OFF). */
     fun statusSummaryPrompt(): String {
         val cfg = settings.load()
+        val alarmState = if (cfg.alarmClockEnabled) "已连接（可在对话中直接设置系统闹钟与倒计时）" else "未开启"
         val calState = when {
             !cfg.calendarEnabled -> "未开启"
             !SystemCalendarConnector.hasReadPermission(context) -> "已开启（待授予系统日历读取权限）"
@@ -991,6 +1146,31 @@ internal class PhoneConnectorsManager(private val context: Context) {
             !AppUsageConnector.hasPermission(context) -> "已开启（待在系统设置授予「使用情况访问权限」）"
             else -> "已连接（已授权，本机本地汇总）"
         }
+        val contactsState = when {
+            !cfg.contactsEnabled -> "未开启"
+            !ContactsConnector.hasPermission(context) -> "已开启（待授予通讯录读取权限）"
+            else -> "已连接（只读，可检索联系人与电话/邮箱）"
+        }
+        val filesState = when {
+            !cfg.filesEnabled -> "未开启"
+            settings.loadGrantedFolders().isEmpty() -> "已开启（待选择授权目录）"
+            else -> "已连接（已授权 ${settings.loadGrantedFolders().size} 个目录，只读检索）"
+        }
+        val locationState = when {
+            !cfg.locationEnabled -> "未开启"
+            !LocationConnector.hasPermission(context) -> "已开启（待授予大致位置权限）"
+            else -> "已连接（按需获取当前城市/区域参考）"
+        }
+        val notifsState = when {
+            !cfg.notificationsEnabled -> "未开启"
+            !NotificationConnector.hasPermission(context) -> "已开启（待在系统设置授予「通知使用权」）"
+            else -> "已连接（已缓存近期 ${settings.loadCapturedNotifications().size} 条通知）"
+        }
+        val smsState = when {
+            !cfg.smsEnabled -> "未开启"
+            !SmsConnector.hasPermission(context) -> "已开启（待授予短信读取权限）"
+            else -> "已连接（只读，可查找取件码/车票/通知短信）"
+        }
         val miState = when {
             !cfg.xiaomiHealthEnabled -> "未开启"
             XiaomiHealthConnector.hasHealthConnectPermissions(context) -> "已连接（系统健康连接已授权）"
@@ -999,8 +1179,14 @@ internal class PhoneConnectorsManager(private val context: Context) {
             else -> "已开启（暂未授权健康连接或导入数据）"
         }
         return "当前手机内置「连接应用」实时状态（用户可在「设置 → 连接应用」或「资料 → 右上角菜单 → 连接应用」开启或断开）：\n" +
-            "- 系统日历：$calState\n" +
-            "- 手机应用使用统计：$usageState\n" +
+            "- 闹钟和计时器：$alarmState\n" +
+            "- 安卓使用时间（手机应用使用统计）：$usageState\n" +
+            "- 安卓日历（系统日历）：$calState\n" +
+            "- 通讯录：$contactsState\n" +
+            "- 安卓文件系统：$filesState\n" +
+            "- 安卓位置：$locationState\n" +
+            "- 通知：$notifsState\n" +
+            "- 短信：$smsState\n" +
             "- 小米运动健康：$miState\n" +
             "回答“连接了什么应用 / 你支持连接哪些应用 / 某连接状态”时请严格以此实时状态为准，不要漏报已开启项，也不要声称本应用不支持这些内置连接。"
     }
@@ -1008,14 +1194,26 @@ internal class PhoneConnectorsManager(private val context: Context) {
     /** Controlled, opt-in, read-only phone connector context for main chat. Returns empty unless connector is ON and query matches. */
     suspend fun chatContextFor(query: String, todos: List<JsonObject>): String {
         val cfg = settings.load()
-        if (!cfg.calendarEnabled && !cfg.usageStatsEnabled && !cfg.xiaomiHealthEnabled) return ""
+        val anyEnabled = cfg.alarmClockEnabled || cfg.calendarEnabled || cfg.usageStatsEnabled ||
+            cfg.contactsEnabled || cfg.filesEnabled || cfg.locationEnabled ||
+            cfg.notificationsEnabled || cfg.smsEnabled || cfg.xiaomiHealthEnabled
+        if (!anyEnabled) return ""
+
         val wantsOverview = Regex("连接.*应用|连了什么|连接了什么|应用连接|有哪些连接|还有连接").containsMatchIn(query)
         val wantsCal = cfg.calendarEnabled && (wantsOverview || Regex("日历|日程|课表|会议|安排|冲突|今天有什么|明天有什么|这周有什么").containsMatchIn(query))
         val wantsUsage = cfg.usageStatsEnabled && (wantsOverview || Regex("应用使用|使用情况|使用记录|手机使用|使用时长|屏幕时间|玩了多久|用了哪些|应用统计|沉迷|复盘|今日总结|app.*使用|软件.*使用", RegexOption.IGNORE_CASE).containsMatchIn(query))
+        val wantsContacts = cfg.contactsEnabled && (wantsOverview || Regex("通讯录|联系人|联系方式|电话号码|手机号|电话|号码|找.*联系|查.*电话|打给").containsMatchIn(query))
+        val wantsFiles = cfg.filesEnabled && (wantsOverview || Regex("手机文件|文件系统|本地文件|下载目录|文件夹|找.*文件|查.*文件|pdf|docx|文档|手机里.*(?:文件|文档|资料)", RegexOption.IGNORE_CASE).containsMatchIn(query))
+        val wantsLocation = cfg.locationEnabled && (wantsOverview || Regex("我在哪|当前位置|定位|位置|所在城市|城市|附近|周边|这里天气|本地天气|今天天气|天气").containsMatchIn(query))
+        val wantsNotifs = cfg.notificationsEnabled && (wantsOverview || Regex("通知|推送|提醒消息|未读消息|刚才.*消息|最近.*通知|梳理.*通知|重要通知").containsMatchIn(query))
+        val wantsSms = cfg.smsEnabled && (wantsOverview || Regex("短信|取件码|快递|菜鸟|丰巢|驿站|验证码|火车票|高铁|12306|航班|登机|账单短信").containsMatchIn(query))
         val wantsHealth = cfg.xiaomiHealthEnabled && (wantsOverview || Regex("小米健康|运动健康|步数|走了多少|睡眠|睡了多久|心率|运动|健康|卡路里").containsMatchIn(query))
-        if (!wantsCal && !wantsUsage && !wantsHealth) return ""
 
         val parts = mutableListOf<String>()
+        if (wantsOverview && cfg.alarmClockEnabled) {
+            val last = settings.loadLastAlarmAction()
+            parts += "【闹钟和计时器】已开启，可在对话中直接设置系统闹钟或开始倒计时。" + (if (last.isNotBlank()) "（$last）" else "")
+        }
         if (wantsCal) {
             val cal = SystemCalendarConnector.readSnapshot(context, enabled = true, writeEnabled = cfg.calendarWriteEnabled, todos = todos)
             if (cal.hasReadPermission) {
@@ -1025,10 +1223,10 @@ internal class PhoneConnectorsManager(private val context: Context) {
                 val conflictText = if (cal.conflicts.isNotEmpty()) {
                     "\n时间冲突提示：\n" + cal.conflicts.joinToString("\n") { "- ${it.reason}" }
                 } else ""
-                parts += "【系统日历（只读，未来 7 天共 ${cal.upcomingEvents.size} 条）】\n" +
+                parts += "【安卓日历（只读，未来 7 天共 ${cal.upcomingEvents.size} 条）】\n" +
                     (lines.ifBlank { "未来 7 天暂无系统日历事件。" }) + conflictText
             } else {
-                parts += "【系统日历】已开启连接，但尚未授予系统日历读取权限（请在「设置 → 连接应用」授权）。"
+                parts += "【安卓日历】已开启连接，但尚未授予系统日历读取权限（请在「设置 → 连接应用」授权）。"
             }
         }
         if (wantsUsage) {
@@ -1048,6 +1246,69 @@ internal class PhoneConnectorsManager(private val context: Context) {
                 } else {
                     parts += "【手机应用使用统计】已开启连接，但尚未在系统设置授予「使用情况访问权限」（请在「设置 → 连接应用」点击授权）。"
                 }
+            }
+        }
+        if (wantsContacts) {
+            if (ContactsConnector.hasPermission(context)) {
+                val hits = ContactsConnector.searchForChat(context, query)
+                val lines = hits.joinToString("\n") { c ->
+                    val info = listOfNotNull(
+                        c.phone.takeIf { it.isNotBlank() }?.let { "电话：$it" },
+                        c.email.takeIf { it.isNotBlank() }?.let { "邮箱：$it" },
+                    ).joinToString("，")
+                    "- ${c.name}" + (if (info.isNotBlank()) "（$info）" else "")
+                }
+                parts += "【通讯录（只读检索结果，共 ${hits.size} 条）】\n" + (lines.ifBlank { "未在通讯录中找到匹配联系人。" })
+            } else {
+                parts += "【通讯录】已开启连接，但尚未授予通讯录读取权限（请在「设置 → 连接应用」授权）。"
+            }
+        }
+        if (wantsFiles) {
+            val folders = settings.loadGrantedFolders()
+            if (folders.isEmpty()) {
+                parts += "【安卓文件系统】已开启连接，但尚未授权任何手机目录（请在「设置 → 连接应用 → 安卓文件系统」选择目录）。"
+            } else {
+                val (files, excerpt) = PhoneFilesConnector.searchForChat(context, settings, query)
+                val lines = files.joinToString("\n") { f ->
+                    val sz = PhoneFilesConnector.formatSize(f.sizeBytes).let { if (it.isBlank()) "" else "，$it" }
+                    "- ${f.name}（目录：${f.folderLabel}$sz）"
+                }
+                parts += "【安卓文件系统（已授权 ${folders.size} 个目录，匹配 ${files.size} 个文件）】\n" +
+                    (lines.ifBlank { "已授权目录下暂未找到匹配文件。" }) +
+                    (if (excerpt.isNotBlank()) "\n\n$excerpt" else "")
+            }
+        }
+        if (wantsLocation) {
+            val loc = LocationConnector.readSnapshot(context, enabled = true)
+            parts += when {
+                !loc.hasPermission -> "【安卓位置】已开启连接，但尚未授予位置权限（请在「设置 → 连接应用」授权）。"
+                loc.placeLabel.isNotBlank() -> "【安卓位置（大致位置参考）】当前位置：${loc.placeLabel}（更新时间：${loc.updatedAt}）"
+                else -> "【安卓位置】已开启连接，但暂未读到最近位置（${loc.error}）。"
+            }
+        }
+        if (wantsNotifs) {
+            val notifs = NotificationConnector.readSnapshot(context, settings, enabled = true)
+            if (!notifs.hasPermission) {
+                parts += "【通知】已开启连接，但尚未在系统设置开启「通知使用权」（请在「设置 → 连接应用」授权）。"
+            } else {
+                val lines = notifs.recent.take(20).joinToString("\n") { n ->
+                    val t = SmsConnector.formatTime(n.timestampMillis)
+                    val body = listOf(n.title, n.text).filter { it.isNotBlank() }.joinToString("：")
+                    "- [$t] ${n.appName}：$body"
+                }
+                parts += "【手机近期通知（共 ${notifs.recent.size} 条，仅展示最近 20 条）】\n" +
+                    (lines.ifBlank { "开启后暂未收到新的系统通知。" })
+            }
+        }
+        if (wantsSms) {
+            if (!SmsConnector.hasPermission(context)) {
+                parts += "【短信】已开启连接，但尚未授予短信读取权限（请在「设置 → 连接应用」授权）。"
+            } else {
+                val hits = SmsConnector.searchForChat(context, query)
+                val lines = hits.joinToString("\n") { m ->
+                    "- [${SmsConnector.formatTime(m.timestampMillis)}] ${m.sender}：${m.body}"
+                }
+                parts += "【短信（只读检索结果，共 ${hits.size} 条）】\n" + (lines.ifBlank { "收件箱中未找到相关短信。" })
             }
         }
         if (wantsHealth) {
