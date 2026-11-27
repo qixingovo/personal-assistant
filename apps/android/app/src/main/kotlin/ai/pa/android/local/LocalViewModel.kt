@@ -48,6 +48,7 @@ internal class LocalViewModel @JvmOverloads constructor(app: Application, val ru
     var computerAddress by mutableStateOf(computer.address); private set
     var computerStatus by mutableStateOf(""); private set
     var codingArtifacts by mutableStateOf<Map<String, CodingArtifacts>>(emptyMap()); private set
+    var codingProgress by mutableStateOf<Map<String, RemoteTaskProgress>>(emptyMap()); private set
 
     fun saveComputer(address: String, token: String, clear: Boolean) = action {
         computer.save(address, token, clear)
@@ -82,8 +83,12 @@ internal class LocalViewModel @JvmOverloads constructor(app: Application, val ru
     private suspend fun applyComputerDetail(id: String, detail: JsonObject): Boolean {
         val remote = detail["task"] as? JsonObject ?: error("电脑任务响应格式错误")
         val artifacts = ComputerBridge.parseArtifacts(detail)
-        if (artifacts != null) {
-            withContext(Dispatchers.Main) { codingArtifacts = codingArtifacts + (id to artifacts) }
+        val progress = ComputerBridge.parseProgress(detail)
+        withContext(Dispatchers.Main) {
+            codingProgress = codingProgress + (id to progress)
+            if (artifacts != null) {
+                codingArtifacts = codingArtifacts + (id to artifacts)
+            }
         }
         val localTask = store.snapshot().rows("tasks").firstOrNull { it.str("id") == id }
         val title = localTask?.str("title").orEmpty().ifBlank { "电脑任务" }
@@ -148,6 +153,20 @@ internal class LocalViewModel @JvmOverloads constructor(app: Application, val ru
     fun cancelComputer(id: String) = action {
         computer.cancel(id); store.appendTaskEvent(id, "state", "停止请求已发送到电脑；请读取电脑状态核对。")
     }
+    fun steerComputerTask(id: String, message: String, mode: String = "queue") = action {
+        val clean = message.trim()
+        require(clean.isNotEmpty()) { "请输入纠偏指令" }
+        computer.steer(id, clean, mode)
+        store.appendTaskEvent(id, "state", if (mode == "interrupt") "已发送打断纠偏：$clean" else "已发送排队纠偏：$clean")
+        val detail = runCatching { computer.read(id) }.getOrNull()
+        if (detail != null) applyComputerDetail(id, detail)
+    }
+    fun resolveComputerApproval(id: String, tokenId: String, approve: Boolean) = action {
+        computer.resolveApproval(id, tokenId, approve)
+        store.appendTaskEvent(id, "state", if (approve) "已在手机批准一次高风险操作（$tokenId）" else "已在手机拒绝高风险操作（$tokenId）")
+        val detail = runCatching { computer.read(id) }.getOrNull()
+        if (detail != null) applyComputerDetail(id, detail)
+    }
     var data by mutableStateOf(emptyObject); private set
     var files by mutableStateOf<List<JsonObject>>(emptyList()); private set
     var libraryDocuments by mutableStateOf<List<LibraryDocument>>(emptyList()); private set
@@ -199,6 +218,8 @@ internal class LocalViewModel @JvmOverloads constructor(app: Application, val ru
 
     var toolPermissions by mutableStateOf(ToolPermissionsView()); private set
     var toolAuditRecords by mutableStateOf<List<ToolAuditRecord>>(emptyList()); private set
+    var firecrawlTestStatus by mutableStateOf(""); private set
+    var firecrawlTesting by mutableStateOf(false); private set
     var connectorsSnapshot by mutableStateOf(PhoneConnectorsSnapshot()); private set
     var connectorMessage by mutableStateOf<String?>(null)
     var assistantFiles by mutableStateOf<List<AssistantFileRecord>>(emptyList()); private set
@@ -951,6 +972,43 @@ internal class LocalViewModel @JvmOverloads constructor(app: Application, val ru
         }
     }
 
+    fun saveFirecrawlSettings(baseUrl: String, apiKey: String, clearKey: Boolean, fallbackDeepSeek: Boolean = true) = action {
+        runtime.toolSettings.saveFirecrawl(baseUrl, apiKey, clearKey, fallbackDeepSeek)
+        val perms = runtime.toolSettings.view()
+        withContext(Dispatchers.Main) {
+            toolPermissions = perms
+            firecrawlTestStatus = "已保存 Firecrawl 配置"
+        }
+    }
+
+    fun testFirecrawlSettings(baseUrl: String, apiKey: String, clearKey: Boolean, fallbackDeepSeek: Boolean = true) {
+        if (busy || firecrawlTesting) return
+        firecrawlTesting = true
+        firecrawlTestStatus = "正在测试 Firecrawl 连接…"
+        viewModelScope.launch {
+            try {
+                val needSave = apiKey.isNotBlank() || clearKey ||
+                    baseUrl.trim() != toolPermissions.firecrawl.baseUrl ||
+                    fallbackDeepSeek != toolPermissions.firecrawl.fallbackDeepSeek
+                if (needSave) {
+                    val perms = withContext(Dispatchers.IO) {
+                        runtime.toolSettings.saveFirecrawl(baseUrl, apiKey, clearKey, fallbackDeepSeek)
+                        runtime.toolSettings.view()
+                    }
+                    toolPermissions = perms
+                }
+                val result = withContext(Dispatchers.IO) { runtime.testFirecrawlConnection() }
+                firecrawlTestStatus = "✅ $result"
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                firecrawlTestStatus = "❌ ${e.message ?: "Firecrawl 连接测试失败"}"
+            } finally {
+                firecrawlTesting = false
+            }
+        }
+    }
+
     fun clearToolAuditRecords() {
         viewModelScope.launch {
             withContext(Dispatchers.IO) { runtime.toolSettings.clearRecords() }
@@ -1529,9 +1587,17 @@ internal class LocalViewModel @JvmOverloads constructor(app: Application, val ru
             withContext(Dispatchers.Main) { if (selectedTask == id) selectedTask = null }
         }
     }
-    fun createTask(title: String, prompt: String, kind: String, domain: String) = action {
+    fun createTask(
+        title: String,
+        prompt: String,
+        kind: String,
+        domain: String,
+        role: String = "implement",
+        pipeline: Boolean = false,
+        scopePaths: List<String> = emptyList(),
+    ) = action {
         require(title.isNotBlank() && prompt.isNotBlank()) { "请填写标题和需求" }
-        store.createTask(title.trim(), prompt.trim(), kind, domain)
+        store.createTask(title.trim(), prompt.trim(), kind, domain, role = role, pipeline = pipeline, scopePaths = scopePaths)
     }
     fun createSchedule(
         title: String,

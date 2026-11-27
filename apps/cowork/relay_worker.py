@@ -92,7 +92,14 @@ def login_account(endpoint: str, username: str, password: str, session_path: Pat
 def run_relay_loop(session_path: Path = SESSION_FILE, poll_seconds: float = 4.0) -> None:
     sys.path.insert(0, str(APP_ROOT))
     import uvicorn
-    from coding_runner import detect_dsh_command, get_preferred_runner, run_external_cli_coding_task
+    from agent_guards import TaskPacket
+    from coding_runner import (
+        detect_dsh_command,
+        get_preferred_runner,
+        run_external_cli_coding_task,
+        run_local_coding_task,
+        run_verified_coding_pipeline,
+    )
     from server import Workbench, make_app
 
     wb = Workbench()
@@ -122,25 +129,123 @@ def run_relay_loop(session_path: Path = SESSION_FILE, poll_seconds: float = 4.0)
         worker_dir = DATA / 'workers' / tid
         headers = {'Authorization': f"Bearer {sess['token']}"}
         base = sess['endpoint'].rstrip('/')
+        task_role = str(task.get('role') or 'implement')
+        task_pipeline = bool(task.get('pipeline', False))
+        raw_scopes = task.get('scopePaths') or task.get('scope_paths') or []
+        task_scopes = [str(s).strip() for s in raw_scopes if str(s).strip()] if isinstance(raw_scopes, list) else []
+
         wb.upsert_relay_task(
             tid,
             title=task.get('title', '编程任务'),
             prompt=task.get('prompt', ''),
             status='running',
             event_type='tool_start',
-            event_content='收到手机端任务，正在本机 DeepSeek Harness 执行…',
+            event_content=f'收到手机端任务（角色：{task_role}），正在本机执行…',
         )
+
+        def push_remote_event(kind: str, payload: dict) -> None:
+            wb.event(tid, kind, **payload)
+            try:
+                requests.post(
+                    f'{base}/workbench/tasks/{tid}/events',
+                    headers=headers,
+                    json={
+                        'type': kind,
+                        'tool': payload.get('tool', ''),
+                        'status': payload.get('status', ''),
+                        'arguments': str(payload.get('arguments') or '')[:600],
+                        'content': str(payload.get('content') or '')[:3500],
+                    },
+                    timeout=5,
+                )
+            except Exception:
+                pass
+
+        def publish_approval(rec: dict) -> None:
+            try:
+                requests.post(
+                    f'{base}/workbench/tasks/{tid}/approvals',
+                    headers=headers,
+                    json={
+                        'tokenId': rec['token_id'],
+                        'tool': rec['tool'],
+                        'argsSummary': rec['args_summary'],
+                        'reason': rec['reason'],
+                        'expiresAt': rec['expires_at'],
+                    },
+                    timeout=8,
+                )
+            except Exception:
+                pass
+
+        approval_cb = lambda tname, targs, reason: wb._request_approval(
+            tid, tname, targs, reason, remote_hook=publish_approval
+        )
+
         try:
             active_runner = get_preferred_runner(DATA) if os.environ.get('COWORK_CODING_RUNNER', 'auto').lower() != 'local' else 'local'
-            outcome = run_external_cli_coding_task(
-                runner_id=active_runner,
-                task_id=tid,
-                title=task.get('title', '编程任务'),
-                prompt=task.get('prompt', ''),
-                worker_dir=worker_dir,
-                on_event=lambda _k, _p: None,
-                is_cancelled=cancel_ev.is_set,
-            )
+            policies = wb.tool_policies()
+            if active_runner == 'local':
+                if task_pipeline:
+                    outcome = run_verified_coding_pipeline(
+                        task_id=tid,
+                        title=task.get('title', '编程任务'),
+                        prompt=task.get('prompt', ''),
+                        worker_dir=worker_dir,
+                        on_event=push_remote_event,
+                        is_cancelled=cancel_ev.is_set,
+                        scope_paths=task_scopes,
+                        steer_queue=lambda: wb._pop_steers(tid),
+                        tool_policies=policies,
+                        approval_handler=approval_cb,
+                    )
+                else:
+                    pkt = TaskPacket(task_id=tid, role=task_role, goal=task.get('prompt', ''), scope_paths=task_scopes)
+                    outcome = run_local_coding_task(
+                        task_id=tid,
+                        title=task.get('title', '编程任务'),
+                        prompt=task.get('prompt', ''),
+                        worker_dir=worker_dir,
+                        on_event=push_remote_event,
+                        is_cancelled=cancel_ev.is_set,
+                        role=task_role,
+                        task_packet=pkt,
+                        steer_queue=lambda: wb._pop_steers(tid),
+                        tool_policies=policies,
+                        approval_handler=approval_cb,
+                    )
+            else:
+                active_prompt = task.get('prompt', '')
+                outcome = None
+                cli_abort_cb = lambda: cancel_ev.is_set() or wb.is_interrupted(tid)
+                for _cli_pass in range(4):
+                    interrupted_only = False
+                    try:
+                        outcome = run_external_cli_coding_task(
+                            runner_id=active_runner,
+                            task_id=tid,
+                            title=task.get('title', '编程任务'),
+                            prompt=active_prompt,
+                            worker_dir=worker_dir,
+                            on_event=push_remote_event,
+                            is_cancelled=cli_abort_cb,
+                        )
+                    except RuntimeError:
+                        if wb.is_interrupted(tid) and not cancel_ev.is_set():
+                            interrupted_only = True
+                        else:
+                            raise
+                    if cancel_ev.is_set():
+                        break
+                    pending_steers = wb._pop_steers(tid)
+                    if not pending_steers:
+                        break
+                    steer_text = '\n'.join(f'- {s}' for s in pending_steers)
+                    msg_note = '收到手机打断纠偏，正在带新指令续接会话…' if interrupted_only else '收到手机排队纠偏，自动续接执行…'
+                    push_remote_event('state', {'content': msg_note})
+                    active_prompt = f'用户实时纠偏补充：\n{steer_text}\n\n请基于当前工作区现状继续调整。'
+                if outcome is None:
+                    raise RuntimeError('任务已取消')
             dsh_sid_file = worker_dir / 'outputs' / 'dsh_session.txt'
             dsh_sid = dsh_sid_file.read_text(encoding='utf-8').strip() if dsh_sid_file.is_file() else ''
             final_status = 'cancelled' if cancel_ev.is_set() else 'completed'
@@ -164,6 +269,7 @@ def run_relay_loop(session_path: Path = SESSION_FILE, poll_seconds: float = 4.0)
                     'artifacts': {
                         'workspace': str(dsh_workspace),
                         'runner': active_runner,
+                        'role': task_role,
                         'dsh_session_id': dsh_sid,
                         'changed_files': outcome.changed_files,
                         'tests_passed': outcome.tests_passed,
@@ -233,6 +339,21 @@ def run_relay_loop(session_path: Path = SESSION_FILE, poll_seconds: float = 4.0)
                             ev = active_cancel.get(cid)
                             if ev:
                                 ev.set()
+                    for ctrl in data.get('active_controls') or []:
+                        ctid = str(ctrl.get('task_id') or '')
+                        if not ctid:
+                            continue
+                        for st in ctrl.get('steers') or []:
+                            try:
+                                wb.steer(ctid, str(st.get('message') or ''), mode=str(st.get('mode') or 'queue'))
+                            except Exception:
+                                pass
+                        for ap in ctrl.get('approvals') or []:
+                            dec = 'approve' if ap.get('status') == 'approved' else 'deny'
+                            try:
+                                wb.resolve_approval(ctid, str(ap.get('token_id') or ''), dec)
+                            except Exception:
+                                pass
                     task = data.get('task')
                     if task and task.get('id'):
                         threading.Thread(target=execute_task, args=(sess, task), daemon=True).start()

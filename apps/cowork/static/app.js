@@ -2,6 +2,7 @@
   const state = {
     view: 'tasks',
     showArchived: false,
+    onlyOngoing: false,
     search: '',
     libSearch: '',
     tasks: [],
@@ -15,6 +16,13 @@
     libSavedContent: '',
     runners: [],
     activeRunner: 'dsh',
+  };
+
+  const roleLabels = {
+    implement: '开发',
+    explore: '只读探索',
+    plan: '方案规划',
+    verification: '只读验收',
   };
 
   const $ = (id) => document.getElementById(id);
@@ -178,11 +186,18 @@
 
   function visibleTasks() {
     const q = state.search.trim().toLowerCase();
-    return state.tasks.filter((t) => {
+    const ongoingStatuses = new Set(['running', 'queued', 'cancelling']);
+    const list = state.tasks.filter((t) => {
       const arch = Boolean(t.archived);
       if (state.showArchived ? !arch : arch) return false;
+      if (state.onlyOngoing && !ongoingStatuses.has(t.status)) return false;
       if (q && !cleanTitle(t).toLowerCase().includes(q) && !(t.id || '').toLowerCase().includes(q)) return false;
       return true;
+    });
+    return list.sort((a, b) => {
+      const ao = ongoingStatuses.has(a.status) ? 0 : 1;
+      const bo = ongoingStatuses.has(b.status) ? 0 : 1;
+      return ao - bo;
     });
   }
 
@@ -234,7 +249,22 @@
     const st = $('detail-status');
     st.textContent = statusMap[t.status] || t.status;
     st.className = `status-pill ${t.status}`;
-    $('detail-meta').textContent = `${shortTime(t.updated_at || t.created_at)} · ${t.kind === 'coding' ? '电脑任务' : '云端任务'}`;
+
+    const rolePill = $('detail-role-badge');
+    const rText = t.pipeline ? '三阶段流水线' : (roleLabels[t.role] || t.role || '');
+    if (t.kind === 'coding' && rText) {
+      rolePill.hidden = false;
+      rolePill.textContent = rText;
+    } else {
+      rolePill.hidden = true;
+    }
+
+    let scopesDesc = '';
+    try {
+      const sc = JSON.parse(t.scope_paths || '[]');
+      if (Array.isArray(sc) && sc.length) scopesDesc = ` · 范围: ${sc.join(', ')}`;
+    } catch {}
+    $('detail-meta').textContent = `${shortTime(t.updated_at || t.created_at)} · ${t.kind === 'coding' ? '电脑任务' : '云端任务'}${scopesDesc}`;
     $('detail-meta').title = t.id;
 
     const active = ['running', 'queued', 'cancelling'].includes(t.status);
@@ -242,6 +272,56 @@
     $('btn-cancel').hidden = !active;
     $('btn-archive').hidden = active;
     $('btn-archive').textContent = t.archived ? '取消归档' : '归档';
+
+    // Steer bar toggle during running/queued
+    const canSteer = t.status === 'running' || t.status === 'queued';
+    $('continue-input').placeholder = canSteer
+      ? '输入实时纠偏指令（Steer）：支持排队或立即打断续跑…'
+      : '补充要求，交由当前引擎继续执行…';
+    $('btn-steer-queue').hidden = !canSteer;
+    $('btn-steer-interrupt').hidden = !canSteer;
+    $('btn-continue').hidden = canSteer;
+
+    const events = d.events || [];
+    const ob = $('ongoing-banner');
+    if (active) {
+      const lastEv = events.filter((e) => e.content).slice(-1)[0];
+      ob.hidden = false;
+      ob.textContent = `⏳ 正在执行${lastEv ? ` · ${lastEv.content}` : '…'}`;
+    } else {
+      ob.hidden = true;
+    }
+
+    // Pending approvals
+    const pendingApprovals = (d.pending_approvals || []).filter((a) => a.status === 'pending');
+    const apWrap = $('approvals-wrap');
+    apWrap.innerHTML = '';
+    apWrap.hidden = !pendingApprovals.length;
+    pendingApprovals.forEach((ap) => {
+      const card = document.createElement('div');
+      card.className = 'approval-card';
+      const title = document.createElement('div');
+      title.className = 'approval-title';
+      title.textContent = `需要一次性确认：${ap.tool}（${ap.reason || '高风险操作'}）`;
+      const argsEl = document.createElement('div');
+      argsEl.className = 'approval-args';
+      argsEl.textContent = ap.args_summary || '{}';
+      const ops = document.createElement('div');
+      ops.className = 'approval-actions';
+      const approveBtn = document.createElement('button');
+      approveBtn.type = 'button';
+      approveBtn.className = 'btn primary sm';
+      approveBtn.textContent = '仅批准这一次';
+      approveBtn.addEventListener('click', () => resolveTaskApproval(t.id, ap.token_id, 'approve'));
+      const denyBtn = document.createElement('button');
+      denyBtn.type = 'button';
+      denyBtn.className = 'btn danger sm';
+      denyBtn.textContent = '拒绝';
+      denyBtn.addEventListener('click', () => resolveTaskApproval(t.id, ap.token_id, 'deny'));
+      ops.append(approveBtn, denyBtn);
+      card.append(title, argsEl, ops);
+      apWrap.appendChild(card);
+    });
 
     $('detail-error').hidden = !t.error;
     $('detail-error').textContent = t.error || '';
@@ -252,7 +332,6 @@
 
     renderMarkdownInto($('detail-final'), t.final || (active ? '正在由本机引擎执行中…' : '尚无执行结果。'));
 
-    const events = d.events || [];
     $('events-wrap').hidden = !events.length;
     $('events-count').textContent = String(events.length);
     const evList = $('event-list');
@@ -263,6 +342,9 @@
       div.textContent = `[${e.type}] ${e.content || ''}`;
       evList.appendChild(div);
     });
+
+    // Render Debug & Process panel
+    renderDebugPanel(d);
 
     const files = d.files || [];
     $('files-count').textContent = String(files.length);
@@ -406,6 +488,94 @@
     else $('doc-dialog').showModal();
   });
 
+  function renderDebugPanel(d) {
+    const events = d.events || [];
+    const art = d.artifacts || null;
+    $('debug-count').textContent = String(events.length);
+    const sumEl = $('debug-summary');
+    const lines = [];
+    const t = d.task || {};
+    lines.push(`任务角色：${t.pipeline ? '三阶段流水线 (explore → implement → verification)' : (roleLabels[t.role] || t.role || 'implement')}`);
+    if (art) {
+      const testTxt = art.tests_passed === true ? '通过' : (art.tests_passed === false ? '未通过' : '未运行');
+      lines.push(`测试结论：${testTxt} · 变更文件：${(art.changed_files || []).length} 个 · 钩子触发：${art.hook_events_count || 0} 次`);
+      const cs = art.compaction_stats || {};
+      if (cs.tokens_before !== undefined) {
+        lines.push(`Trident 压缩：${cs.tokens_before} → ${cs.tokens_after} tokens（Supersede ${cs.superseded_count || 0} / Collapse ${cs.collapsed_count || 0}）`);
+      }
+    } else {
+      lines.push('产物统计：等待任务运行完成后生成。');
+    }
+    sumEl.innerHTML = '';
+    lines.forEach((txt, idx) => {
+      const div = document.createElement('div');
+      div.textContent = txt;
+      if (idx > 0) div.style.marginTop = '2px';
+      sumEl.appendChild(div);
+    });
+
+    const tl = $('debug-timeline');
+    tl.innerHTML = '';
+    if (!events.length) {
+      tl.innerHTML = '<div class="empty-inline">暂无执行过程记录</div>';
+      return;
+    }
+    events.slice(-60).forEach((ev) => {
+      const card = document.createElement('div');
+      card.className = 'debug-item';
+      const head = document.createElement('div');
+      head.className = 'debug-head';
+      const left = document.createElement('span');
+      left.textContent = ev.tool ? `${ev.type} · ${ev.tool}` : ev.type;
+      const right = document.createElement('span');
+      right.className = `debug-tag ${ev.status === 'error' || ev.status === 'denied' ? 'err' : (ev.status === 'ok' || ev.status === 'approved' ? 'ok' : '')}`;
+      right.textContent = ev.status ? `${ev.status} · ${shortTime(ev.created_at)}` : shortTime(ev.created_at);
+      head.append(left, right);
+      card.appendChild(head);
+      const detailParts = [];
+      if (ev.arguments) detailParts.push(`args: ${ev.arguments}`);
+      if (ev.content) detailParts.push(ev.content);
+      if (detailParts.length) {
+        const body = document.createElement('div');
+        body.className = 'debug-body';
+        body.textContent = detailParts.join('\n').slice(0, 1200);
+        card.appendChild(body);
+      }
+      tl.appendChild(card);
+    });
+  }
+
+  async function resolveTaskApproval(taskId, tokenId, decision) {
+    try {
+      await api(`/api/tasks/${encodeURIComponent(taskId)}/approvals/${encodeURIComponent(tokenId)}`, {
+        method: 'POST',
+        body: { decision },
+      });
+      toast(decision === 'approve' ? '已批准本次执行' : '已拒绝该操作');
+      await loadDetail(taskId, true);
+    } catch (e) { toast(e.message); }
+  }
+
+  async function sendSteer(mode) {
+    const msg = $('continue-input').value.trim();
+    if (!msg || !state.selectedId) return;
+    try {
+      await api(`/api/tasks/${encodeURIComponent(state.selectedId)}/steer`, {
+        method: 'POST',
+        body: { message: msg, mode },
+      });
+      $('continue-input').value = '';
+      toast(mode === 'interrupt' ? '已发送打断纠偏，正带新指令续跑' : '纠偏指令已排队，将在下一步注入');
+      await loadDetail(state.selectedId, true);
+    } catch (err) { toast(err.message); }
+  }
+
+  $('btn-toggle-ongoing').addEventListener('click', () => {
+    state.onlyOngoing = !state.onlyOngoing;
+    $('btn-toggle-ongoing').classList.toggle('active', state.onlyOngoing);
+    renderTaskList();
+  });
+
   $('btn-toggle-archived').addEventListener('click', () => {
     state.showArchived = !state.showArchived;
     $('btn-toggle-archived').classList.toggle('active', state.showArchived);
@@ -427,6 +597,7 @@
       document.querySelectorAll('.sub-tab').forEach((b) => b.classList.toggle('active', b === btn));
       $('panel-result').hidden = state.tab !== 'result';
       $('panel-files').hidden = state.tab !== 'files';
+      $('panel-debug').hidden = state.tab !== 'debug';
     });
   });
 
@@ -465,8 +636,15 @@
     } catch (e) { toast(e.message); }
   });
 
+  $('btn-steer-queue').addEventListener('click', () => sendSteer('queue'));
+  $('btn-steer-interrupt').addEventListener('click', () => sendSteer('interrupt'));
+
   $('continue-form').addEventListener('submit', async (e) => {
     e.preventDefault();
+    if (!$('btn-steer-queue').hidden) {
+      await sendSteer('queue');
+      return;
+    }
     const msg = $('continue-input').value.trim();
     if (!msg || !state.selectedId) return;
     try {
@@ -495,6 +673,11 @@
   $('create-task-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     try {
+      const selMode = $('new-role-mode').value || 'implement';
+      const isPipeline = selMode === 'pipeline';
+      const roleVal = isPipeline ? 'implement' : selMode;
+      const scopeRaw = $('new-scope-paths').value || '';
+      const scopePaths = scopeRaw.split(/[\n,]+/).map((s) => s.trim()).filter(Boolean);
       const created = await api('/api/tasks', {
         method: 'POST',
         body: {
@@ -502,6 +685,9 @@
           prompt: $('new-prompt').value.trim(),
           kind: 'coding',
           domain: $('new-domain').value,
+          role: roleVal,
+          pipeline: isPipeline,
+          scope_paths: scopePaths,
         },
       });
       if ($('new-autorun').value === '1') {
@@ -510,9 +696,81 @@
       $('task-dialog').close();
       $('new-title').value = '';
       $('new-prompt').value = '';
+      $('new-scope-paths').value = '';
       await loadTasks();
       await selectTask(created.id);
       toast('任务已创建');
+    } catch (err) { toast(err.message); }
+  });
+
+  const policyLabels = {
+    run_command: '命令行测试与脚本 (run_command)',
+    write_file: '新建/覆盖文件 (write_file)',
+    edit_file: '精确编辑文件 (edit_file)',
+    web_search: 'Firecrawl 网页检索 (web_search)',
+    web_scrape: 'Firecrawl 网页读取 (web_scrape)',
+    network_external: '外部网络命令 (curl/wget/ssh)',
+    destructive_git: '高风险 Git 操作 (reset --hard/clean)',
+  };
+
+  async function loadToolsPolicies() {
+    try {
+      const res = await api('/api/tool-permissions');
+      const policies = res.policies || {};
+      const fc = res.firecrawl || {};
+      $('firecrawl-badge').textContent = fc.has_key ? 'Firecrawl 已配' : '待配 Key';
+      $('firecrawl-badge').classList.toggle('offline', !fc.has_key);
+      $('fc-base-url').value = fc.base_url || 'https://api.firecrawl.dev';
+      $('fc-api-key').value = '';
+      $('fc-clear-key').checked = false;
+      $('fc-key-status').textContent = fc.has_key ? '（已加密保存 Key）' : '（未填 Key，自建无需填）';
+
+      const wrap = $('policy-rows');
+      wrap.innerHTML = '';
+      Object.entries(policyLabels).forEach(([key, label]) => {
+        const row = document.createElement('div');
+        row.className = 'policy-row';
+        const span = document.createElement('span');
+        span.textContent = label;
+        const sel = document.createElement('select');
+        sel.dataset.policyKey = key;
+        [['auto', '自动允许'], ['ask', '每次确认'], ['deny', '禁止']].forEach(([val, txt]) => {
+          const opt = document.createElement('option');
+          opt.value = val;
+          opt.textContent = txt;
+          sel.appendChild(opt);
+        });
+        sel.value = policies[key] || 'auto';
+        row.append(span, sel);
+        wrap.appendChild(row);
+      });
+    } catch {}
+  }
+
+  $('btn-tools-policy').addEventListener('click', async () => {
+    await loadToolsPolicies();
+    $('tools-policy-dialog').showModal();
+  });
+
+  $('tools-policy-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const policies = {};
+    $('policy-rows').querySelectorAll('select[data-policy-key]').forEach((sel) => {
+      policies[sel.dataset.policyKey] = sel.value;
+    });
+    try {
+      await api('/api/tool-permissions', {
+        method: 'POST',
+        body: {
+          policies,
+          firecrawl_base_url: $('fc-base-url').value.trim(),
+          firecrawl_api_key: $('fc-api-key').value.trim() || null,
+          clear_firecrawl_key: $('fc-clear-key').checked,
+        },
+      });
+      $('tools-policy-dialog').close();
+      await loadToolsPolicies();
+      toast('工具权限与 Firecrawl 配置已保存');
     } catch (err) { toast(err.message); }
   });
 
@@ -828,5 +1086,6 @@
   loadTasks();
   loadPhoneFiles();
   loadWeixinStatus();
+  loadToolsPolicies();
   setInterval(loadTasks, 4000);
 })();

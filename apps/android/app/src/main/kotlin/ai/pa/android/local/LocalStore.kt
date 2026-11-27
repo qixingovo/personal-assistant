@@ -119,10 +119,13 @@ class LocalStore private constructor(private val root: File, private val isolate
 
     fun createTask(
         title: String, prompt: String, kind: String, domain: String,
-        status: String = "draft", source: String = "user", operationId: String = ""
+        status: String = "draft", source: String = "user", operationId: String = "",
+        role: String = "implement", pipeline: Boolean = false, scopePaths: List<String> = emptyList(),
     ): String = synchronized(lock) {
         require(title.isNotBlank() && prompt.isNotBlank()) { "Task title and prompt are required" }
         require(kind in taskKinds && domain in contextDomains && status in taskStatuses) { "Invalid task attributes" }
+        val cleanRole = role.takeIf { it in setOf("explore", "plan", "verification", "implement") } ?: "implement"
+        val cleanScopes = scopePaths.map { it.trim() }.filter { it.isNotEmpty() }.take(20)
         val state = settleTransaction()
         if (source.isNotEmpty() && operationId.isNotEmpty()) {
             state.array("tasks").map { it.jsonObject }.singleOrNull {
@@ -137,6 +140,9 @@ class LocalStore private constructor(private val root: File, private val isolate
             put("id", id); put("title", title); put("prompt", prompt); put("kind", kind)
             put("domain", domain); put("status", status); put("source", source); put("operation_id", operationId)
             put("input_title", title); put("input_prompt", prompt); put("input_kind", kind); put("input_domain", domain)
+            put("role", cleanRole)
+            put("pipeline", pipeline)
+            put("scope_paths", JsonArray(cleanScopes.map(::JsonPrimitive)))
             put("events", JsonArray(emptyList())); put("result", ""); put("error", "")
             put("created_at", now())
         }

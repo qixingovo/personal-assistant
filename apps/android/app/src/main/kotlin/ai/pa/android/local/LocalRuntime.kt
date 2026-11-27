@@ -51,13 +51,14 @@ class LocalRuntime(context: Context, val store: LocalStore, val settings: ModelS
     private val personalAgent = PersonalAgentService(appContext, settings, cloud, personalStore, attachmentStore)
     internal val toolSettings = ToolSettings(appContext)
     private val toolExecutor = ToolExecutor(toolSettings)
-    private val webTools = DeepSeekWebTools(settings)
+    private val webTools = DeepSeekWebTools(settings, toolSettings)
     internal val computer = ComputerBridge(appContext)
     internal val connectors = PhoneConnectorsManager(appContext)
     internal val skillsStore = SkillsStore(appContext)
     internal val mcpStore = McpServerStore(appContext)
     internal val agentProfileStore = AgentProfileStore(appContext)
     internal val computerArtifacts = java.util.concurrent.ConcurrentHashMap<String, CodingArtifacts>()
+    internal val computerProgress = java.util.concurrent.ConcurrentHashMap<String, RemoteTaskProgress>()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val chatMutex = Mutex()
     private val taskPermits = Semaphore(2)
@@ -295,17 +296,22 @@ class LocalRuntime(context: Context, val store: LocalStore, val settings: ModelS
         plan: WebToolPlan,
     ): WebSynthesisOutcome {
         val results = mutableListOf<ToolCallResult>()
+        var engineLabel = ""
         when (plan) {
             is WebToolPlan.Search -> {
                 results += toolExecutor.execute(ToolRegistry.DEEPSEEK_WEB_SEARCH, plan.query) {
-                    webTools.search(plan.query, plan.originalQuestion)
+                    val res = webTools.searchDetailed(plan.query, plan.originalQuestion)
+                    if (res.engineLabel.isNotBlank()) engineLabel = res.engineLabel
+                    res.text to res.sources
                 }
             }
             is WebToolPlan.Fetch -> {
                 for (url in plan.urls) {
                     coroutineContext.ensureActive()
                     results += toolExecutor.execute(ToolRegistry.DEEPSEEK_WEB_FETCH, url) {
-                        webTools.fetch(url)
+                        val res = webTools.fetchDetailed(url)
+                        if (res.engineLabel.isNotBlank()) engineLabel = res.engineLabel
+                        res.text to res.sources
                     }
                 }
             }
@@ -346,8 +352,13 @@ class LocalRuntime(context: Context, val store: LocalStore, val settings: ModelS
             jsonObject = false,
         ).trim()
         coroutineContext.ensureActive()
-        return WebSynthesisOutcome(ok = true, reply = answer + DeepSeekWebTools.formatSourcesFooter(fetchedAt, allSources))
+        return WebSynthesisOutcome(
+            ok = true,
+            reply = answer + DeepSeekWebTools.formatSourcesFooter(fetchedAt, allSources, engineLabel.ifBlank { "联网检索" }),
+        )
     }
+
+    suspend fun testFirecrawlConnection(): String = webTools.testFirecrawlConnection()
 
     private fun startWebToolChatLocked(sourceEvent: JsonObject, plan: WebToolPlan) {
         val generation = ++sequence
@@ -496,10 +507,11 @@ class LocalRuntime(context: Context, val store: LocalStore, val settings: ModelS
             store.setChatStatus("failed", "尚未配置 API Key。消息已保存在手机；配置模型后点击重试即可，旧消息不会重复保存。")
             return
         }
-        // Capture only user/reply turns; state and all task event/result streams are isolated.
-        val history = store.snapshot().objects("events")
-            .filter { it.text("type") in setOf("user", "reply") }.takeLast(20)
+        // Capture only user/reply turns; Trident 3-stage deterministic compaction protects token budget and pair alignment.
+        val rawHistory = store.snapshot().objects("events")
+            .filter { it.text("type") in setOf("user", "reply") }.takeLast(32)
             .map { CloudModel.Message(if (it.text("type") == "user") "user" else "assistant", it.wireContent()) }
+        val (history, _) = TridentCompaction.compact(rawHistory)
         val domain = chooseDomain(userMessage)
         val domainContext = store.retrieveContext(userMessage, primaryDomain = domain, allowCrossDomain = true, maxChars = 6000).contextText
         val todoWikiContext = todoWikiContextLocked(userMessage)
@@ -671,8 +683,9 @@ class LocalRuntime(context: Context, val store: LocalStore, val settings: ModelS
         }
         val conversation = store.snapshot().objects("events").filter { it.text("type") in setOf("user", "reply") }
         val sourceIndex = conversation.indexOfFirst { it.text("id") == sourceEvent.text("id") }
-        val history = (if(sourceIndex >= 0) conversation.take(sourceIndex) else conversation.dropLast(1)).takeLast(12)
+        val rawHistory = (if(sourceIndex >= 0) conversation.take(sourceIndex) else conversation.dropLast(1)).takeLast(24)
             .map { CloudModel.Message(if(it.text("type") == "user") "user" else "assistant", it.wireContent()) }
+        val (history, _) = TridentCompaction.compact(rawHistory, tokenBudget = 10_000, keepRecentMessages = 6)
         val requestConfig = if(images.isNotEmpty()) config.copy(model = config.visionModel) else config
         store.setChatStatus("running")
         val job = scope.launch(start = CoroutineStart.LAZY) {
@@ -872,7 +885,22 @@ class LocalRuntime(context: Context, val store: LocalStore, val settings: ModelS
         for ((index, task) in plan.tasks.withIndex()) {
             if(ExecutionPolicy.shortOnly(userMessage)) { receipts += "简单短答未建立独立任务；若正文缺少结果，请直接补充要求。"; continue }
             val routedKind = TaskRouting.kind(task.kind, userMessage)
-            val id = store.createTask(task.title, task.prompt, routedKind, task.domain, "queued", "user", "$operation:task:$index")
+            val (inferredRole, inferredPipeline) = if (routedKind == "coding") {
+                TaskRouting.inferRoleAndPipeline(task.title, "${task.prompt}\n$userMessage")
+            } else {
+                "implement" to false
+            }
+            val id = store.createTask(
+                task.title,
+                task.prompt,
+                routedKind,
+                task.domain,
+                "queued",
+                "user",
+                "$operation:task:$index",
+                role = inferredRole,
+                pipeline = inferredPipeline,
+            )
             store.appendTaskEvent(id, "state", "来自本条用户消息：${userMessage.take(4000)}", "$operation:origin")
             queued += id
         }
@@ -956,6 +984,7 @@ class LocalRuntime(context: Context, val store: LocalStore, val settings: ModelS
                         val detail = runCatching { computer.read(id) }.getOrNull() ?: return@repeat
                         val remoteTask = detail["task"] as? JsonObject ?: return@repeat
                         ComputerBridge.parseArtifacts(detail)?.let { computerArtifacts[id] = it }
+                        computerProgress[id] = ComputerBridge.parseProgress(detail)
                         val status = remoteTask.text("status")
                         val finalText = remoteTask.text("final")
                         val errText = remoteTask.text("error")

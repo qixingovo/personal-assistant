@@ -24,6 +24,33 @@ internal data class CodingArtifacts(
     val testsPassed: Boolean?,
     val diff: String,
     val testLog: String,
+    val role: String = "",
+)
+
+internal data class RemoteTaskEvent(
+    val type: String,
+    val tool: String = "",
+    val status: String = "",
+    val arguments: String = "",
+    val content: String = "",
+    val createdAt: String = "",
+)
+
+internal data class RemotePendingApproval(
+    val tokenId: String,
+    val tool: String,
+    val argsSummary: String,
+    val reason: String,
+    val status: String,
+    val expiresAt: String = "",
+)
+
+internal data class RemoteTaskProgress(
+    val role: String = "implement",
+    val pipeline: Boolean = false,
+    val scopePaths: List<String> = emptyList(),
+    val events: List<RemoteTaskEvent> = emptyList(),
+    val pendingApprovals: List<RemotePendingApproval> = emptyList(),
 )
 
 internal data class RelayFileItem(
@@ -191,6 +218,12 @@ internal class ComputerBridge(context: Context) {
     /** Disconnect-safe idempotent dispatch: uses same-account cloud relay automatically when signed in. */
     suspend fun dispatch(task: JsonObject): String {
         val id = task.str("id")
+        val role = task.str("role").ifBlank { "implement" }
+        val pipeline = (task["pipeline"] as? JsonPrimitive)?.booleanOrNull ?: false
+        val scopes = (task["scope_paths"] as? JsonArray)
+            ?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.trim() }
+            ?.filter { it.isNotEmpty() }
+            .orEmpty()
         val cloud = activeCloudAccount()
         if (cloud != null) {
             val existingRemote = prefs.getString("remote-cloud-$id", null)
@@ -206,6 +239,9 @@ internal class ComputerBridge(context: Context) {
                 put("prompt", task.str("prompt"))
                 put("kind", task.str("kind"))
                 put("domain", task.str("domain"))
+                put("role", role)
+                put("pipeline", pipeline)
+                put("scopePaths", JsonArray(scopes.map(::JsonPrimitive)))
                 put("request_id", "phone-cloud-$id")
             })
             val remote = created.str("id").takeIf { it.matches(Regex("[A-Za-z0-9_-]{4,100}")) }
@@ -228,6 +264,9 @@ internal class ComputerBridge(context: Context) {
                 put("prompt", task.str("prompt"))
                 put("kind", task.str("kind"))
                 put("domain", task.str("domain"))
+                put("role", role)
+                put("pipeline", pipeline)
+                put("scope_paths", JsonArray(scopes.map(::JsonPrimitive)))
                 put("request_id", "phone-create-$id")
             })
             remote = created.str("id").takeIf { it.matches(Regex("[A-Za-z0-9_-]{1,100}")) }
@@ -236,6 +275,42 @@ internal class ComputerBridge(context: Context) {
         }
         api.post("api", "tasks", remote, "run", body = buildJsonObject { put("request_id", "phone-run-$id") })
         return remote
+    }
+
+    suspend fun steer(id: String, message: String, mode: String = "queue") {
+        val clean = message.trim()
+        require(clean.isNotEmpty()) { "纠偏指令不能为空" }
+        val cleanMode = if (mode == "interrupt") "interrupt" else "queue"
+        val cloudRemote = prefs.getString("remote-cloud-$id", null)
+        val cloud = activeCloudAccount()
+        if (cloudRemote != null && cloud != null) {
+            relayRequest(cloud, "POST", "workbench/tasks/$cloudRemote/steer", buildJsonObject {
+                put("message", clean)
+                put("mode", cleanMode)
+            })
+            return
+        }
+        val remote = prefs.getString("remote-$id", null) ?: error("此任务尚未发送到电脑")
+        client().post("api", "tasks", remote, "steer", body = buildJsonObject {
+            put("message", clean)
+            put("mode", cleanMode)
+        })
+    }
+
+    suspend fun resolveApproval(id: String, tokenId: String, approve: Boolean) {
+        val decision = if (approve) "approve" else "deny"
+        val cloudRemote = prefs.getString("remote-cloud-$id", null)
+        val cloud = activeCloudAccount()
+        if (cloudRemote != null && cloud != null) {
+            relayRequest(cloud, "POST", "workbench/tasks/$cloudRemote/approvals/$tokenId", buildJsonObject {
+                put("decision", decision)
+            })
+            return
+        }
+        val remote = prefs.getString("remote-$id", null) ?: error("此任务尚未发送到电脑")
+        client().post("api", "tasks", remote, "approvals", tokenId, body = buildJsonObject {
+            put("decision", decision)
+        })
     }
 
     suspend fun read(id: String): JsonObject {
@@ -397,6 +472,51 @@ internal class ComputerBridge(context: Context) {
                 testsPassed = passed,
                 diff = obj.str("diff"),
                 testLog = obj.str("test_log"),
+                role = obj.str("role"),
+            )
+        }
+
+        fun parseProgress(detail: JsonObject): RemoteTaskProgress {
+            val taskObj = detail["task"] as? JsonObject
+            val role = taskObj?.str("role")?.ifBlank { null } ?: "implement"
+            val pipeline = (taskObj?.get("pipeline") as? JsonPrimitive)?.booleanOrNull ?: false
+            val rawScopes = (taskObj?.get("scopePaths") as? JsonArray) ?: (taskObj?.get("scope_paths") as? JsonArray)
+            val scopePaths = rawScopes?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }.orEmpty()
+
+            val rawEvents = (detail["events"] as? JsonArray) ?: (taskObj?.get("events") as? JsonArray)
+            val events = rawEvents?.mapNotNull { el ->
+                val o = el as? JsonObject ?: return@mapNotNull null
+                RemoteTaskEvent(
+                    type = o.str("type").ifBlank { "state" },
+                    tool = o.str("tool"),
+                    status = o.str("status"),
+                    arguments = o.str("arguments"),
+                    content = o.str("content"),
+                    createdAt = o.str("created_at").ifBlank { o.str("createdAt") },
+                )
+            }.orEmpty()
+
+            val rawApprovals = (detail["pending_approvals"] as? JsonArray) ?: (taskObj?.get("approvals") as? JsonArray)
+            val approvals = rawApprovals?.mapNotNull { el ->
+                val o = el as? JsonObject ?: return@mapNotNull null
+                val tokenId = o.str("token_id").ifBlank { o.str("tokenId") }
+                if (tokenId.isBlank()) return@mapNotNull null
+                RemotePendingApproval(
+                    tokenId = tokenId,
+                    tool = o.str("tool"),
+                    argsSummary = o.str("args_summary").ifBlank { o.str("argsSummary") },
+                    reason = o.str("reason"),
+                    status = o.str("status").ifBlank { "pending" },
+                    expiresAt = o.str("expires_at").ifBlank { o.str("expiresAt") },
+                )
+            }.orEmpty()
+
+            return RemoteTaskProgress(
+                role = role,
+                pipeline = pipeline,
+                scopePaths = scopePaths,
+                events = events,
+                pendingApprovals = approvals,
             )
         }
     }

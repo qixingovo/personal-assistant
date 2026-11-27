@@ -15,6 +15,8 @@ import {
 import { compileInputSchema } from './validate.js'
 import type { ToolRegistration } from './registry.js'
 import { ToolRegistryError } from './registry.js'
+import { ApprovalTokenStore, privilegeRank, type PermissionMode } from './security.js'
+import { ToolHookRunner, type ToolHookContext } from './hooks.js'
 
 /** 门禁策略：验证通过（或未配置验证器）才放行；否则抛 ToolRegistryError。 */
 export type ConfirmationGate = (args: Record<string, unknown>) => boolean | Promise<boolean>
@@ -33,6 +35,16 @@ export class ToolInvoker {
   #defaultTimeoutMs = 30_000
   /** 挂钟来源（可注入固定时钟做超时测试）。 */
   #now: () => number = () => Date.now()
+  /** 可选分级权限模式（默认 null，完全保持既有门禁行为）。 */
+  #permissionMode: PermissionMode | null = null
+  /** 可选一次性审批令牌存储。 */
+  #approvalStore: ApprovalTokenStore | null = null
+  /** 可选工具生命周期钩子执行器。 */
+  #hookRunner: ToolHookRunner | null = null
+  /** 可选工具所需最低权限分类器。 */
+  #requiredModeClassifier:
+    | ((capabilityId: string, args: Record<string, unknown>) => PermissionMode)
+    | null = null
 
   constructor(deps: InvokerDeps) {
     this.#deps = deps
@@ -53,13 +65,53 @@ export class ToolInvoker {
     this.#now = now
   }
 
+  /** 设置权限模式（read-only / workspace-write / danger-full-access / prompt / allow）。 */
+  setPermissionMode(mode: PermissionMode | null): void {
+    this.#permissionMode = mode
+  }
+
+  /** 注入一次性审批令牌存储。 */
+  setApprovalStore(store: ApprovalTokenStore | null): void {
+    this.#approvalStore = store
+  }
+
+  /** 注入 PreToolUse / PostToolUse / PostToolUseFailure 钩子执行器。 */
+  setHookRunner(runner: ToolHookRunner | null): void {
+    this.#hookRunner = runner
+  }
+
+  /** 注入工具所需最低权限分类器（按 capabilityId + args 判定所需 PermissionMode）。 */
+  setRequiredModeClassifier(
+    classifier: ((capabilityId: string, args: Record<string, unknown>) => PermissionMode) | null,
+  ): void {
+    this.#requiredModeClassifier = classifier
+  }
+
+  async #finalizeResult(
+    hookCtx: ToolHookContext | null,
+    result: InvocationResult,
+  ): Promise<InvocationResult> {
+    if (this.#hookRunner !== null && hookCtx !== null) {
+      if (result.status === 'ok') {
+        await this.#hookRunner.runPostToolUse({ ...hookCtx, result })
+      } else {
+        await this.#hookRunner.runPostToolUseFailure({ ...hookCtx, result })
+      }
+    }
+    return result
+  }
+
   /**
    * 执行一次工具调用。
    * 任何分支都返回合法的 InvocationResult，不向调用方抛错。
    */
-  async invoke(request: InvocationRequest): Promise<InvocationResult> {
+  async invoke(
+    request: InvocationRequest,
+    context?: Partial<ToolHookContext>,
+  ): Promise<InvocationResult> {
     const startedAt = this.#now()
-    const { invocationId, capabilityId, args = {} } = request
+    const { invocationId, capabilityId } = request
+    let args: Record<string, unknown> = request.args ?? {}
 
     const registration = this.#deps.get(capabilityId)
     if (registration === undefined) {
@@ -74,29 +126,82 @@ export class ToolInvoker {
     }
 
     const { entry, handler } = registration
+    const effectiveMode = context?.permissionMode ?? this.#permissionMode ?? undefined
+    const hookCtx: ToolHookContext = {
+      invocationId,
+      capabilityId,
+      args,
+      permissionMode: effectiveMode,
+      sessionId: context?.sessionId,
+      taskId: context?.taskId,
+      metadata: context?.metadata,
+    }
 
-    // 1) 确认门禁：清单要求确认且门禁未放行 → denied。
+    // 0.5) 分级权限校验（若同时配置了 permissionMode 与 requiredModeClassifier）
+    if (effectiveMode !== undefined && this.#requiredModeClassifier !== null) {
+      const requiredMode = this.#requiredModeClassifier(capabilityId, args)
+      if (privilegeRank(effectiveMode) < privilegeRank(requiredMode)) {
+        return this.#finalizeResult(hookCtx, {
+          invocationId,
+          capabilityId,
+          status: 'error',
+          errorCode: PA_ERROR_CODES.tool.denied,
+          errorMessage: `权限模式 ${effectiveMode} 不足以执行需要 ${requiredMode} 的工具 ${capabilityId}`,
+          durationMs: 0,
+        })
+      }
+    }
+
+    // 1) 确认门禁：优先核销一次性审批令牌，其次走 ConfirmationGate；均未放行 → denied。
     if (requiresConfirmation(entry.riskLevel) || entry.requiresConfirmation === true) {
-      let allowed: boolean
-      if (this.#gate !== null) {
+      let allowed = false
+      let denyReason = `工具 ${capabilityId} 需要用户确认`
+      const approvalTokenId =
+        typeof context?.metadata?.approvalTokenId === 'string'
+          ? context.metadata.approvalTokenId
+          : undefined
+
+      if (approvalTokenId !== undefined && this.#approvalStore !== null) {
+        const consumed = this.#approvalStore.consume(approvalTokenId, capabilityId, args)
+        allowed = consumed.ok
+        if (!consumed.ok && consumed.reason) {
+          denyReason = consumed.reason
+        }
+      } else if (this.#gate !== null) {
         try {
           allowed = await this.#gate(args)
         } catch {
           allowed = false
         }
-      } else {
-        allowed = false
       }
+
       if (!allowed) {
-        return {
+        return this.#finalizeResult(hookCtx, {
           invocationId,
           capabilityId,
           status: 'error',
           errorCode: PA_ERROR_CODES.tool.denied,
-          errorMessage: `工具 ${capabilityId} 需要用户确认`,
+          errorMessage: denyReason,
           durationMs: 0,
-        }
+        })
       }
+    }
+
+    // 1.5) PreToolUse 钩子：可放行、修改参数或拦截。
+    if (this.#hookRunner !== null) {
+      const pre = await this.#hookRunner.runPreToolUse(hookCtx)
+      if (!pre.allowed) {
+        return this.#finalizeResult(hookCtx, {
+          invocationId,
+          capabilityId,
+          status: 'error',
+          errorCode: PA_ERROR_CODES.tool.denied,
+          errorMessage: pre.reason ?? `PreToolUse 钩子拦截了工具 ${capabilityId}`,
+          durationMs: 0,
+        })
+      }
+      args = pre.args
+      hookCtx.args = args
     }
 
     // 2) 参数校验：优先用注册时给的 argsSchema，其次用 inputSchema 编译。
@@ -165,36 +270,36 @@ export class ToolInvoker {
     const durationMs = Math.max(0, this.#now() - startedAt)
 
     if ('timedOut' in outcome) {
-      return {
+      return this.#finalizeResult(hookCtx, {
         invocationId,
         capabilityId,
         status: 'error',
         errorCode: PA_ERROR_CODES.tool.timeout,
         errorMessage: `工具 ${capabilityId} 执行超时（${timeoutMs}ms）`,
         durationMs,
-      }
+      })
     }
 
     if (!outcome.ok) {
       const message =
         outcome.error instanceof Error ? outcome.error.message : '未知错误'
-      return {
+      return this.#finalizeResult(hookCtx, {
         invocationId,
         capabilityId,
         status: 'error',
         errorCode: PA_ERROR_CODES.tool.invocationFailed,
         errorMessage: message,
         durationMs,
-      }
+      })
     }
 
-    return {
+    return this.#finalizeResult(hookCtx, {
       invocationId,
       capabilityId,
       status: 'ok',
       result: outcome.value,
       durationMs,
-    }
+    })
   }
 }
 

@@ -656,10 +656,11 @@ internal fun TodayMessage(
                             if (parsedWeb.hasFooter) {
                                 val uriHandler = androidx.compose.ui.platform.LocalUriHandler.current
                                 val shortTime = parsedWeb.fetchedAt.substringAfter(' ', parsedWeb.fetchedAt).take(5)
+                                val engineText = parsedWeb.engineLabel.ifBlank { "联网来源" }
                                 val chipLabel = if (parsedWeb.sources.isNotEmpty()) {
-                                    "联网来源 ${parsedWeb.sources.size} 条" + (if (shortTime.isNotBlank()) " · $shortTime" else "")
+                                    "$engineText · ${parsedWeb.sources.size} 条" + (if (shortTime.isNotBlank()) " · $shortTime" else "")
                                 } else {
-                                    "已联网检索" + (if (shortTime.isNotBlank()) " · $shortTime" else "")
+                                    engineText + (if (shortTime.isNotBlank()) " · $shortTime" else "")
                                 }
                                 Row(
                                     modifier = Modifier

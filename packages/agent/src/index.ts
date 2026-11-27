@@ -39,10 +39,52 @@ import type {
   LlmToolCall,
 } from '@pa/llm'
 import { Planner } from '@pa/planner'
+import {
+  tridentCompact,
+  ensureToolCallIntegrity,
+  type CompactionOptions,
+  type CompactionStats,
+} from './compaction.js'
+export {
+  tridentCompact,
+  ensureToolCallIntegrity,
+  estimateChatMessageTokens,
+  estimateConversationTokens,
+  type CompactionOptions,
+  type CompactionStats,
+} from './compaction.js'
+export {
+  SUBAGENT_ROLE_PROFILES,
+  ScopedToolExecutor,
+  SubagentRunner,
+  type SubagentRole,
+  type SubagentRoleProfile,
+  type TaskPacket,
+  type SubagentReport,
+  type SubagentRunnerOptions,
+} from './subagent.js'
 
 /** 工具执行器：agent 只负责调度与确认门，真正的副作用在 executor。 */
 export interface ToolExecutor {
   execute(request: InvocationRequest): Promise<InvocationResult>
+}
+
+/** 回合级实时控制信号：支持运行中 Abort 与 Steer 纠偏指令注入。 */
+export interface TurnControlSignal {
+  abortSignal?: AbortSignal
+  drainSteerMessages?: () => string[]
+}
+
+/** Agent 侧工具调用钩子：可在 execute 前后拦截、改写参数或记录审计。 */
+export interface AgentToolHooks {
+  beforeToolCall?: (
+    request: InvocationRequest,
+  ) =>
+    | Promise<void | { allow: false; reason?: string } | { allow: true; args?: Record<string, unknown> }>
+    | void
+    | { allow: false; reason?: string }
+    | { allow: true; args?: Record<string, unknown> }
+  afterToolCall?: (request: InvocationRequest, result: InvocationResult) => Promise<void> | void
 }
 
 /**
@@ -77,6 +119,12 @@ export interface AgentOptions {
   maxToolRounds?: number
   /** 流式事件出口（可选）：注入后每个关键节点推事件；不注入时行为完全不变。 */
   onEvent?: AgentEventSink
+  /** 可选 Trident 上下文压缩配置：配置后每轮发送给 LLM 前自动执行确定性压缩。 */
+  compaction?: CompactionOptions
+  /** 可选实时回合控制（AbortSignal / Steer 纠偏注入）。 */
+  turnControl?: TurnControlSignal
+  /** 可选 Agent 侧工具调用前后钩子。 */
+  toolHooks?: AgentToolHooks
 }
 
 export interface AgentSendResult {
@@ -114,6 +162,9 @@ export class Agent {
   private readonly clock: () => Date
   private readonly maxToolRounds: number
   private readonly onEvent: AgentEventSink
+  private readonly compaction?: CompactionOptions
+  private readonly turnControl?: TurnControlSignal
+  private readonly toolHooks?: AgentToolHooks
   /** 可切换的事件出口（SSE 每请求一换）；非空时优先于构造时注入的 onEvent。 */
   private activeSink: AgentEventSink | undefined
 
@@ -122,6 +173,10 @@ export class Agent {
   private readonly traces: TaskTrace[] = []
   private currentTaskId: string | undefined
   private pendingCalls: PendingToolCall[] = []
+  private readonly steerQueue: string[] = []
+  private aborted = false
+  private abortReason = ''
+  private compactionStats: CompactionStats | undefined
   private idCounter = 0
 
   constructor(options: AgentOptions) {
@@ -133,6 +188,9 @@ export class Agent {
     this.clock = options.clock ?? (() => new Date())
     this.maxToolRounds = options.maxToolRounds ?? DEFAULT_MAX_TOOL_ROUNDS
     this.onEvent = options.onEvent ?? (() => {})
+    this.compaction = options.compaction
+    this.turnControl = options.turnControl
+    this.toolHooks = options.toolHooks
   }
 
   /** 推一个流式事件（异常不外溢，避免推送失败打断主流程）。 */
@@ -185,6 +243,76 @@ export class Agent {
   /** 全部追踪事件（测试/观测用）。 */
   get taskTraces(): readonly TaskTrace[] {
     return [...this.traces]
+  }
+
+  /** 最近一次 Trident 上下文压缩统计。 */
+  get lastCompactionStats(): CompactionStats | undefined {
+    return this.compactionStats
+  }
+
+  /** 在当前回合或下一轮 LLM 调用前注入实时纠偏指令（Steer）。 */
+  steer(instruction: string): void {
+    const trimmed = instruction.trim()
+    if (trimmed) {
+      this.steerQueue.push(trimmed)
+    }
+  }
+
+  /** 中止当前进行中的任务/工具回合，确保待执行工具得到合法的 aborted 收尾。 */
+  abort(reason = '用户中止任务'): void {
+    this.aborted = true
+    this.abortReason = reason
+  }
+
+  /** 手动触发指定会话的 Trident 上下文压缩（原地更新并确保工具调用配对完整）。 */
+  compact(conversationId: string, options?: CompactionOptions): CompactionStats | undefined {
+    const conv = this.conversations.get(conversationId)
+    if (!conv) {
+      return undefined
+    }
+    const { messages, stats } = tridentCompact(conv, options ?? this.compaction)
+    this.conversations.set(conversationId, messages)
+    this.compactionStats = stats
+    return stats
+  }
+
+  private isTurnAborted(): boolean {
+    return this.aborted || Boolean(this.turnControl?.abortSignal?.aborted)
+  }
+
+  private drainSteerMessages(): string[] {
+    const out: string[] = []
+    if (this.steerQueue.length > 0) {
+      out.push(...this.steerQueue.splice(0, this.steerQueue.length))
+    }
+    const external = this.turnControl?.drainSteerMessages?.()
+    if (external && external.length > 0) {
+      for (const item of external) {
+        const trimmed = item.trim()
+        if (trimmed) out.push(trimmed)
+      }
+    }
+    return out
+  }
+
+  private compactForLlm(conversation: ChatMessage[]): ChatMessage[] {
+    if (!this.compaction) {
+      return ensureToolCallIntegrity(conversation).messages
+    }
+    const { messages, stats } = tridentCompact(conversation, this.compaction)
+    this.compactionStats = stats
+    return messages
+  }
+
+  private stopTaskIfRunning(reason: string): void {
+    const task = this.currentTaskId !== undefined ? this.tasks.get(this.currentTaskId) : undefined
+    if (task === undefined || (task.status !== 'running' && task.status !== 'pending_user_answer')) {
+      return
+    }
+    this.transition('stopped')
+    task.message = reason
+    task.updatedAt = this.now()
+    this.trace({ taskId: task.id, event: 'task.cancelled', at: task.updatedAt })
   }
 
   /** 主入口：接收 sendMessageRequest，产出响应与追踪。 */
@@ -346,9 +474,24 @@ export class Agent {
     conversationId: string,
   ): Promise<{ response: SendMessageResponse }> {
     for (let round = 0; round < this.maxToolRounds; round += 1) {
+      if (this.isTurnAborted()) {
+        return this.finishAbortedTurn(conversation, conversationId)
+      }
+
+      for (const steerText of this.drainSteerMessages()) {
+        conversation.push({
+          id: this.nextId('msg'),
+          role: 'user',
+          parts: [{ type: 'text', text: `[实时纠偏指令] ${steerText}` }],
+          createdAt: this.now(),
+        })
+      }
+
+      const llmMessages = this.buildLlmMessages(this.compactForLlm(conversation))
+
       let completion: LlmCompletion
       try {
-        completion = await this.streamCompletion(this.buildLlmMessages(conversation))
+        completion = await this.streamCompletion(llmMessages)
       } catch (error) {
         const message = error instanceof LlmError ? error.message : error instanceof Error ? error.message : String(error)
         const code = error instanceof LlmError ? error.code : 'agent.internal_error'
@@ -357,6 +500,10 @@ export class Agent {
         this.failTaskIfRunning(message)
         const response = this.buildResponse(conversationId, reply)
         return { response }
+      }
+
+      if (this.isTurnAborted()) {
+        return this.finishAbortedTurn(conversation, conversationId)
       }
 
       if (completion.toolCalls.length === 0) {
@@ -372,6 +519,9 @@ export class Agent {
       conversation.push(assistant)
 
       const needsConfirmation = await this.dispatchToolCalls(conversation, completion.toolCalls)
+      if (this.isTurnAborted()) {
+        return this.finishAbortedTurn(conversation, conversationId)
+      }
       if (needsConfirmation) {
         const confirm = this.makeAssistantMessage('该操作需要你的确认，请回复「确认」继续。')
         conversation.push(confirm)
@@ -384,6 +534,21 @@ export class Agent {
     const reply = this.makeAssistantMessage('工具轮次超限，任务终止。')
     conversation.push(reply)
     this.failTaskIfRunning('工具轮次超限')
+    const response = this.buildResponse(conversationId, reply)
+    return { response }
+  }
+
+  private finishAbortedTurn(
+    conversation: ChatMessage[],
+    conversationId: string,
+  ): { response: SendMessageResponse } {
+    const repaired = ensureToolCallIntegrity(conversation)
+    conversation.splice(0, conversation.length, ...repaired.messages)
+    const reason = this.abortReason || '任务已中止'
+    this.pendingCalls = []
+    this.stopTaskIfRunning(reason)
+    const reply = this.makeAssistantMessage(`任务已中止：${reason}`)
+    conversation.push(reply)
     const response = this.buildResponse(conversationId, reply)
     return { response }
   }
@@ -448,8 +613,30 @@ export class Agent {
     capabilityId: string,
     args: Record<string, unknown>,
   ): Promise<void> {
+    if (this.isTurnAborted()) {
+      const abortedResult: InvocationResult = {
+        invocationId: callId,
+        capabilityId,
+        status: 'error',
+        errorCode: PA_ERROR_CODES.task.cancelled,
+        errorMessage: this.abortReason || '任务已中止',
+      }
+      this.emit({ type: 'toolCall', callId, capabilityId, status: 'aborted', args })
+      this.appendToolResult(conversation, callId, abortedResult)
+      for (const message of conversation) {
+        if (message.role !== 'assistant' || message.toolCalls === undefined) continue
+        for (const call of message.toolCalls) {
+          if (call.callId === callId) {
+            call.status = 'aborted'
+            call.errorCode = PA_ERROR_CODES.task.cancelled
+          }
+        }
+      }
+      return
+    }
+
     const manifest = this.tools.get(capabilityId)
-    const request: InvocationRequest = {
+    let request: InvocationRequest = {
       invocationId: callId,
       capabilityId,
       args,
@@ -457,12 +644,40 @@ export class Agent {
     }
     let result: InvocationResult
     try {
+      if (this.toolHooks?.beforeToolCall) {
+        const decision = await this.toolHooks.beforeToolCall(request)
+        if (decision && decision.allow === false) {
+          const denied: InvocationResult = {
+            invocationId: callId,
+            capabilityId,
+            status: 'error',
+            errorCode: PA_ERROR_CODES.tool.denied,
+            errorMessage: decision.reason ?? `钩子拦截了工具 ${capabilityId}`,
+          }
+          this.emit({
+            type: 'toolCall',
+            callId,
+            capabilityId,
+            status: 'error',
+            args,
+            errorCode: denied.errorCode,
+          })
+          this.appendToolResult(conversation, callId, denied)
+          this.updateToolCallStatus(conversation, callId, denied)
+          await this.toolHooks?.afterToolCall?.(request, denied)
+          return
+        }
+        if (decision && decision.allow === true && decision.args !== undefined) {
+          request = { ...request, args: decision.args }
+        }
+      }
+
       this.emit({
         type: 'toolCall',
         callId,
         capabilityId,
         status: 'in_progress',
-        args,
+        args: request.args ?? {},
       })
       result = await this.executor.execute(request)
     } catch (error) {
@@ -474,12 +689,15 @@ export class Agent {
         errorMessage: error instanceof Error ? error.message : String(error),
       }
     }
+    if (this.toolHooks?.afterToolCall) {
+      await this.toolHooks.afterToolCall(request, result)
+    }
     this.emit({
       type: 'toolCall',
       callId,
       capabilityId,
       status: result.status === 'ok' ? 'completed' : 'error',
-      args,
+      args: request.args ?? {},
       ...(result.result === undefined ? {} : { result: result.result }),
       ...(result.errorCode === undefined ? {} : { errorCode: result.errorCode }),
     })

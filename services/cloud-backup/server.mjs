@@ -724,6 +724,11 @@ const server = http.createServer(async (req, res) => {
       const kind = String(body.kind || 'coding').trim();
       const domain = String(body.domain || 'projects').trim();
       const requestId = String(body.request_id || '').trim().slice(0, 128);
+      const rawRole = String(body.role || 'implement').trim().toLowerCase();
+      const role = ['explore', 'plan', 'verification', 'implement'].includes(rawRole) ? rawRole : 'implement';
+      const pipeline = Boolean(body.pipeline);
+      const rawScopes = Array.isArray(body.scopePaths || body.scope_paths) ? (body.scopePaths || body.scope_paths) : [];
+      const scopePaths = rawScopes.map((s) => String(s || '').trim().slice(0, 160)).filter(Boolean).slice(0, 20);
       if (!title || !prompt) {
         return sendJson(res, 400, { error: 'INVALID_TASK', message: '任务标题和需求不能为空' });
       }
@@ -750,10 +755,16 @@ const server = http.createServer(async (req, res) => {
           prompt,
           kind,
           domain,
+          role,
+          pipeline,
+          scopePaths,
           status: 'queued',
           final: '',
           error: '',
           artifacts: null,
+          events: [],
+          steers: [],
+          approvals: [],
           createdAt: nowIso,
           updatedAt: nowIso,
         };
@@ -766,19 +777,84 @@ const server = http.createServer(async (req, res) => {
     if (method === 'POST' && pathname === '/v1/workbench/claim') {
       const claimed = await withLock(async () => {
         const all = listWorkbenchTasks(principal.userId);
+        const nowIso = new Date().toISOString();
         const cancellingIds = all.filter((t) => t.status === 'cancelling').map((t) => t.id);
+        const activeControls = [];
+        for (const item of all) {
+          if (item.status !== 'running') continue;
+          const freshSteers = (item.steers || []).filter((s) => !s.deliveredAt);
+          const freshApprovals = (item.approvals || []).filter((a) => (a.status === 'approved' || a.status === 'denied') && !a.deliveredAt);
+          if (freshSteers.length || freshApprovals.length) {
+            freshSteers.forEach((s) => { s.deliveredAt = nowIso; });
+            freshApprovals.forEach((a) => { a.deliveredAt = nowIso; });
+            saveWorkbenchTaskAtomic(principal.userId, item);
+            activeControls.push({
+              task_id: item.id,
+              steers: freshSteers.map((s) => ({ id: s.id, message: s.message, mode: s.mode })),
+              approvals: freshApprovals.map((a) => ({ token_id: a.tokenId, status: a.status })),
+            });
+          }
+        }
         const next = all.find((t) => t.status === 'queued') || null;
         if (next) {
           next.status = 'running';
-          next.updatedAt = new Date().toISOString();
+          next.updatedAt = nowIso;
           saveWorkbenchTaskAtomic(principal.userId, next);
         }
-        return { task: next, cancellingIds };
+        return { task: next, cancellingIds, activeControls };
       });
-      return sendJson(res, 200, { ok: true, task: claimed.task, cancelling_ids: claimed.cancellingIds });
+      return sendJson(res, 200, {
+        ok: true,
+        task: claimed.task,
+        cancelling_ids: claimed.cancellingIds,
+        active_controls: claimed.activeControls,
+      });
     }
 
-    const wbTaskMatch = pathname.match(/^\/v1\/workbench\/tasks\/([a-zA-Z0-9_-]{4,80})(?:\/(cancel|complete))?$/);
+    const wbApprovalMatch = pathname.match(/^\/v1\/workbench\/tasks\/([a-zA-Z0-9_-]{4,80})\/approvals\/([a-zA-Z0-9_-]{4,80})$/);
+    if (wbApprovalMatch && method === 'POST') {
+      const taskId = wbApprovalMatch[1];
+      const tokenId = wbApprovalMatch[2];
+      let body;
+      try {
+        body = await readJsonBody(req, 8 * 1024);
+      } catch {
+        return sendJson(res, 400, { error: 'INVALID_JSON', message: '请求体格式错误' });
+      }
+      const decision = String(body.decision || '').trim().toLowerCase();
+      if (!['approve', 'deny'].includes(decision)) {
+        return sendJson(res, 400, { error: 'INVALID_DECISION', message: '审批决策必须为 approve 或 deny' });
+      }
+      const resData = await withLock(async () => {
+        const cur = loadWorkbenchTask(principal.userId, taskId);
+        if (!cur) return null;
+        cur.approvals = Array.isArray(cur.approvals) ? cur.approvals : [];
+        const target = cur.approvals.find((a) => a.tokenId === tokenId);
+        if (!target) return { notFoundToken: true };
+        if (target.status === 'pending') {
+          target.status = decision === 'approve' ? 'approved' : 'denied';
+          target.resolvedAt = new Date().toISOString();
+          cur.events = Array.isArray(cur.events) ? cur.events : [];
+          cur.events.push({
+            type: 'approval_resolved',
+            tokenId,
+            tool: target.tool,
+            status: target.status,
+            content: `${target.tool} 审批结果：${target.status}`,
+            createdAt: target.resolvedAt,
+          });
+          if (cur.events.length > 120) cur.events = cur.events.slice(-120);
+          cur.updatedAt = target.resolvedAt;
+          saveWorkbenchTaskAtomic(principal.userId, cur);
+        }
+        return { task: cur, approval: target };
+      });
+      if (!resData) return sendJson(res, 404, { error: 'NOT_FOUND', message: '未找到该云中继任务' });
+      if (resData.notFoundToken) return sendJson(res, 404, { error: 'APPROVAL_NOT_FOUND', message: '未找到待审批令牌' });
+      return sendJson(res, 200, { ok: true, approval: resData.approval, task: resData.task });
+    }
+
+    const wbTaskMatch = pathname.match(/^\/v1\/workbench\/tasks\/([a-zA-Z0-9_-]{4,80})(?:\/(cancel|complete|events|steer|approvals))?$/);
     if (wbTaskMatch) {
       const taskId = wbTaskMatch[1];
       const action = wbTaskMatch[2] || '';
@@ -786,6 +862,107 @@ const server = http.createServer(async (req, res) => {
         const task = await withLock(async () => loadWorkbenchTask(principal.userId, taskId));
         if (!task) return sendJson(res, 404, { error: 'NOT_FOUND', message: '未找到该云中继任务' });
         return sendJson(res, 200, { ok: true, task, artifacts: task.artifacts || null });
+      }
+      if (method === 'POST' && action === 'events') {
+        let body;
+        try {
+          body = await readJsonBody(req, 32 * 1024);
+        } catch {
+          return sendJson(res, 400, { error: 'INVALID_JSON', message: '请求体格式错误' });
+        }
+        const task = await withLock(async () => {
+          const cur = loadWorkbenchTask(principal.userId, taskId);
+          if (!cur) return null;
+          cur.events = Array.isArray(cur.events) ? cur.events : [];
+          cur.events.push({
+            type: sanitizeHeader(body.type || 'state', 32) || 'state',
+            tool: sanitizeHeader(body.tool || '', 48),
+            status: sanitizeHeader(body.status || '', 24),
+            arguments: String(body.arguments || '').slice(0, 600),
+            content: String(body.content || '').slice(0, 4000),
+            createdAt: String(body.createdAt || new Date().toISOString()),
+          });
+          if (cur.events.length > 120) cur.events = cur.events.slice(-120);
+          cur.updatedAt = new Date().toISOString();
+          saveWorkbenchTaskAtomic(principal.userId, cur);
+          return cur;
+        });
+        if (!task) return sendJson(res, 404, { error: 'NOT_FOUND', message: '未找到该云中继任务' });
+        return sendJson(res, 200, { ok: true, count: task.events.length });
+      }
+      if (method === 'POST' && action === 'steer') {
+        let body;
+        try {
+          body = await readJsonBody(req, 16 * 1024);
+        } catch {
+          return sendJson(res, 400, { error: 'INVALID_JSON', message: '请求体格式错误' });
+        }
+        const message = String(body.message || '').trim().slice(0, 4000);
+        const mode = String(body.mode || 'queue').trim().toLowerCase();
+        if (!message) return sendJson(res, 400, { error: 'EMPTY_STEER', message: '纠偏指令不能为空' });
+        if (!['queue', 'interrupt'].includes(mode)) return sendJson(res, 400, { error: 'INVALID_MODE', message: '纠偏模式必须为 queue 或 interrupt' });
+        const result = await withLock(async () => {
+          const cur = loadWorkbenchTask(principal.userId, taskId);
+          if (!cur) return null;
+          if (!['queued', 'running'].includes(cur.status)) return { conflict: true };
+          const nowIso = new Date().toISOString();
+          const item = { id: `st_${crypto.randomBytes(6).toString('hex')}`, message, mode, createdAt: nowIso };
+          cur.steers = Array.isArray(cur.steers) ? cur.steers : [];
+          cur.steers.push(item);
+          cur.events = Array.isArray(cur.events) ? cur.events : [];
+          cur.events.push({ type: 'steer', mode, content: message, createdAt: nowIso });
+          if (cur.events.length > 120) cur.events = cur.events.slice(-120);
+          cur.updatedAt = nowIso;
+          saveWorkbenchTaskAtomic(principal.userId, cur);
+          return { task: cur, steer: item };
+        });
+        if (!result) return sendJson(res, 404, { error: 'NOT_FOUND', message: '未找到该云中继任务' });
+        if (result.conflict) return sendJson(res, 409, { error: 'TASK_NOT_ACTIVE', message: '仅排队或运行中的任务可注入纠偏指令' });
+        return sendJson(res, 200, { ok: true, steer: result.steer, task: result.task });
+      }
+      if (method === 'POST' && action === 'approvals') {
+        let body;
+        try {
+          body = await readJsonBody(req, 16 * 1024);
+        } catch {
+          return sendJson(res, 400, { error: 'INVALID_JSON', message: '请求体格式错误' });
+        }
+        const tokenId = String(body.tokenId || body.token_id || '').trim();
+        const tool = sanitizeHeader(body.tool || '', 48);
+        if (!tokenId || !tool) return sendJson(res, 400, { error: 'INVALID_APPROVAL', message: '缺少审批令牌编号或工具名' });
+        const task = await withLock(async () => {
+          const cur = loadWorkbenchTask(principal.userId, taskId);
+          if (!cur) return null;
+          const nowIso = new Date().toISOString();
+          cur.approvals = Array.isArray(cur.approvals) ? cur.approvals : [];
+          const existing = cur.approvals.find((a) => a.tokenId === tokenId);
+          if (!existing) {
+            cur.approvals.push({
+              tokenId,
+              tool,
+              argsSummary: String(body.argsSummary || body.args_summary || '').slice(0, 300),
+              reason: String(body.reason || '').slice(0, 300),
+              status: 'pending',
+              expiresAt: body.expiresAt || body.expires_at || null,
+              createdAt: nowIso,
+            });
+            cur.events = Array.isArray(cur.events) ? cur.events : [];
+            cur.events.push({
+              type: 'approval_required',
+              tokenId,
+              tool,
+              arguments: String(body.argsSummary || body.args_summary || '').slice(0, 300),
+              content: `等待手机/桌面端确认：${tool}（${String(body.reason || '').slice(0, 120)}）`,
+              createdAt: nowIso,
+            });
+            if (cur.events.length > 120) cur.events = cur.events.slice(-120);
+            cur.updatedAt = nowIso;
+            saveWorkbenchTaskAtomic(principal.userId, cur);
+          }
+          return cur;
+        });
+        if (!task) return sendJson(res, 404, { error: 'NOT_FOUND', message: '未找到该云中继任务' });
+        return sendJson(res, 200, { ok: true, approvals: task.approvals });
       }
       if (method === 'POST' && action === 'cancel') {
         const task = await withLock(async () => {

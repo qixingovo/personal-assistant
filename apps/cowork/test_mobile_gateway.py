@@ -26,3 +26,7 @@ def test_gateway_token_and_path_allowlist(monkeypatch):
         assert c.get('/api/health', headers=headers).status_code == 200
         assert calls[-1][0][1] == 'http://127.0.0.1:9900/api/health'
         assert 'Authorization' not in calls[-1][1]['headers']
+        assert c.get('/api/tool-permissions', headers=headers).status_code == 200
+        assert c.post('/api/tasks/task-1/steer', headers=headers, json={'message': 'hi'}).status_code == 200
+        assert c.get('/api/tasks/task-1/approvals', headers=headers).status_code == 200
+        assert c.post('/api/tasks/task-1/approvals/apr_123', headers=headers, json={'decision': 'approve'}).status_code == 200

@@ -25,6 +25,27 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+try:
+    from agent_guards import ApprovalTokenRegistry, BranchLockCollision, BranchLockManager, TaskPacket, VALID_ROLES
+except ImportError:
+    from apps.cowork.agent_guards import ApprovalTokenRegistry, BranchLockCollision, BranchLockManager, TaskPacket, VALID_ROLES
+
+try:
+    from firecrawl_client import save_firecrawl_config, view_firecrawl_config
+except ImportError:
+    from apps.cowork.firecrawl_client import save_firecrawl_config, view_firecrawl_config
+
+DEFAULT_TOOL_POLICIES: dict[str, str] = {
+    'run_command': 'auto',
+    'write_file': 'auto',
+    'edit_file': 'auto',
+    'web_search': 'auto',
+    'web_scrape': 'auto',
+    'network_external': 'ask',
+    'destructive_git': 'ask',
+}
+VALID_POLICY_MODES = frozenset({'auto', 'ask', 'deny'})
+
 APP_ROOT = Path(__file__).resolve().parent
 WORKSPACE = APP_ROOT.parent.parent
 DATA = WORKSPACE / 'cowork-data'
@@ -145,6 +166,11 @@ class Workbench:
         self.stopping = threading.Event()
         self.scheduler = None
         self.threads = set()
+        self.branch_locks = BranchLockManager()
+        self.steer_queues: dict[str, list[str]] = {}
+        self.interrupt_events: dict[str, threading.Event] = {}
+        self.approval_registry = ApprovalTokenRegistry()
+        self.pending_approvals: dict[str, dict[str, dict]] = {}
         self.data.mkdir(parents=True, exist_ok=True)
         self.library.mkdir(parents=True, exist_ok=True)
         with self.db() as db:
@@ -156,7 +182,10 @@ class Workbench:
                     session_id TEXT NOT NULL, agent_id TEXT NOT NULL, request_id TEXT,
                     message TEXT, run_token TEXT, create_token TEXT UNIQUE,
                     final TEXT DEFAULT '', error TEXT DEFAULT '', provisioned INTEGER DEFAULT 0,
-                    archived INTEGER DEFAULT 0
+                    archived INTEGER DEFAULT 0,
+                    role TEXT DEFAULT 'implement',
+                    scope_paths TEXT DEFAULT '[]',
+                    pipeline INTEGER DEFAULT 0
                 );
                 CREATE TABLE IF NOT EXISTS events (
                     id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL,
@@ -171,6 +200,12 @@ class Workbench:
             cols = {r['name'] for r in db.execute('PRAGMA table_info(tasks)')}
             if 'archived' not in cols:
                 db.execute('ALTER TABLE tasks ADD COLUMN archived INTEGER DEFAULT 0')
+            if 'role' not in cols:
+                db.execute("ALTER TABLE tasks ADD COLUMN role TEXT DEFAULT 'implement'")
+            if 'scope_paths' not in cols:
+                db.execute("ALTER TABLE tasks ADD COLUMN scope_paths TEXT DEFAULT '[]'")
+            if 'pipeline' not in cols:
+                db.execute('ALTER TABLE tasks ADD COLUMN pipeline INTEGER DEFAULT 0')
         self.seed_library()
 
     @contextmanager
@@ -254,7 +289,143 @@ class Workbench:
         with self.lock:
             atomic_text(self.library / 'tasks' / task_id / 'task.md', content)
 
-    def create(self, title, prompt, kind, domain, token):
+    def tool_policies(self) -> dict[str, str]:
+        cfg_file = self.data / 'tool-permissions.json'
+        out = dict(DEFAULT_TOOL_POLICIES)
+        if cfg_file.is_file():
+            try:
+                saved = json.loads(cfg_file.read_text(encoding='utf-8'))
+                if isinstance(saved, dict):
+                    for k, v in saved.items():
+                        if k in out and v in VALID_POLICY_MODES:
+                            out[k] = v
+            except Exception:
+                pass
+        return out
+
+    def set_tool_policies(self, updates: dict[str, str]) -> dict[str, str]:
+        with self.lock:
+            cur = self.tool_policies()
+            for k, v in (updates or {}).items():
+                if k not in DEFAULT_TOOL_POLICIES:
+                    raise HTTPException(400, f'不支持的权限配置项：{k}')
+                if v not in VALID_POLICY_MODES:
+                    raise HTTPException(400, f'权限模式必须为 auto / ask / deny：{v}')
+                cur[k] = v
+            atomic_text(self.data / 'tool-permissions.json', json.dumps(cur, ensure_ascii=False, indent=2))
+            return cur
+
+    def list_approvals(self, task_id: str) -> list[dict]:
+        with self.lock:
+            bucket = self.pending_approvals.get(task_id, {})
+            out = []
+            for item in bucket.values():
+                out.append({
+                    'token_id': item['token_id'],
+                    'tool': item['tool'],
+                    'args_summary': item['args_summary'],
+                    'reason': item['reason'],
+                    'status': item['status'],
+                    'expires_at': item['expires_at'],
+                    'created_at': item['created_at'],
+                })
+            return out
+
+    def resolve_approval(self, task_id: str, token_id: str, decision: str) -> dict:
+        clean_dec = (decision or '').strip().lower()
+        if clean_dec not in ('approve', 'deny'):
+            raise HTTPException(400, '审批决策必须为 approve 或 deny')
+        with self.lock:
+            self.get(task_id)
+            item = self.pending_approvals.get(task_id, {}).get(token_id)
+            if not item:
+                raise HTTPException(404, '审批令牌不存在或已过期')
+            if item['status'] != 'pending':
+                return {'ok': True, 'token_id': token_id, 'status': item['status']}
+            if clean_dec == 'approve':
+                granted = self.approval_registry.grant(token_id)
+                if not granted:
+                    item['status'] = 'expired'
+                    item['event'].set()
+                    raise HTTPException(409, '审批令牌已过期')
+                item['status'] = 'approved'
+            else:
+                self.approval_registry.revoke(token_id)
+                item['status'] = 'denied'
+            item['event'].set()
+            self.event(task_id, 'approval_resolved', token_id=token_id, tool=item['tool'], status=item['status'], content=f"{item['tool']} 审批结果：{item['status']}")
+            return {'ok': True, 'token_id': token_id, 'status': item['status']}
+
+    def _request_approval(
+        self,
+        task_id: str,
+        tool_name: str,
+        args: dict,
+        reason: str,
+        timeout_s: float = 120.0,
+        remote_hook=None,
+    ) -> bool:
+        tok = self.approval_registry.issue(tool_name, args, ttl_seconds=timeout_s)
+        token_id = tok['token_id']
+        ev = threading.Event()
+        args_summary = json.dumps(args, ensure_ascii=False)[:240]
+        record = {
+            'token_id': token_id,
+            'tool': tool_name,
+            'args': args,
+            'args_summary': args_summary,
+            'reason': reason,
+            'status': 'pending',
+            'created_at': tok['created_at'],
+            'expires_at': tok['expires_at'],
+            'event': ev,
+        }
+        with self.lock:
+            self.pending_approvals.setdefault(task_id, {})[token_id] = record
+        self.event(
+            task_id,
+            'approval_required',
+            token_id=token_id,
+            tool=tool_name,
+            arguments=args_summary,
+            reason=reason,
+            expires_at=tok['expires_at'],
+            content=f'等待确认：{tool_name}（{reason}）',
+        )
+        if remote_hook is not None:
+            try:
+                remote_hook(record)
+            except Exception:
+                pass
+
+        deadline = time.monotonic() + timeout_s
+        while not ev.is_set():
+            if self.stopping.is_set():
+                break
+            cur_task = self.get(task_id)
+            if cur_task['status'] == 'cancelling':
+                break
+            if time.monotonic() >= deadline:
+                break
+            ev.wait(0.25)
+
+        with self.lock:
+            if record['status'] != 'approved':
+                if record['status'] == 'pending':
+                    self.approval_registry.revoke(token_id)
+                    record['status'] = 'timed_out'
+                    self.event(task_id, 'approval_resolved', token_id=token_id, tool=tool_name, status='timed_out', content=f'{tool_name} 审批超时已自动拒绝')
+                return False
+            consumed, _ = self.approval_registry.consume(token_id, tool_name, args)
+            if consumed:
+                record['status'] = 'consumed'
+            return consumed
+
+    def create(self, title, prompt, kind, domain, token, role='implement', scope_paths=None, pipeline=False):
+        norm_role = role if role in VALID_ROLES else 'implement'
+        norm_scopes = [str(p).strip() for p in (scope_paths or []) if str(p).strip()]
+        scopes_json = json.dumps(norm_scopes, ensure_ascii=False)
+        is_pipe = 1 if pipeline else 0
         fingerprint = json.dumps([title, prompt, kind, domain], ensure_ascii=False)
         with self.lock, self.db() as db:
             old = db.execute('SELECT * FROM tasks WHERE create_token=?', (token,)).fetchone()
@@ -265,10 +436,42 @@ class Workbench:
             task_id = 'task-' + uuid.uuid4().hex[:16]
             ts = now()
             agent_id = 'cw-' + task_id[5:]
-            db.execute('INSERT INTO tasks(id,title,prompt,kind,domain,status,created_at,updated_at,session_id,agent_id,create_token) VALUES(?,?,?,?,?,?,?,?,?,?,?)', (task_id, title, prompt, kind, domain, 'draft', ts, ts, 'cowork-' + task_id, agent_id, token))
+            db.execute(
+                'INSERT INTO tasks(id,title,prompt,kind,domain,status,created_at,updated_at,session_id,agent_id,create_token,role,scope_paths,pipeline) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                (task_id, title, prompt, kind, domain, 'draft', ts, ts, 'cowork-' + task_id, agent_id, token, norm_role, scopes_json, is_pipe),
+            )
         self.event(task_id, 'state', content='任务草稿已创建，尚未调用模型')
         self.mirror(task_id)
         return self.get(task_id)
+
+    def steer(self, task_id: str, message: str, mode: str = 'queue'):
+        clean = message.strip()
+        if not clean:
+            raise HTTPException(400, '纠偏指令不能为空')
+        norm_mode = (mode or 'queue').strip().lower()
+        if norm_mode not in ('queue', 'interrupt'):
+            raise HTTPException(400, '纠偏模式必须为 queue 或 interrupt')
+        with self.lock:
+            t = self.get(task_id)
+            if t['status'] not in ('running', 'queued'):
+                raise HTTPException(409, '仅运行中或排队中的任务可注入实时纠偏指令')
+            self.steer_queues.setdefault(task_id, []).append(clean)
+            if norm_mode == 'interrupt':
+                self.interrupt_events.setdefault(task_id, threading.Event()).set()
+            self.event(task_id, 'steer', mode=norm_mode, content=clean)
+        return {'ok': True, 'task_id': task_id, 'mode': norm_mode, 'queued': len(self.steer_queues.get(task_id, []))}
+
+    def is_interrupted(self, task_id: str) -> bool:
+        ev = self.interrupt_events.get(task_id)
+        return bool(ev is not None and ev.is_set())
+
+    def _pop_steers(self, task_id: str) -> list[str]:
+        with self.lock:
+            ev = self.interrupt_events.get(task_id)
+            if ev is not None:
+                ev.clear()
+            items = self.steer_queues.pop(task_id, [])
+            return list(items)
 
     def queue(self, task_id, message, token):
         fingerprint = json.dumps(message or '', ensure_ascii=False)
@@ -440,43 +643,112 @@ class Workbench:
         try:
             t = self.get(task_id)
             if self.use_local_coding(t):
-                from coding_runner import run_dsh_coding_task, run_external_cli_coding_task, run_local_coding_task
+                from coding_runner import (
+                    run_dsh_coding_task,
+                    run_external_cli_coding_task,
+                    run_local_coding_task,
+                    run_verified_coding_pipeline,
+                )
                 worker_dir = self.data / 'workers' / task_id
                 llm_override = getattr(self, 'coding_llm_call', None)
                 dsh_override = getattr(self, 'dsh_command_override', None)
                 mode = self.coding_runner_mode()
+                task_role = t.get('role') or 'implement'
+                task_pipeline = bool(t.get('pipeline'))
+                try:
+                    task_scopes = json.loads(t.get('scope_paths') or '[]')
+                    if not isinstance(task_scopes, list):
+                        task_scopes = []
+                except ValueError:
+                    task_scopes = []
+                ws_key = f'local:{task_id}' if (mode == 'local' or llm_override is not None) else 'dsh-inbox'
                 cancel_cb = lambda: self.stopping.is_set() or self.get(task_id)['status'] == 'cancelling' or self.get(task_id)['run_token'] != generation
+                cli_abort_cb = lambda: cancel_cb() or self.is_interrupted(task_id)
                 event_cb = lambda kind, payload: self.event(task_id, kind, **payload)
-                if mode == 'dsh' and llm_override is None:
-                    outcome = run_dsh_coding_task(
-                        task_id=task_id,
-                        title=t['title'],
-                        prompt=t['message'],
-                        worker_dir=worker_dir,
-                        on_event=event_cb,
-                        is_cancelled=cancel_cb,
-                        dsh_command=dsh_override,
-                    )
-                elif mode in ('claude', 'codex') and llm_override is None:
-                    outcome = run_external_cli_coding_task(
-                        runner_id=mode,
-                        task_id=task_id,
-                        title=t['title'],
-                        prompt=t['message'],
-                        worker_dir=worker_dir,
-                        on_event=event_cb,
-                        is_cancelled=cancel_cb,
-                    )
-                else:
-                    outcome = run_local_coding_task(
-                        task_id=task_id,
-                        title=t['title'],
-                        prompt=t['message'],
-                        worker_dir=worker_dir,
-                        on_event=event_cb,
-                        is_cancelled=cancel_cb,
-                        llm_call=llm_override,
-                    )
+                policies = self.tool_policies()
+                approval_cb = lambda tname, targs, reason: self._request_approval(task_id, tname, targs, reason)
+                self.branch_locks.acquire(task_id, ws_key, role=task_role, scope_paths=task_scopes)
+                try:
+                    if mode in ('dsh', 'claude', 'codex') and llm_override is None:
+                        active_prompt = t['message']
+                        outcome = None
+                        for cli_pass in range(4):
+                            interrupted_only = False
+                            try:
+                                if mode == 'dsh':
+                                    outcome = run_dsh_coding_task(
+                                        task_id=task_id,
+                                        title=t['title'],
+                                        prompt=active_prompt,
+                                        worker_dir=worker_dir,
+                                        on_event=event_cb,
+                                        is_cancelled=cli_abort_cb,
+                                        dsh_command=dsh_override,
+                                    )
+                                else:
+                                    outcome = run_external_cli_coding_task(
+                                        runner_id=mode,
+                                        task_id=task_id,
+                                        title=t['title'],
+                                        prompt=active_prompt,
+                                        worker_dir=worker_dir,
+                                        on_event=event_cb,
+                                        is_cancelled=cli_abort_cb,
+                                    )
+                            except RuntimeError:
+                                if self.is_interrupted(task_id) and not cancel_cb():
+                                    interrupted_only = True
+                                else:
+                                    raise
+                            if cancel_cb():
+                                break
+                            pending_steers = self._pop_steers(task_id)
+                            if not pending_steers:
+                                break
+                            steer_body = '\n'.join(f'- {s}' for s in pending_steers)
+                            tag = '收到打断纠偏，正带新指令续接会话重跑…' if interrupted_only else '收到排队纠偏，自动续接同会话执行…'
+                            self.event(task_id, 'state', content=tag)
+                            active_prompt = f'用户实时补充纠偏指令：\n{steer_body}\n\n请基于当前工作区现状继续执行上述调整。'
+                        if outcome is None:
+                            raise RuntimeError('用户已停止任务')
+                    else:
+                        if task_pipeline:
+                            outcome = run_verified_coding_pipeline(
+                                task_id=task_id,
+                                title=t['title'],
+                                prompt=t['message'],
+                                worker_dir=worker_dir,
+                                on_event=event_cb,
+                                is_cancelled=cancel_cb,
+                                llm_call=llm_override,
+                                scope_paths=task_scopes,
+                                steer_queue=lambda: self._pop_steers(task_id),
+                                tool_policies=policies,
+                                approval_handler=approval_cb,
+                            )
+                        else:
+                            pkt = TaskPacket(
+                                task_id=task_id,
+                                role=task_role,
+                                goal=t['message'],
+                                scope_paths=task_scopes,
+                            )
+                            outcome = run_local_coding_task(
+                                task_id=task_id,
+                                title=t['title'],
+                                prompt=t['message'],
+                                worker_dir=worker_dir,
+                                on_event=event_cb,
+                                is_cancelled=cancel_cb,
+                                llm_call=llm_override,
+                                role=task_role,
+                                task_packet=pkt,
+                                steer_queue=lambda: self._pop_steers(task_id),
+                                tool_policies=policies,
+                                approval_handler=approval_cb,
+                            )
+                finally:
+                    self.branch_locks.release(task_id)
                 state = 'cancelled' if self.get(task_id)['status'] == 'cancelling' else 'completed'
                 self.event(task_id, 'reply', content=outcome.summary)
                 finish(status=state, final=outcome.summary)
@@ -640,7 +912,13 @@ class Workbench:
                 f['path'] = 'workspace/' + f['path']
                 files.append(f)
         artifacts = self.read_coding_artifacts(task_id)
-        return {'task': t, 'events': list(reversed(events)), 'files': files, 'artifacts': artifacts}
+        return {
+            'task': t,
+            'events': list(reversed(events)),
+            'files': files,
+            'artifacts': artifacts,
+            'pending_approvals': self.list_approvals(task_id),
+        }
 
     def read_coding_artifacts(self, task_id):
         outputs = self.data / 'workers' / task_id / 'outputs'
@@ -657,8 +935,11 @@ class Workbench:
         test_log = log_path.read_text(encoding='utf-8', errors='replace')[:40_000] if log_path.is_file() else ''
         return {
             'workspace': meta.get('workspace', f'workers/{task_id}/workspace'),
+            'role': meta.get('role', 'implement'),
             'changed_files': meta.get('changed_files', []),
             'tests_passed': meta.get('tests_passed'),
+            'compaction_stats': meta.get('compaction_stats') or {},
+            'hook_events_count': meta.get('hook_events_count', 0),
             'diff': diff_text.strip(),
             'test_log': test_log.strip(),
         }
@@ -695,6 +976,25 @@ class NewTask(BaseModel):
     kind: str = 'general'
     domain: str = 'projects'
     request_id: str | None = Field(default=None, max_length=128)
+    role: str = Field(default='implement', max_length=32)
+    scope_paths: list[str] = Field(default_factory=list)
+    pipeline: bool = False
+
+
+class SteerTask(BaseModel):
+    message: str = Field(min_length=1, max_length=4000)
+    mode: str = Field(default='queue', max_length=16)
+
+
+class ToolPermissionsUpdate(BaseModel):
+    policies: dict[str, str] = Field(default_factory=dict)
+    firecrawl_base_url: str | None = Field(default=None, max_length=512)
+    firecrawl_api_key: str | None = Field(default=None, max_length=512)
+    clear_firecrawl_key: bool = False
+
+
+class ApprovalDecision(BaseModel):
+    decision: str = Field(min_length=3, max_length=16)
 
 
 class RunTask(BaseModel):
@@ -916,13 +1216,54 @@ def make_app(service=None, lan=False, token=None):
         tasks = [t for t in svc(request).tasks() if t['kind'] != 'chat']
         return {'tasks': tasks, 'running': sum(t['status'] in ('running', 'cancelling') for t in tasks), 'max_parallel': MAX_PARALLEL, 'assistant': '个人助理'}
 
+    @app.get('/api/tool-permissions')
+    def tool_permissions_get(request: Request):
+        service = svc(request)
+        return {
+            'policies': service.tool_policies(),
+            'firecrawl': view_firecrawl_config(service.data),
+        }
+
+    @app.post('/api/tool-permissions')
+    def tool_permissions_set(body: ToolPermissionsUpdate, request: Request):
+        service = svc(request)
+        policies = service.set_tool_policies(body.policies) if body.policies else service.tool_policies()
+        if (
+            body.firecrawl_base_url is not None
+            or body.firecrawl_api_key is not None
+            or body.clear_firecrawl_key
+        ):
+            try:
+                fc = save_firecrawl_config(
+                    service.data,
+                    base_url=body.firecrawl_base_url,
+                    api_key=body.firecrawl_api_key,
+                    clear_key=body.clear_firecrawl_key,
+                )
+            except ValueError as exc:
+                raise HTTPException(400, str(exc))
+        else:
+            fc = view_firecrawl_config(service.data)
+        return {'policies': policies, 'firecrawl': fc}
+
     @app.post('/api/tasks')
     def create(body: NewTask, request: Request):
         if body.kind not in ('general', 'coding', 'research') or body.domain not in ('learning', 'life', 'projects'):
             raise HTTPException(400, '任务类型或领域无效')
         if not body.title.strip() or not body.prompt.strip():
             raise HTTPException(400, '请填写标题和需求')
-        return svc(request).create(body.title.strip(), body.prompt.strip(), body.kind, body.domain, body.request_id or uuid.uuid4().hex)
+        if body.role not in VALID_ROLES:
+            raise HTTPException(400, '任务角色无效')
+        return svc(request).create(
+            body.title.strip(),
+            body.prompt.strip(),
+            body.kind,
+            body.domain,
+            body.request_id or uuid.uuid4().hex,
+            role=body.role,
+            scope_paths=body.scope_paths,
+            pipeline=body.pipeline,
+        )
 
     @app.get('/api/tasks/{task_id}')
     def detail(task_id: str, request: Request):
@@ -931,6 +1272,20 @@ def make_app(service=None, lan=False, token=None):
     @app.post('/api/tasks/{task_id}/run')
     def run(task_id: str, body: RunTask, request: Request):
         return svc(request).queue(task_id, (body.message or '').strip(), body.request_id or uuid.uuid4().hex)
+
+    @app.post('/api/tasks/{task_id}/steer')
+    def steer(task_id: str, body: SteerTask, request: Request):
+        return svc(request).steer(task_id, body.message, mode=body.mode)
+
+    @app.get('/api/tasks/{task_id}/approvals')
+    def approvals_list(task_id: str, request: Request):
+        service = svc(request)
+        service.get(task_id)
+        return {'approvals': service.list_approvals(task_id)}
+
+    @app.post('/api/tasks/{task_id}/approvals/{token_id}')
+    def approvals_resolve(task_id: str, token_id: str, body: ApprovalDecision, request: Request):
+        return svc(request).resolve_approval(task_id, token_id, body.decision)
 
     @app.post('/api/tasks/{task_id}/cancel')
     def cancel(task_id: str, request: Request):

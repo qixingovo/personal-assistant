@@ -20,6 +20,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
@@ -237,16 +238,102 @@ internal fun SettingsHome(
             }
         }
 
-        // 4. Web tools & Audit log (collapsed)
+        // 4. Web tools (Firecrawl) & Audit log (collapsed)
         SettingsSection("联网与审计") {
             val perms = m.toolPermissions
+            var showFirecrawlCfg by rememberSaveable { mutableStateOf(false) }
+            var fcBaseUrl by rememberSaveable(perms.firecrawl.baseUrl) { mutableStateOf(perms.firecrawl.baseUrl) }
+            var fcKey by remember { mutableStateOf("") }
+            var fcClearKey by remember { mutableStateOf(false) }
+            var fcFallback by rememberSaveable(perms.firecrawl.fallbackDeepSeek) { mutableStateOf(perms.firecrawl.fallbackDeepSeek) }
+
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                Text("网页检索（DeepSeek）", style = MaterialTheme.typography.bodyMedium, color = TodayPalette.Ink)
+                Text("网页检索（Firecrawl）", style = MaterialTheme.typography.bodyMedium, color = TodayPalette.Ink)
                 Switch(checked = perms.webSearchEnabled, onCheckedChange = { m.setToolPermission(ToolPermission.WEB_SEARCH, it) })
             }
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                Text("网页读取（DeepSeek）", style = MaterialTheme.typography.bodyMedium, color = TodayPalette.Ink)
+                Text("网页读取（Firecrawl）", style = MaterialTheme.typography.bodyMedium, color = TodayPalette.Ink)
                 Switch(checked = perms.webFetchEnabled, onCheckedChange = { m.setToolPermission(ToolPermission.WEB_FETCH, it) })
+            }
+            HorizontalDivider(color = TodayPalette.BorderSoft)
+            Row(
+                Modifier.fillMaxWidth().clickable { showFirecrawlCfg = !showFirecrawlCfg }.padding(vertical = 2.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text("Firecrawl 搜索配置", style = MaterialTheme.typography.labelLarge, color = TodayPalette.Ink)
+                    Text(
+                        if (perms.firecrawl.hasKey) "已加密保存 API Key · ${perms.firecrawl.baseUrl}" else "未填 Key（可填 Key 或自建地址）",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = TodayPalette.Muted,
+                    )
+                }
+                Text(if (showFirecrawlCfg) "收起" else "配置", style = MaterialTheme.typography.labelMedium, color = TodayPalette.Primary)
+            }
+            if (showFirecrawlCfg) {
+                OutlinedTextField(
+                    value = fcBaseUrl,
+                    onValueChange = { fcBaseUrl = it },
+                    label = { Text("Firecrawl API 地址") },
+                    placeholder = { Text("https://api.firecrawl.dev") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = fcKey,
+                    onValueChange = { fcKey = it },
+                    label = { Text("Firecrawl API Key") },
+                    placeholder = { Text(if (perms.firecrawl.hasKey) "留空保留已加密凭据" else "fc-...（自建无鉴权可留空）") },
+                    visualTransformation = PasswordVisualTransformation(),
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(checked = fcClearKey, onCheckedChange = { fcClearKey = it })
+                    Text("清除已保存的 Firecrawl Key", style = MaterialTheme.typography.bodySmall)
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(checked = fcFallback, onCheckedChange = { fcFallback = it })
+                    Text("未配 Firecrawl Key 时自动回退 DeepSeek 联网", style = MaterialTheme.typography.bodySmall)
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = {
+                            m.saveFirecrawlSettings(fcBaseUrl, fcKey, fcClearKey, fcFallback)
+                            fcKey = ""
+                            fcClearKey = false
+                        },
+                        enabled = !m.busy && !m.firecrawlTesting,
+                        shape = RoundedCornerShape(100.dp),
+                    ) {
+                        Text("保存配置")
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            m.testFirecrawlSettings(fcBaseUrl, fcKey, fcClearKey, fcFallback)
+                            if (fcKey.isNotBlank() || fcClearKey) {
+                                fcKey = ""
+                                fcClearKey = false
+                            }
+                        },
+                        enabled = !m.busy && !m.firecrawlTesting,
+                        shape = RoundedCornerShape(100.dp),
+                    ) {
+                        Text(if (m.firecrawlTesting) "测试中…" else "测试连接")
+                    }
+                }
+            }
+            if (m.firecrawlTestStatus.isNotBlank()) {
+                Text(
+                    m.firecrawlTestStatus,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = when {
+                        m.firecrawlTestStatus.startsWith("❌") -> TodayPalette.Danger.text
+                        m.firecrawlTestStatus.startsWith("✅") -> TodayPalette.Primary
+                        else -> TodayPalette.Muted
+                    },
+                )
             }
             if (m.toolAuditRecords.isNotEmpty()) {
                 HorizontalDivider(color = TodayPalette.BorderSoft)

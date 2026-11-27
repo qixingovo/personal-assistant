@@ -45,6 +45,16 @@ internal object StateValidator {
             if (task["archived"] != null) {
                 require(task["archived"] is JsonPrimitive && task["archived"]!!.jsonPrimitive.booleanOrNull != null) { "Expected boolean field: archived" }
             }
+            if (task["role"] != null) {
+                require(task.text("role") in setOf("explore", "plan", "verification", "implement")) { "Invalid task role" }
+            }
+            if (task["pipeline"] != null) {
+                require(task["pipeline"] is JsonPrimitive && task["pipeline"]!!.jsonPrimitive.booleanOrNull != null) { "Expected boolean field: pipeline" }
+            }
+            if (task["scope_paths"] != null) {
+                val arr = task["scope_paths"] as? JsonArray ?: error("Expected array: scope_paths")
+                arr.forEach { el -> require(el is JsonPrimitive && el.isString) { "Expected string in scope_paths" } }
+            }
             if (task.text("source").isNotEmpty() && task.text("operation_id").isNotEmpty()) {
                 require(taskOperations.add(task.text("source") to task.text("operation_id"))) { "Duplicate task operation" }
             }

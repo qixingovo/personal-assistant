@@ -22,4 +22,21 @@ internal object TaskRouting {
         val combined = "$title\n$prompt"
         return prompt.length >= 160 || longDeliverableHints.containsMatchIn(combined)
     }
+
+    /** Phase 2: Infer default execution role & 3-phase pipeline mode for coding tasks. */
+    fun inferRoleAndPipeline(title: String, prompt: String): Pair<String, Boolean> {
+        val combined = "$title\n$prompt".lowercase()
+        val hasPipelineCue = Regex("三阶段|先调研再|先分析再修改并验证|严格验收|流水线").containsMatchIn(combined)
+        if (hasPipelineCue) return "implement" to true
+        val hasWriteCue = Regex("修改|编写|新建|创建|重构|修复|实现|补充|删除|加上|优化|写一个|写入|edit|write|fix|implement|refactor|create").containsMatchIn(combined)
+        val hasExploreCue = Regex("调研|只读|查看|检查|梳理|分析代码|看看结构|阅读源码|explore|inspect|read only|audit").containsMatchIn(combined)
+        val hasPlanCue = Regex("规划|方案设计|架构设计|拆解步骤|plan only").containsMatchIn(combined)
+        val hasVerifyCue = Regex("只跑测试|验收测试|运行验证|verify only|run tests").containsMatchIn(combined)
+        return when {
+            hasVerifyCue && !hasWriteCue -> "verification" to false
+            hasPlanCue && !hasWriteCue -> "plan" to false
+            hasExploreCue && !hasWriteCue -> "explore" to false
+            else -> "implement" to false
+        }
+    }
 }

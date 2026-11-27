@@ -51,7 +51,7 @@ async def proxy(path: str, request: Request):
         expected = 'Bearer ' + mobile_token()
         if not hmac.compare_digest(request.headers.get('authorization', '').encode(), expected.encode()):
             return JSONResponse({'error': '请检查手机设置中的电脑连接令牌'}, status_code=401)
-    if not re.fullmatch(r'(health|state|pair/claim|chat(?:/(?:cancel|reconcile))?|tasks(?:/[a-z0-9-]+(?:/(?:run|cancel|reconcile|file))?)?|library(?:/file)?)', path):
+    if not re.fullmatch(r'(health|state|tool-permissions|pair/claim|chat(?:/(?:cancel|reconcile))?|tasks(?:/[a-z0-9-]+(?:/(?:run|cancel|reconcile|file|steer|approvals(?:/[a-zA-Z0-9_-]+)?))?)?|library(?:/file)?)', path):
         return JSONResponse({'error': '手机入口不支持此路径'}, status_code=403)
     if request.headers.get('origin') or request.headers.get('sec-fetch-site') == 'cross-site':
         return JSONResponse({'error': '此入口供原生安卓客户端连接'}, status_code=403)

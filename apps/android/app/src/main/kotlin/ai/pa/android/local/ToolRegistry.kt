@@ -1,6 +1,10 @@
 package ai.pa.android.local
 
 import android.content.Context
+import android.content.pm.ApplicationInfo
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import android.util.Base64
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.withTimeout
@@ -15,9 +19,16 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import java.security.KeyStore
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 import java.util.UUID
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
 
 internal enum class ToolPermission(val label: String) {
     WEB_SEARCH("联网检索"),
@@ -73,9 +84,30 @@ internal data class ToolAuditRecord(
     val error: String = "",
 )
 
+data class FirecrawlSettingsView(
+    val baseUrl: String = DEFAULT_FIRECRAWL_BASE_URL,
+    val hasKey: Boolean = false,
+    val fallbackDeepSeek: Boolean = true,
+) {
+    companion object {
+        const val DEFAULT_FIRECRAWL_BASE_URL = "https://api.firecrawl.dev"
+    }
+}
+
+internal data class FirecrawlConfig(
+    val baseUrl: String = FirecrawlSettingsView.DEFAULT_FIRECRAWL_BASE_URL,
+    val apiKey: String = "",
+    val keyOrigin: String = "",
+    val fallbackDeepSeek: Boolean = true,
+) {
+    val hasKey: Boolean get() = apiKey.isNotBlank()
+    override fun toString(): String = "FirecrawlConfig(baseUrl=$baseUrl, hasKey=$hasKey, fallbackDeepSeek=$fallbackDeepSeek)"
+}
+
 internal data class ToolPermissionsView(
     val webSearchEnabled: Boolean = true,
     val webFetchEnabled: Boolean = true,
+    val firecrawl: FirecrawlSettingsView = FirecrawlSettingsView(),
 )
 
 /**
@@ -85,37 +117,133 @@ internal data class ToolPermissionsView(
 internal object ToolRegistry {
     val DEEPSEEK_WEB_SEARCH = ToolDefinition(
         id = "deepseek_web_search",
-        title = "DeepSeek 网页检索",
-        description = "调用 DeepSeek 官方 /v1/tools/search 检索实时网页，保留来源与抓取时间（只读，复用当前模型 Key）。",
+        title = "Firecrawl 网页检索",
+        description = "优先调用 Firecrawl /v2/search 检索实时公开网页（支持自建或官方云端，未配置 Key 时可按开关回退 DeepSeek）。",
         permission = ToolPermission.WEB_SEARCH,
-        defaultTimeoutMs = 20_000L,
+        defaultTimeoutMs = 45_000L,
         readOnly = true,
     )
 
     val DEEPSEEK_WEB_FETCH = ToolDefinition(
         id = "deepseek_web_fetch",
-        title = "DeepSeek 网页读取",
-        description = "调用 DeepSeek 官方 /v1/tools/fetch 读取指定公开网页正文为 Markdown（只读，拦截内网地址）。",
+        title = "Firecrawl 网页读取",
+        description = "优先调用 Firecrawl /v2/scrape 抓取指定公开网页为干净 Markdown（只读，拦截内网地址）。",
         permission = ToolPermission.WEB_FETCH,
-        defaultTimeoutMs = 25_000L,
+        defaultTimeoutMs = 45_000L,
         readOnly = true,
     )
 
     fun allDefinitions(): List<ToolDefinition> = listOf(DEEPSEEK_WEB_SEARCH, DEEPSEEK_WEB_FETCH)
 }
 
-/** Persistent permission toggles and recent tool execution audit trail (R5.6). */
+/** Persistent permission toggles, encrypted Firecrawl credentials, and tool execution audit trail (R5.6). */
 internal class ToolSettings(context: Context) {
     private val app = context.applicationContext ?: context
     private val prefs = app.getSharedPreferences("tool_registry_v1", Context.MODE_PRIVATE)
     private val lock = Any()
     private val json = Json { ignoreUnknownKeys = true }
+    private val debug = (app.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
 
     fun view(): ToolPermissionsView = synchronized(lock) {
         ToolPermissionsView(
             webSearchEnabled = prefs.getBoolean("perm_web_search", true),
             webFetchEnabled = prefs.getBoolean("perm_web_fetch", true),
+            firecrawl = firecrawlViewLocked(),
         )
+    }
+
+    fun firecrawlView(): FirecrawlSettingsView = synchronized(lock) { firecrawlViewLocked() }
+
+    private fun firecrawlViewLocked(): FirecrawlSettingsView {
+        val cfg = loadFirecrawlConfigLocked()
+        return FirecrawlSettingsView(baseUrl = cfg.baseUrl, hasKey = cfg.hasKey, fallbackDeepSeek = cfg.fallbackDeepSeek)
+    }
+
+    fun loadFirecrawlConfig(): FirecrawlConfig = synchronized(lock) { loadFirecrawlConfigLocked() }
+
+    private fun loadFirecrawlConfigLocked(): FirecrawlConfig {
+        val baseUrl = normalizeFirecrawlUrl(prefs.getString("firecrawl_base_url", null) ?: FirecrawlSettingsView.DEFAULT_FIRECRAWL_BASE_URL)
+        val cipherText = prefs.getString("firecrawl_key_cipher", null)
+        val iv = prefs.getString("firecrawl_key_iv", null)
+        val expectedOrigin = originOf(baseUrl)
+        val secret = if (cipherText != null && iv != null && prefs.getString("firecrawl_key_origin", null) == expectedOrigin) {
+            try {
+                val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                cipher.init(Cipher.DECRYPT_MODE, firecrawlSecretKey(), GCMParameterSpec(128, Base64.decode(iv, Base64.NO_WRAP)))
+                cipher.updateAAD(expectedOrigin.toByteArray(Charsets.UTF_8))
+                String(cipher.doFinal(Base64.decode(cipherText, Base64.NO_WRAP)), Charsets.UTF_8).trim()
+            } catch (_: Exception) {
+                ""
+            }
+        } else ""
+        return FirecrawlConfig(
+            baseUrl = baseUrl,
+            apiKey = secret,
+            keyOrigin = if (secret.isEmpty()) "" else expectedOrigin,
+            fallbackDeepSeek = prefs.getBoolean("firecrawl_fallback_deepseek", true),
+        )
+    }
+
+    fun saveFirecrawl(baseUrl: String, newKey: String, clearKey: Boolean, fallbackDeepSeek: Boolean = true) = synchronized(lock) {
+        val normalized = normalizeFirecrawlUrl(baseUrl)
+        val cleanKey = newKey.trim().replaceFirst(Regex("^bearer\\s+", RegexOption.IGNORE_CASE), "").trim()
+        require(cleanKey.length <= 4096 && cleanKey.none { it.isISOControl() }) { "Firecrawl API Key 格式错误" }
+        val nextOrigin = originOf(normalized)
+        val oldOrigin = prefs.getString("firecrawl_key_origin", null)
+        val editor = prefs.edit()
+            .putString("firecrawl_base_url", normalized)
+            .putBoolean("firecrawl_fallback_deepseek", fallbackDeepSeek)
+        when {
+            clearKey -> editor.remove("firecrawl_key_cipher").remove("firecrawl_key_iv").remove("firecrawl_key_origin")
+            cleanKey.isNotEmpty() -> {
+                val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                cipher.init(Cipher.ENCRYPT_MODE, firecrawlSecretKey())
+                cipher.updateAAD(nextOrigin.toByteArray(Charsets.UTF_8))
+                val encrypted = cipher.doFinal(cleanKey.toByteArray(Charsets.UTF_8))
+                editor.putString("firecrawl_key_cipher", Base64.encodeToString(encrypted, Base64.NO_WRAP))
+                    .putString("firecrawl_key_iv", Base64.encodeToString(cipher.iv, Base64.NO_WRAP))
+                    .putString("firecrawl_key_origin", nextOrigin)
+            }
+            oldOrigin != null && oldOrigin != nextOrigin -> {
+                editor.remove("firecrawl_key_cipher").remove("firecrawl_key_iv").remove("firecrawl_key_origin")
+            }
+        }
+        check(editor.commit()) { "Firecrawl 配置保存失败" }
+        Unit
+    }
+
+    private fun normalizeFirecrawlUrl(raw: String): String {
+        val clean = raw.trim().ifBlank { FirecrawlSettingsView.DEFAULT_FIRECRAWL_BASE_URL }
+        require(clean.length <= 2048 && clean.none { it.isISOControl() } && !clean.contains('\\')) { "Firecrawl 地址格式错误" }
+        val parsed = clean.toHttpUrlOrNull() ?: throw IllegalArgumentException("请输入有效的 Firecrawl HTTP/HTTPS 地址")
+        require(parsed.username.isEmpty() && parsed.password.isEmpty() && parsed.query == null && parsed.fragment == null) {
+            "Firecrawl 地址仅包含协议、域名与基础路径"
+        }
+        require(parsed.isHttps || (debug && parsed.scheme == "http")) {
+            "Firecrawl 地址须使用 HTTPS（调试版允许自建私有 HTTP）"
+        }
+        val path = parsed.encodedPath.trimEnd('/')
+            .replace(Regex("(?:(?:/v[12])?/(?:search|scrape)|/v[12])$", RegexOption.IGNORE_CASE), "")
+        return parsed.newBuilder().encodedPath(if (path.isEmpty()) "/" else path).build().toString().trimEnd('/')
+    }
+
+    private fun originOf(endpoint: String): String {
+        val url: HttpUrl = endpoint.toHttpUrlOrNull() ?: throw IllegalArgumentException("Firecrawl 地址格式错误")
+        return "${url.scheme}://${url.host}:${url.port}"
+    }
+
+    private fun firecrawlSecretKey(): SecretKey {
+        val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        (ks.getKey(FIRECRAWL_KEY_ALIAS, null) as? SecretKey)?.let { return it }
+        val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
+        gen.init(
+            KeyGenParameterSpec.Builder(FIRECRAWL_KEY_ALIAS, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setKeySize(256)
+                .build()
+        )
+        return gen.generateKey()
     }
 
     fun isAllowed(permission: ToolPermission): Boolean = synchronized(lock) {
@@ -185,6 +313,7 @@ internal class ToolSettings(context: Context) {
 
     companion object {
         private const val MAX_RECORDS = 20
+        private const val FIRECRAWL_KEY_ALIAS = "pa_firecrawl_api_key_v1"
     }
 }
 

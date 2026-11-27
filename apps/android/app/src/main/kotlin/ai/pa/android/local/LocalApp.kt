@@ -43,6 +43,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import kotlinx.serialization.json.*
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
 import kotlinx.coroutines.Dispatchers
@@ -1328,6 +1329,9 @@ internal fun Work(
     var showTaskHistory by rememberSaveable(m.selectedTask) { mutableStateOf(false) }
     var showFollow by rememberSaveable(m.selectedTask) { mutableStateOf(false) }
     var showArchivedTasks by rememberSaveable { mutableStateOf(false) }
+    var onlyOngoingTasks by rememberSaveable { mutableStateOf(false) }
+    var detailTab by rememberSaveable(m.selectedTask) { mutableIntStateOf(0) }
+    var steerText by rememberSaveable(m.selectedTask) { mutableStateOf("") }
     Column(Modifier.fillMaxSize()) {
         if(task == null) {
             TaskModeSelector(workTab, onWorkTab)
@@ -1491,9 +1495,27 @@ internal fun Work(
                     }
                 }
             } else {
-                val activeTasks = tasks.filterNot { it.isTaskArchived() }.asReversed()
+                val ongoingStatuses = setOf("running", "queued", "cancelling", "waiting_computer")
+                val rawActive = tasks.filterNot { it.isTaskArchived() }.asReversed()
+                val ongoingCount = rawActive.count { it.str("status") in ongoingStatuses }
+                val activeTasks = (if (onlyOngoingTasks) rawActive.filter { it.str("status") in ongoingStatuses } else rawActive)
+                    .sortedBy { if (it.str("status") in ongoingStatuses) 0 else 1 }
                 val archivedTasks = tasks.filter { it.isTaskArchived() }.asReversed()
                 LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    if (rawActive.isNotEmpty()) item(key = "ongoing-filter-bar") {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                            FilterChip(
+                                selected = !onlyOngoingTasks,
+                                onClick = { onlyOngoingTasks = false },
+                                label = { Text("全部 (${rawActive.size})") },
+                            )
+                            FilterChip(
+                                selected = onlyOngoingTasks,
+                                onClick = { onlyOngoingTasks = true },
+                                label = { Text("进行中 ($ongoingCount)") },
+                            )
+                        }
+                    }
                     if(activeTasks.isEmpty() && archivedTasks.isEmpty()) item {
                         Surface(
                             color = TodayPalette.CardPure.copy(alpha = 0.9f),
@@ -1520,6 +1542,16 @@ internal fun Work(
                         val status = t.str("status")
                         val domainLabel = when(t.str("domain")) { "life" -> "生活"; "learning" -> "学习"; "projects" -> "项目"; else -> t.str("domain") }
                         val kindShort = when(t.str("kind")) { "coding" -> "电脑"; "research" -> "资料"; else -> "云端" }
+                        val isPipe = (t["pipeline"] as? JsonPrimitive)?.booleanOrNull == true
+                        val roleVal = t.str("role").ifBlank { "implement" }
+                        val roleTag = when {
+                            t.str("kind") != "coding" -> ""
+                            isPipe -> " · 流水线"
+                            roleVal == "explore" -> " · 只读探索"
+                            roleVal == "plan" -> " · 规划"
+                            roleVal == "verification" -> " · 只读验收"
+                            else -> ""
+                        }
                         val subtitle = compactTaskListSubtitle(t)
                         val canArchive = status !in setOf("running", "queued")
                         Surface(
@@ -1531,7 +1563,7 @@ internal fun Work(
                             Column(Modifier.padding(horizontal = 14.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
                                     Text(
-                                        "$domainLabel · $kindShort",
+                                        "$domainLabel · $kindShort$roleTag",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = TodayPalette.Muted,
                                         maxLines = 1,
@@ -1643,11 +1675,26 @@ internal fun Work(
                 }
             }
         } else {
+            val taskId = task.str("id")
             val taskStatus = task.str("status")
+            val isRemoteOngoing = taskStatus in active || taskStatus == "waiting_computer"
             val tone = TodayPalette.statusTone(taskStatus)
             val answer = if(task.str("kind") in setOf("general", "research")) taskContinuationResult(task) else task.str("result")
             val domainLabel = when(task.str("domain")) { "life" -> "生活领域"; "learning" -> "学习领域"; "projects" -> "项目领域"; else -> task.str("domain") }
             val kindLabel = when(task.str("kind")) { "general" -> "云端文本"; "research" -> "资料整理"; "coding" -> "电脑编程"; else -> task.str("kind") }
+            val isPipe = (task["pipeline"] as? JsonPrimitive)?.booleanOrNull == true
+            val roleVal = task.str("role").ifBlank { "implement" }
+            val roleLabel = when {
+                isPipe -> "三阶段流水线"
+                roleVal == "explore" -> "只读探索"
+                roleVal == "plan" -> "方案规划"
+                roleVal == "verification" -> "只读验收"
+                else -> "开发"
+            }
+            val remoteProgress = m.codingProgress[taskId]
+            val art = m.codingArtifacts[taskId] ?: m.runtime.computerArtifacts[taskId]
+            val debugEventsCount = (remoteProgress?.events?.size ?: 0).coerceAtLeast(task.rows("events").size)
+
             LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 item {
                     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1658,6 +1705,9 @@ internal fun Work(
                             itemVerticalAlignment = Alignment.CenterVertically,
                         ) {
                             StatusBadge(label(taskStatus), tone)
+                            if (task.str("kind") == "coding") {
+                                StatusBadge(roleLabel, TodayPalette.Neutral)
+                            }
                             Text(
                                 "$domainLabel · $kindLabel",
                                 style = MaterialTheme.typography.labelMedium,
@@ -1670,6 +1720,117 @@ internal fun Work(
                             }
                         }
                         Text(task.str("title"), style = MaterialTheme.typography.titleLarge, color = TodayPalette.Ink)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            FilterChip(selected = detailTab == 0, onClick = { detailTab = 0 }, label = { Text("结果") })
+                            if (task.str("kind") == "coding") {
+                                FilterChip(
+                                    selected = detailTab == 1,
+                                    onClick = { detailTab = 1 },
+                                    label = { Text("Diff (${art?.changedFiles?.size ?: 0})") },
+                                )
+                            }
+                            FilterChip(
+                                selected = detailTab == 2,
+                                onClick = { detailTab = 2 },
+                                label = { Text("过程调试 ($debugEventsCount)") },
+                            )
+                        }
+                    }
+                }
+                if (detailTab == 1) {
+                    if (art == null) {
+                        item {
+                            Surface(color = TodayPalette.CardSoft, shape = RoundedCornerShape(14.dp), border = BorderStroke(1.dp, TodayPalette.BorderSoft), modifier = Modifier.fillMaxWidth()) {
+                                Text("暂无代码差异或测试日志（任务结束后自动汇总，也可在「结果」页点刷新产物）。", style = MaterialTheme.typography.bodyMedium, color = TodayPalette.InkSecondary, modifier = Modifier.padding(14.dp))
+                            }
+                        }
+                    } else {
+                        item {
+                            Surface(color = TodayPalette.CardPure, shape = RoundedCornerShape(14.dp), border = BorderStroke(1.dp, TodayPalette.BorderSubtle), modifier = Modifier.fillMaxWidth()) {
+                                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Text(
+                                        text = "工作区：${art.workspace.ifBlank { "独立工作区" }} · 变更 ${art.changedFiles.size} 个文件",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = TodayPalette.Primary,
+                                    )
+                                    art.changedFiles.take(20).forEach { f ->
+                                        Text("${f.status}  ${f.path} (${f.size} B)", style = MaterialTheme.typography.bodySmall, fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace)
+                                    }
+                                    if (art.diff.isNotBlank()) {
+                                        HorizontalDivider(color = TodayPalette.BorderSoft)
+                                        SelectionContainer {
+                                            Text(art.diff.take(10000), style = MaterialTheme.typography.bodySmall, fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace)
+                                        }
+                                    }
+                                    if (art.testLog.isNotBlank()) {
+                                        HorizontalDivider(color = TodayPalette.BorderSoft)
+                                        Text("测试输出日志", style = MaterialTheme.typography.labelMedium, color = TodayPalette.InkSecondary)
+                                        SelectionContainer {
+                                            Text(art.testLog.take(8000), style = MaterialTheme.typography.bodySmall, fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if (detailTab == 2) {
+                    item {
+                        Surface(color = TodayPalette.CardSoft, shape = RoundedCornerShape(14.dp), border = BorderStroke(1.dp, TodayPalette.BorderSoft), modifier = Modifier.fillMaxWidth()) {
+                            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text("执行角色：$roleLabel", style = MaterialTheme.typography.labelLarge, color = TodayPalette.Ink)
+                                val scopes = remoteProgress?.scopePaths?.takeIf { it.isNotEmpty() }
+                                    ?: (task["scope_paths"] as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }.orEmpty()
+                                if (scopes.isNotEmpty()) {
+                                    Text("限定目录：${scopes.joinToString(", ")}", style = MaterialTheme.typography.bodySmall, color = TodayPalette.InkSecondary)
+                                }
+                            }
+                        }
+                    }
+                    val timeline = remoteProgress?.events?.takeIf { it.isNotEmpty() }
+                    if (timeline != null) {
+                        items(timeline.takeLast(60)) { ev ->
+                            Surface(color = TodayPalette.CardPure, shape = RoundedCornerShape(12.dp), border = BorderStroke(1.dp, TodayPalette.BorderSubtle), modifier = Modifier.fillMaxWidth()) {
+                                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                        Text(if (ev.tool.isNotBlank()) "${ev.type} · ${ev.tool}" else ev.type, style = MaterialTheme.typography.labelMedium, color = TodayPalette.Primary)
+                                        if (ev.status.isNotBlank()) Text(ev.status, style = MaterialTheme.typography.labelSmall, color = TodayPalette.Muted)
+                                    }
+                                    if (ev.arguments.isNotBlank()) Text("args: ${ev.arguments}", style = MaterialTheme.typography.bodySmall, fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace, color = TodayPalette.InkSecondary)
+                                    if (ev.content.isNotBlank()) Text(ev.content.take(800), style = MaterialTheme.typography.bodySmall, color = TodayPalette.Ink)
+                                }
+                            }
+                        }
+                    } else {
+                        items(task.rows("events")) { Bubble(it) }
+                    }
+                } else {
+                if (isRemoteOngoing) {
+                    val lastContent = remoteProgress?.events?.lastOrNull { it.content.isNotBlank() }?.content.orEmpty()
+                    item {
+                        Surface(color = TodayPalette.Running.container, shape = RoundedCornerShape(14.dp), border = BorderStroke(1.dp, TodayPalette.Running.border), modifier = Modifier.fillMaxWidth()) {
+                            Text(
+                                text = if (lastContent.isNotBlank()) "进行中 · $lastContent" else "任务进行中，实时状态同步中…",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = TodayPalette.Running.text,
+                                modifier = Modifier.padding(12.dp),
+                            )
+                        }
+                    }
+                }
+                val pendingApprovals = remoteProgress?.pendingApprovals?.filter { it.status == "pending" }.orEmpty()
+                if (pendingApprovals.isNotEmpty()) {
+                    items(pendingApprovals, key = { "apr-${it.tokenId}" }) { ap ->
+                        Surface(color = TodayPalette.Warning.container, shape = RoundedCornerShape(14.dp), border = BorderStroke(1.dp, TodayPalette.Warning.border), modifier = Modifier.fillMaxWidth()) {
+                            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text("需要一次确认：${ap.tool}", style = MaterialTheme.typography.labelLarge, color = TodayPalette.Warning.text, fontWeight = FontWeight.SemiBold)
+                                if (ap.reason.isNotBlank()) Text(ap.reason, style = MaterialTheme.typography.bodySmall, color = TodayPalette.Ink)
+                                if (ap.argsSummary.isNotBlank()) Text(ap.argsSummary, style = MaterialTheme.typography.bodySmall, fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace, color = TodayPalette.InkSecondary)
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Button(onClick = { m.resolveComputerApproval(taskId, ap.tokenId, true) }, enabled = !m.busy, shape = RoundedCornerShape(100.dp)) { Text("仅批准这一次") }
+                                    OutlinedButton(onClick = { m.resolveComputerApproval(taskId, ap.tokenId, false) }, enabled = !m.busy, shape = RoundedCornerShape(100.dp)) { Text("拒绝") }
+                                }
+                            }
+                        }
                     }
                 }
                 if(task.str("error").isNotBlank()) item {
@@ -1853,12 +2014,39 @@ internal fun Work(
                         }
                     }
                 }
+                }
             }
-            if(taskStatus in active) {
+            if(isRemoteOngoing) {
                 Surface(color = TodayPalette.CardPure, border = BorderStroke(1.dp, TodayPalette.BorderSoft)) {
-                    Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Text("任务执行中…", style = MaterialTheme.typography.labelMedium, color = TodayPalette.Running.text, modifier = Modifier.weight(1f))
-                        OutlinedButton(onClick = { m.cancelTask(task.str("id")) }, shape = RoundedCornerShape(100.dp)) { Text("停止任务") }
+                    if (task.str("kind") == "coding" && m.computer.mapped(taskId)) {
+                        Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            OutlinedTextField(
+                                value = steerText,
+                                onValueChange = { steerText = it },
+                                label = { Text("运行中实时纠偏指令（Steer）") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedButton(
+                                    onClick = { val txt = steerText; steerText = ""; m.steerComputerTask(taskId, txt, "queue") },
+                                    enabled = steerText.isNotBlank() && !m.busy,
+                                    shape = RoundedCornerShape(100.dp),
+                                ) { Text("排队纠偏") }
+                                Button(
+                                    onClick = { val txt = steerText; steerText = ""; m.steerComputerTask(taskId, txt, "interrupt") },
+                                    enabled = steerText.isNotBlank() && !m.busy,
+                                    shape = RoundedCornerShape(100.dp),
+                                ) { Text("打断续跑") }
+                                Spacer(Modifier.weight(1f))
+                                OutlinedButton(onClick = { m.cancelComputer(taskId) }, shape = RoundedCornerShape(100.dp)) { Text("停止") }
+                            }
+                        }
+                    } else {
+                        Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Text("任务执行中…", style = MaterialTheme.typography.labelMedium, color = TodayPalette.Running.text, modifier = Modifier.weight(1f))
+                            OutlinedButton(onClick = { m.cancelTask(taskId) }, shape = RoundedCornerShape(100.dp)) { Text("停止任务") }
+                        }
                     }
                 }
             } else {
@@ -2180,6 +2368,8 @@ private fun NewItem(m: LocalViewModel, kind: String, dismiss: () -> Unit) {
     var extra by rememberSaveable { mutableStateOf("") }
     var domain by rememberSaveable { mutableStateOf("life") }
     var type by rememberSaveable { mutableStateOf("general") }
+    var roleMode by rememberSaveable { mutableStateOf("implement") }
+    var scopePathsInput by rememberSaveable { mutableStateOf("") }
     var autoExecute by rememberSaveable { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     AlertDialog(onDismissRequest = dismiss, title = { Text(when(kind) { "todo" -> "记录待办"; "file" -> "新建本地文档"; "schedule" -> "新建定时任务"; else -> "独立任务草稿" }) }, text = {
@@ -2212,7 +2402,32 @@ private fun NewItem(m: LocalViewModel, kind: String, dismiss: () -> Unit) {
                 }
                 Text("创建后默认立即启用本地提醒；若开启自动调用模型，会在到点时消耗云端模型额度并将结果保存到「任务」页。", style = MaterialTheme.typography.bodySmall, color = TodayPalette.Muted)
             }
-            if(kind == "task") { OutlinedTextField(body, { body = it }, label = { Text("需求") }, minLines = 3); Row { listOf("general", "research", "coding").forEach { k -> FilterChip(type == k, { type = k }, label = { Text(k) }) } }; Row { listOf("life", "learning", "projects").forEach { d -> FilterChip(domain == d, { domain = d }, label = { Text(d) }) } } }
+            if(kind == "task") {
+                OutlinedTextField(body, { body = it }, label = { Text("需求") }, minLines = 3)
+                Row { listOf("general", "research", "coding").forEach { k -> FilterChip(type == k, { type = k }, label = { Text(k) }) } }
+                Row { listOf("life", "learning", "projects").forEach { d -> FilterChip(domain == d, { domain = d }, label = { Text(d) }) } }
+                if (type == "coding") {
+                    Text("执行角色 / 流水线", style = MaterialTheme.typography.labelMedium, color = TodayPalette.InkSecondary)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        listOf(
+                            "implement" to "开发",
+                            "pipeline" to "三阶段流水线",
+                            "explore" to "只读探索",
+                            "plan" to "方案规划",
+                            "verification" to "只读验收",
+                        ).forEach { (id, lbl) ->
+                            FilterChip(roleMode == id, { roleMode = id }, label = { Text(lbl) })
+                        }
+                    }
+                    OutlinedTextField(
+                        value = scopePathsInput,
+                        onValueChange = { scopePathsInput = it },
+                        label = { Text("限定目录范围（可选，逗号分隔）") },
+                        placeholder = { Text("如 apps/cowork, packages/tools") },
+                        singleLine = true,
+                    )
+                }
+            }
             error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
         }
     }, confirmButton = { TextButton(onClick = { try {
@@ -2221,7 +2436,13 @@ private fun NewItem(m: LocalViewModel, kind: String, dismiss: () -> Unit) {
             "todo" -> m.addTodo(title, body, extra)
             "file" -> m.newFile(title)
             "schedule" -> { require(body.isNotBlank()) { "请填写执行周期或时间" }; m.createSchedule(title, body, extra, domain, active = true, autoExecute = autoExecute) }
-            else -> { require(body.isNotBlank()) { "请填写需求" }; m.createTask(title, body, type, domain) }
+            else -> {
+                require(body.isNotBlank()) { "请填写需求" }
+                val parsedScopes = scopePathsInput.split(',', '\n').map { it.trim() }.filter { it.isNotEmpty() }
+                val isPipe = type == "coding" && roleMode == "pipeline"
+                val roleArg = if (type == "coding" && !isPipe) roleMode else "implement"
+                m.createTask(title, body, type, domain, role = roleArg, pipeline = isPipe, scopePaths = parsedScopes)
+            }
         }; dismiss()
     } catch(e: Exception) { error = e.message } }, enabled = !m.busy) { Text("保存") } }, dismissButton = { TextButton(onClick = dismiss) { Text("返回") } })
 }

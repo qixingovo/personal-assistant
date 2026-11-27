@@ -7,8 +7,8 @@
   <meta name="theme-color" content="#f6f9fd">
   <title>个人助理 · 桌面端</title>
   <link rel="icon" href="/static/app.ico">
-  <link rel="stylesheet" href="/static/style.css?v=20261126-4">
-  <script src="/static/app.js?v=20261126-4" defer></script>
+  <link rel="stylesheet" href="/static/style.css?v=20261127-1">
+  <script src="/static/app.js?v=20261127-1" defer></script>
 </head>
 <body>
   <div class="app">
@@ -46,6 +46,7 @@
             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
             <input id="task-search" type="search" placeholder="搜索任务" aria-label="搜索任务">
           </div>
+          <button id="btn-toggle-ongoing" class="filter-chip" type="button" title="仅看进行中">进行中</button>
           <button id="btn-toggle-archived" class="filter-chip" type="button" title="切换已归档">已归档</button>
         </div>
         <div id="task-list" class="sb-list" aria-live="polite"></div>
@@ -71,6 +72,10 @@
           <span>↗ 传文件到手机</span>
           <span id="phone-files-count" class="phone-badge" hidden>0</span>
         </button>
+        <button id="btn-tools-policy" class="tools-policy-btn" type="button" title="配置工具执行权限与 Firecrawl 网页搜索">
+          <span>⚙ 工具权限与搜索</span>
+          <span id="firecrawl-badge" class="weixin-badge">默认</span>
+        </button>
         <div class="engine-caption">执行引擎</div>
         <div id="runner-list" class="engine-seg" role="radiogroup" aria-label="选择执行引擎"></div>
       </div>
@@ -91,6 +96,7 @@
           <header class="stage-bar">
             <div class="bar-left">
               <span id="detail-status" class="status-pill"></span>
+              <span id="detail-role-badge" class="role-pill" hidden></span>
               <span id="detail-meta" class="bar-meta"></span>
             </div>
             <div class="bar-right">
@@ -108,9 +114,12 @@
               <div class="sub-tabs" role="tablist">
                 <button class="sub-tab active" data-tab="result" type="button">结果</button>
                 <button class="sub-tab" data-tab="files" type="button">文件与 Diff <span id="files-count" class="sub-count">0</span></button>
+                <button class="sub-tab" data-tab="debug" type="button">过程与工具调试 <span id="debug-count" class="sub-count">0</span></button>
               </div>
 
               <div id="panel-result" class="sub-panel">
+                <div id="ongoing-banner" class="ongoing-banner" hidden></div>
+                <div id="approvals-wrap" class="approvals-wrap" hidden></div>
                 <div id="detail-error" class="error-box" hidden></div>
                 <details id="prompt-fold" class="prompt-fold" hidden>
                   <summary>查看原始需求</summary>
@@ -132,12 +141,19 @@
                   <div class="empty-inline">选择上方文件查看内容</div>
                 </div>
               </div>
+
+              <div id="panel-debug" class="sub-panel" hidden>
+                <div id="debug-summary" class="debug-summary"></div>
+                <div id="debug-timeline" class="debug-timeline"></div>
+              </div>
             </div>
           </div>
 
           <form id="continue-form" class="composer-bar">
             <div class="composer">
               <input id="continue-input" type="text" maxlength="16000" placeholder="补充要求，交由当前引擎继续执行…" autocomplete="off">
+              <button id="btn-steer-queue" class="btn ghost sm" type="button" hidden title="排队加入纠偏指令，下一工具步/回合生效">排队纠偏</button>
+              <button id="btn-steer-interrupt" class="btn primary sm" type="button" hidden title="立即打断当前执行并用新指令续接会话">打断续跑</button>
               <button id="btn-continue" class="send-btn" type="submit" aria-label="继续执行">
                 <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg>
               </button>
@@ -195,9 +211,44 @@
           </select>
         </label>
       </div>
+      <label>执行角色与模式
+        <select id="new-role-mode">
+          <option value="implement">开发模式（implement · 读写+测试）</option>
+          <option value="pipeline">三阶段流水线（探索 → 开发 → 只读验收）</option>
+          <option value="explore">只读探索（explore · 仅检索分析）</option>
+          <option value="plan">方案规划（plan · 只读设计）</option>
+          <option value="verification">只读验收（verification · 仅测试核验）</option>
+        </select>
+      </label>
+      <details class="scope-fold">
+        <summary>限定目录范围（scope_paths，可选）</summary>
+        <textarea id="new-scope-paths" rows="2" placeholder="可选：每行或用逗号分隔允许改动的相对路径，如 apps/cowork, packages/tools"></textarea>
+      </details>
       <div class="dialog-ops">
         <button type="button" class="btn ghost" data-close="task-dialog">取消</button>
         <button type="submit" class="btn primary">创建</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="tools-policy-dialog">
+    <form id="tools-policy-form" class="dialog-form">
+      <h2>工具权限与 Firecrawl 搜索配置</h2>
+      <p class="dialog-hint">设置本机编程 Agent 工具执行策略与 Firecrawl 网页检索凭据（API Key 仅服务端保存，不在页面回显）。</p>
+      <div id="policy-rows" class="policy-grid"></div>
+      <div class="policy-sep"></div>
+      <label>Firecrawl API 地址
+        <input id="fc-base-url" type="url" placeholder="https://api.firecrawl.dev" autocomplete="off">
+      </label>
+      <label>Firecrawl API Key <span id="fc-key-status" class="muted-tag"></span>
+        <input id="fc-api-key" type="password" placeholder="fc-...（留空保留已配置凭据）" autocomplete="off">
+      </label>
+      <label class="checkbox-inline">
+        <input id="fc-clear-key" type="checkbox"> 清除已保存的 Firecrawl API Key
+      </label>
+      <div class="dialog-ops">
+        <button type="button" class="btn ghost" data-close="tools-policy-dialog">取消</button>
+        <button type="submit" class="btn primary">保存配置</button>
       </div>
     </form>
   </dialog>
