@@ -16,6 +16,12 @@
     libSavedContent: '',
     runners: [],
     activeRunner: 'dsh',
+    taskDebugFilter: 'all',
+    ragSourceFilter: '',
+    ragDocFilter: '',
+    ragDocs: [],
+    debugCategory: 'all',
+    debugKeyword: '',
   };
 
   const roleLabels = {
@@ -473,10 +479,13 @@
     document.querySelectorAll('.mode-btn').forEach((b) => b.classList.toggle('active', b.dataset.view === nextView));
     $('sb-tasks').hidden = nextView !== 'tasks';
     $('sb-library').hidden = nextView !== 'library';
+    $('sb-rag').hidden = nextView !== 'rag';
     $('stage-tasks').hidden = nextView !== 'tasks';
     $('stage-library').hidden = nextView !== 'library';
-    $('btn-primary-add').title = nextView === 'tasks' ? '新建任务' : '新建资料';
+    $('stage-rag').hidden = nextView !== 'rag';
+    $('btn-primary-add').title = nextView === 'library' ? '新建资料' : '新建任务';
     if (nextView === 'library') loadLibrary();
+    if (nextView === 'rag') loadRagDocs();
   }
 
   document.querySelectorAll('.mode-btn').forEach((btn) => {
@@ -484,14 +493,21 @@
   });
 
   $('btn-primary-add').addEventListener('click', () => {
-    if (state.view === 'tasks') $('task-dialog').showModal();
-    else $('doc-dialog').showModal();
+    if (state.view === 'library') $('doc-dialog').showModal();
+    else $('task-dialog').showModal();
   });
 
   function renderDebugPanel(d) {
-    const events = d.events || [];
+    if (!d) return;
+    const allEvents = d.events || [];
+    const filteredEvents = allEvents.filter((ev) => {
+      if (state.taskDebugFilter === 'all') return true;
+      if (state.taskDebugFilter === 'tool') return ev.type === 'tool_start' || ev.type === 'tool_end' || Boolean(ev.tool);
+      if (state.taskDebugFilter === 'approval') return String(ev.type || '').includes('approval') || ['denied', 'blocked'].includes(ev.status);
+      return ['steer', 'state', 'error'].includes(ev.type);
+    });
     const art = d.artifacts || null;
-    $('debug-count').textContent = String(events.length);
+    $('debug-count').textContent = String(allEvents.length);
     const sumEl = $('debug-summary');
     const lines = [];
     const t = d.task || {};
@@ -516,11 +532,11 @@
 
     const tl = $('debug-timeline');
     tl.innerHTML = '';
-    if (!events.length) {
-      tl.innerHTML = '<div class="empty-inline">暂无执行过程记录</div>';
+    if (!filteredEvents.length) {
+      tl.innerHTML = '<div class="empty-inline">当前筛选条件暂无执行记录</div>';
       return;
     }
-    events.slice(-60).forEach((ev) => {
+    filteredEvents.slice(-60).forEach((ev) => {
       const card = document.createElement('div');
       card.className = 'debug-item';
       const head = document.createElement('div');
@@ -1490,6 +1506,435 @@
     selectTask(taskId);
   };
 
+  // --- Per-task debug filter ---
+  $('task-debug-filters').querySelectorAll('button[data-tdbg]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.taskDebugFilter = btn.dataset.tdbg || 'all';
+      $('task-debug-filters').querySelectorAll('button[data-tdbg]').forEach((b) => b.classList.toggle('active', b === btn));
+      if (state.detail) renderDebugPanel(state.detail);
+    });
+  });
+
+  // --- Hybrid Semantic RAG Workspace ---
+  const ragSourceLabels = { whitelist: '白名单目录', library: '个人资料', task: '任务历史' };
+
+  function renderRagStatus(st) {
+    if (!st) return;
+    $('nav-rag-count').textContent = String(st.doc_count || 0);
+    const bs = st.by_source || {};
+    const modeLabel = st.embed_mode === 'dense+hybrid' ? 'Dense + 本地混合向量' : '离线 FTS5 + 双语语义向量';
+    const timeLabel = st.last_indexed_at ? ` · 最近索引 ${shortTime(st.last_indexed_at)}` : '';
+    const idxTag = st.indexing ? '（正在后台索引…）' : '';
+    $('rag-status-meta').textContent = `${st.doc_count || 0} 篇文档 / ${st.chunk_count || 0} 个切片（白名单 ${bs.whitelist || 0} · 资料 ${bs.library || 0} · 任务 ${bs.task || 0}）· ${modeLabel}${timeLabel}${idxTag}`;
+  }
+
+  function renderRagDocList() {
+    const q = state.ragDocFilter.trim().toLowerCase();
+    const list = $('rag-doc-list');
+    list.innerHTML = '';
+    const rows = (state.ragDocs || []).filter((d) => !q || String(d.title || '').toLowerCase().includes(q) || String(d.source_path || '').toLowerCase().includes(q));
+    if (!rows.length) {
+      list.innerHTML = '<div class="empty-inline">暂无已索引文档</div>';
+      return;
+    }
+    rows.slice(0, 120).forEach((d) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'file-row';
+      btn.textContent = `[${ragSourceLabels[d.source_type] || d.source_type}] ${d.title}`;
+      btn.title = `${d.source_path} (${d.chunk_count} 切片)`;
+      btn.addEventListener('click', () => previewRagItem(d));
+      list.appendChild(btn);
+    });
+  }
+
+  async function loadRagDocs() {
+    try {
+      const res = await api('/api/rag/docs');
+      state.ragDocs = res.docs || [];
+      renderRagStatus(res.status);
+      renderRagDocList();
+    } catch {}
+  }
+
+  async function previewRagItem(item) {
+    if (!item) return;
+    if (item.source_type === 'task') {
+      switchView('tasks');
+      await selectTask(item.source_path);
+      return;
+    }
+    const box = $('rag-preview-box');
+    const titleEl = $('rag-preview-title');
+    const preEl = $('rag-preview-content');
+    titleEl.textContent = `${item.title || item.source_path} · 加载中…`;
+    preEl.textContent = '';
+    box.hidden = false;
+    try {
+      if (item.source_type === 'library') {
+        const res = await api(`/api/library/file?path=${encodeURIComponent(item.source_path)}`);
+        titleEl.textContent = `${item.title || item.source_path}（个人资料）`;
+        preEl.textContent = res.content || '（空文档）';
+      } else {
+        const res = await api('/api/connectors/invoke', {
+          method: 'POST',
+          body: { action: 'files.read', args: { path: item.source_path, max_chars: 16000 }, source: 'desktop_self_test' },
+        });
+        if (!res.ok) throw new Error(res.error || '无法读取该文件');
+        titleEl.textContent = `${item.title || item.source_path}（${item.source_path}）`;
+        preEl.textContent = (res.data && res.data.content) || '（无文本内容）';
+      }
+    } catch (e) {
+      titleEl.textContent = `${item.title || item.source_path} · 预览失败`;
+      preEl.textContent = String(e.message || e);
+    }
+  }
+
+  async function runRagSearch(query) {
+    const q = (query || '').trim();
+    if (!q) return;
+    const wrap = $('rag-hits-wrap');
+    wrap.innerHTML = '<div class="empty-inline">正在执行混合语义检索…</div>';
+    $('rag-preview-box').hidden = true;
+    try {
+      const res = await api('/api/rag/search', {
+        method: 'POST',
+        body: { query: q, top_k: 8, source_type: state.ragSourceFilter },
+      });
+      const hits = res.hits || [];
+      wrap.innerHTML = '';
+      if (!hits.length) {
+        wrap.innerHTML = '<div class="empty-inline">未检索到相关内容，可尝试点击右上角「增量更新索引」或换关键词。</div>';
+        return;
+      }
+      hits.forEach((h) => {
+        const card = document.createElement('div');
+        card.className = 'rag-hit-card';
+        const head = document.createElement('div');
+        head.className = 'rag-hit-head';
+        const title = document.createElement('div');
+        title.className = 'rag-hit-title';
+        title.textContent = h.title || h.source_path;
+        const badge = document.createElement('span');
+        badge.className = 'debug-tag ok';
+        badge.textContent = `${ragSourceLabels[h.source_type] || h.source_type} · ${h.match_mode} · ${h.score}`;
+        head.append(title, badge);
+
+        const meta = document.createElement('div');
+        meta.className = 'rag-hit-meta';
+        meta.textContent = `${h.heading ? `章节：${h.heading} · ` : ''}路径：${h.source_path}`;
+
+        const snip = document.createElement('div');
+        snip.className = 'rag-hit-snippet';
+        snip.textContent = h.snippet || '';
+
+        const ops = document.createElement('div');
+        ops.className = 'rag-hit-ops';
+        const viewBtn = document.createElement('button');
+        viewBtn.type = 'button';
+        viewBtn.className = 'btn ghost sm';
+        viewBtn.textContent = h.source_type === 'task' ? '打开任务' : '查看原文';
+        viewBtn.addEventListener('click', () => previewRagItem(h));
+        ops.appendChild(viewBtn);
+
+        if (h.source_type === 'whitelist') {
+          const phoneBtn = document.createElement('button');
+          phoneBtn.type = 'button';
+          phoneBtn.className = 'btn ghost sm';
+          phoneBtn.textContent = '↗ 发到手机';
+          phoneBtn.addEventListener('click', async () => {
+            try {
+              const r = await api('/api/connectors/invoke', {
+                method: 'POST',
+                body: { action: 'files.send_to_phone', args: { path: h.source_path }, source: 'desktop_self_test' },
+              });
+              toast(r.ok ? `已发送到手机：${h.title}` : (r.error || '发送失败'));
+              await loadPhoneFiles();
+            } catch (e) { toast(e.message || '发送失败'); }
+          });
+          ops.appendChild(phoneBtn);
+        }
+
+        const taskBtn = document.createElement('button');
+        taskBtn.type = 'button';
+        taskBtn.className = 'btn ghost sm';
+        taskBtn.textContent = '转成任务';
+        taskBtn.addEventListener('click', () => {
+          $('new-title').value = `基于「${h.title}」继续处理`;
+          $('new-prompt').value = `请参考以下本地知识库命中片段完成需求：\n来源：${h.source_path}\n章节：${h.heading}\n内容：\n${h.snippet}`;
+          $('task-dialog').showModal();
+        });
+        ops.appendChild(taskBtn);
+
+        card.append(head, meta, snip, ops);
+        wrap.appendChild(card);
+      });
+    } catch (e) {
+      wrap.innerHTML = `<div class="empty-inline">${e.message || '检索失败'}</div>`;
+    }
+  }
+
+  $('rag-doc-filter').addEventListener('input', (e) => {
+    state.ragDocFilter = e.target.value;
+    renderRagDocList();
+  });
+
+  $('rag-search-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    await runRagSearch($('rag-search-input').value);
+  });
+
+  $('rag-source-chips').querySelectorAll('button[data-src]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      state.ragSourceFilter = btn.dataset.src || '';
+      $('rag-source-chips').querySelectorAll('button[data-src]').forEach((b) => b.classList.toggle('active', b === btn));
+      const q = $('rag-search-input').value.trim();
+      if (q) await runRagSearch(q);
+    });
+  });
+
+  $('btn-rag-close-preview').addEventListener('click', () => {
+    $('rag-preview-box').hidden = true;
+  });
+
+  async function triggerReindex(force) {
+    toast(force ? '正在全量重建本地知识库索引…' : '正在增量扫描更新知识库…');
+    try {
+      const res = await api('/api/rag/reindex', { method: 'POST', body: { force, sync: true } });
+      renderRagStatus(res.status);
+      await loadRagDocs();
+      toast(`索引完成：新增 ${res.status.added || 0} · 更新 ${res.status.updated || 0} · 移除 ${res.status.removed || 0}`);
+    } catch (e) { toast(e.message || '索引更新失败'); }
+  }
+
+  $('btn-rag-reindex-inc').addEventListener('click', () => triggerReindex(false));
+  $('btn-rag-reindex-full').addEventListener('click', () => triggerReindex(true));
+
+  $('btn-rag-config').addEventListener('click', async () => {
+    try {
+      const cfg = await api('/api/rag/config');
+      $('rag-inc-whitelist').checked = Boolean(cfg.include_whitelist);
+      $('rag-inc-library').checked = Boolean(cfg.include_library);
+      $('rag-inc-tasks').checked = Boolean(cfg.include_tasks);
+      $('rag-embed-url').value = cfg.embedding_base_url || '';
+      $('rag-embed-model').value = cfg.embedding_model || '';
+      $('rag-embed-key').value = '';
+      $('rag-embed-clear').checked = false;
+      $('rag-embed-key-status').textContent = cfg.has_embedding_key ? '（已加密保存 Key）' : '（未配置）';
+      $('rag-config-dialog').showModal();
+    } catch (e) { toast(e.message || '读取知识库配置失败'); }
+  });
+
+  $('rag-config-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      const cfg = await api('/api/rag/config', {
+        method: 'POST',
+        body: {
+          include_whitelist: $('rag-inc-whitelist').checked,
+          include_library: $('rag-inc-library').checked,
+          include_tasks: $('rag-inc-tasks').checked,
+          embedding_base_url: $('rag-embed-url').value.trim(),
+          embedding_model: $('rag-embed-model').value.trim(),
+          embedding_api_key: $('rag-embed-key').value.trim() || null,
+          clear_embedding_key: $('rag-embed-clear').checked,
+        },
+      });
+      renderRagStatus(cfg.status);
+      $('rag-config-dialog').close();
+      toast('知识库配置已保存');
+    } catch (e2) { toast(e2.message || '保存配置失败'); }
+  });
+
+  // --- Cross-View Ongoing Strip & Live Tool Debug Console ---
+  let lastDebugPayload = null;
+
+  function renderOngoingGlobalStrip(dbg) {
+    const strip = $('ongoing-global-strip');
+    const liveBadge = $('debug-live-badge');
+    const ongoing = Array.isArray(dbg && dbg.ongoing_tasks) ? dbg.ongoing_tasks : [];
+    const approvals = Array.isArray(dbg && dbg.pending_approvals) ? dbg.pending_approvals : [];
+    if (liveBadge) {
+      liveBadge.textContent = approvals.length > 0 ? `${approvals.length} 待批` : `${ongoing.length} 运行`;
+      liveBadge.className = approvals.length > 0 ? 'weixin-badge warn' : (ongoing.length > 0 ? 'weixin-badge' : 'weixin-badge offline');
+    }
+    if (!strip) return;
+    if (!ongoing.length && !approvals.length) {
+      strip.hidden = true;
+      strip.innerHTML = '';
+      return;
+    }
+    strip.hidden = false;
+    strip.innerHTML = '';
+    const lead = document.createElement('span');
+    lead.textContent = '⏳ 实时状态：';
+    strip.appendChild(lead);
+    approvals.slice(0, 2).forEach((ap) => {
+      const pill = document.createElement('button');
+      pill.type = 'button';
+      pill.className = 'ongoing-pill warn';
+      pill.textContent = `待确认：${ap.tool}`;
+      pill.addEventListener('click', () => {
+        if (ap.task_id === '__connectors__') $('btn-connectors').click();
+        else { switchView('tasks'); selectTask(ap.task_id); }
+      });
+      strip.appendChild(pill);
+    });
+    ongoing.slice(0, 3).forEach((t) => {
+      const pill = document.createElement('button');
+      pill.type = 'button';
+      pill.className = 'ongoing-pill';
+      pill.textContent = `${t.title} · ${statusMap[t.status] || t.status}`;
+      pill.title = t.latest_event || t.title;
+      pill.addEventListener('click', () => {
+        switchView('tasks');
+        selectTask(t.id);
+      });
+      strip.appendChild(pill);
+    });
+    const dbgBtn = document.createElement('button');
+    dbgBtn.type = 'button';
+    dbgBtn.className = 'ongoing-pill';
+    dbgBtn.textContent = '打开调试台 ›';
+    dbgBtn.addEventListener('click', () => $('btn-debug-console').click());
+    strip.appendChild(dbgBtn);
+  }
+
+  function renderDebugConsole(dbg) {
+    if (!dbg) return;
+    const ogList = $('dbg-ongoing-list');
+    const apWrap = $('dbg-approvals-list');
+    const trList = $('dbg-trace-list');
+    const ongoing = Array.isArray(dbg.ongoing_tasks) ? dbg.ongoing_tasks : [];
+    const recent = Array.isArray(dbg.recent_tasks) ? dbg.recent_tasks : [];
+    ogList.innerHTML = '';
+    const displayTasks = ongoing.length ? ongoing : recent.slice(0, 4);
+    if (!displayTasks.length) {
+      ogList.innerHTML = '<div class="empty-inline">当前无运行或近期任务</div>';
+    } else {
+      displayTasks.forEach((t) => {
+        const row = document.createElement('div');
+        row.className = 'phone-file-row';
+        const info = document.createElement('div');
+        info.className = 'phone-file-info';
+        const name = document.createElement('div');
+        name.className = 'phone-file-name';
+        name.textContent = `[${statusMap[t.status] || t.status}] ${t.title} (${t.role || 'implement'})`;
+        const meta = document.createElement('div');
+        meta.className = 'phone-file-meta';
+        meta.textContent = t.latest_event || `步数 ${t.event_count || 0} · ${shortTime(t.updated_at)}`;
+        info.append(name, meta);
+        const go = document.createElement('button');
+        go.type = 'button';
+        go.className = 'btn ghost sm';
+        go.textContent = '查看';
+        go.addEventListener('click', () => {
+          $('debug-console-dialog').close();
+          switchView('tasks');
+          selectTask(t.id);
+        });
+        row.append(info, go);
+        ogList.appendChild(row);
+      });
+    }
+
+    const approvals = Array.isArray(dbg.pending_approvals) ? dbg.pending_approvals : [];
+    apWrap.innerHTML = '';
+    apWrap.hidden = !approvals.length;
+    approvals.forEach((ap) => {
+      const card = document.createElement('div');
+      card.className = 'approval-card';
+      const title = document.createElement('div');
+      title.className = 'approval-title';
+      title.textContent = `待确认：${ap.tool}（${ap.task_title || ap.task_id}）`;
+      const ops = document.createElement('div');
+      ops.className = 'approval-actions';
+      const okBtn = document.createElement('button');
+      okBtn.type = 'button';
+      okBtn.className = 'btn primary sm';
+      okBtn.textContent = '✓ 允许一次';
+      okBtn.addEventListener('click', async () => {
+        await resolveTaskApproval(ap.task_id, ap.token_id, 'approve');
+        await loadDebugStream();
+      });
+      const noBtn = document.createElement('button');
+      noBtn.type = 'button';
+      noBtn.className = 'btn danger sm';
+      noBtn.textContent = '✕ 拒绝';
+      noBtn.addEventListener('click', async () => {
+        await resolveTaskApproval(ap.task_id, ap.token_id, 'deny');
+        await loadDebugStream();
+      });
+      ops.append(okBtn, noBtn);
+      card.append(title, ops);
+      apWrap.appendChild(card);
+    });
+
+    const kw = state.debugKeyword.trim().toLowerCase();
+    const traces = (Array.isArray(dbg.traces) ? dbg.traces : []).filter((tr) => {
+      if (state.debugCategory !== 'all' && tr.category !== state.debugCategory) return false;
+      if (kw) {
+        const hay = `${tr.tool || ''} ${tr.task_title || ''} ${tr.summary || ''} ${tr.status || ''}`.toLowerCase();
+        if (!hay.includes(kw)) return false;
+      }
+      return true;
+    });
+    trList.innerHTML = '';
+    if (!traces.length) {
+      trList.innerHTML = '<div class="empty-inline">暂无匹配的追踪记录</div>';
+      return;
+    }
+    traces.slice(0, 60).forEach((tr) => {
+      const row = document.createElement('div');
+      row.className = 'dbg-trace-row';
+      const head = document.createElement('div');
+      head.className = 'debug-head';
+      const left = document.createElement('span');
+      left.textContent = `${tr.tool || tr.type || ''} · ${tr.task_title || tr.source || ''}`;
+      const right = document.createElement('span');
+      right.className = `debug-tag ${['failed', 'error', 'denied', 'blocked'].includes(tr.status) ? 'err' : (['ok', 'completed', 'approved'].includes(tr.status) ? 'ok' : '')}`;
+      right.textContent = `${tr.category} · ${tr.status || 'info'} · ${shortTime(tr.at)}`;
+      head.append(left, right);
+      row.appendChild(head);
+      if (tr.summary || tr.arguments) {
+        const body = document.createElement('div');
+        body.className = 'debug-body';
+        body.textContent = `${tr.arguments ? `args: ${tr.arguments}\n` : ''}${tr.summary || ''}`.trim();
+        row.appendChild(body);
+      }
+      trList.appendChild(row);
+    });
+  }
+
+  async function loadDebugStream() {
+    try {
+      const dbg = await api('/api/debug/stream');
+      lastDebugPayload = dbg;
+      if (dbg.rag) renderRagStatus(dbg.rag);
+      renderOngoingGlobalStrip(dbg);
+      if ($('debug-console-dialog').open) {
+        renderDebugConsole(dbg);
+      }
+    } catch {}
+  }
+
+  $('btn-debug-console').addEventListener('click', async () => {
+    $('debug-console-dialog').showModal();
+    await loadDebugStream();
+  });
+  $('btn-refresh-debug').addEventListener('click', loadDebugStream);
+  $('dbg-cat-chips').querySelectorAll('button[data-cat]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.debugCategory = btn.dataset.cat || 'all';
+      $('dbg-cat-chips').querySelectorAll('button[data-cat]').forEach((b) => b.classList.toggle('active', b === btn));
+      renderDebugConsole(lastDebugPayload);
+    });
+  });
+  $('dbg-keyword').addEventListener('input', (e) => {
+    state.debugKeyword = e.target.value;
+    renderDebugConsole(lastDebugPayload);
+  });
+
   loadHealthAndRunners();
   loadTasks();
   loadPhoneFiles();
@@ -1497,7 +1942,13 @@
   loadToolsPolicies();
   loadConnectivity();
   loadConnectors();
+  loadRagDocs();
+  loadDebugStream();
   setInterval(loadTasks, 4000);
   setInterval(loadConnectivity, 10000);
   setInterval(loadConnectors, 8000);
+  setInterval(() => {
+    if ($('debug-console-dialog').open && !$('dbg-auto-refresh').checked) return;
+    loadDebugStream();
+  }, 4500);
 })();

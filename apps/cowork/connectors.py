@@ -43,6 +43,8 @@ ACTION_TO_GROUP: dict[str, str] = {
     'screen.apps': 'screen',
     'screen.capture': 'screen',
     'system.info': 'system',
+    'rag.search': 'files',
+    'rag.status': 'system',
 }
 
 ACTION_LABELS: dict[str, str] = {
@@ -58,6 +60,8 @@ ACTION_LABELS: dict[str, str] = {
     'screen.apps': '读取当前可见应用列表',
     'screen.capture': '截取电脑当前屏幕',
     'system.info': '读取电脑电量、内存与磁盘状态',
+    'rag.search': '语义检索电脑本地知识库',
+    'rag.status': '查看电脑知识库索引状态',
 }
 
 BLOCKED_SEGMENTS = frozenset({
@@ -456,6 +460,22 @@ def _read_text_best_effort(target: Path, max_chars: int) -> tuple[str, bool]:
             wb.close()
 
     if ext == '.pdf':
+        try:
+            import fitz  # type: ignore
+            doc = fitz.open(str(target))
+            try:
+                pages = []
+                max_pages = min(40, int(doc.page_count))
+                for idx in range(max_pages):
+                    txt = (doc.load_page(idx).get_text('text') or '').strip()
+                    if txt:
+                        pages.append(f'--- Page {idx + 1} ---\n{txt}')
+                joined = '\n\n'.join(pages)
+                return joined[:max_chars], len(joined) > max_chars or int(doc.page_count) > 40
+            finally:
+                doc.close()
+        except ImportError:
+            pass
         for mod_name in ('pypdf', 'PyPDF2'):
             try:
                 mod = __import__(mod_name)
@@ -469,7 +489,7 @@ def _read_text_best_effort(target: Path, max_chars: int) -> tuple[str, bool]:
                 return joined[:max_chars], len(joined) > max_chars
             except ImportError:
                 continue
-        raise RuntimeError('当前 Python 环境未安装 pypdf，可用 files.send_to_phone 发给手机端自动解析查看')
+        raise RuntimeError('当前 Python 环境未安装 PyMuPDF/pypdf，可用 files.send_to_phone 发给手机端自动解析查看')
 
     size = target.stat().st_size
     if size > TEXT_MAX_READ_BYTES:
@@ -494,6 +514,7 @@ class DesktopConnectorManager:
         data_dir: Path,
         workspace: Path | None = None,
         upload_callback: Callable[[str, bytes, str, str], dict] | None = None,
+        rag_index: Any = None,
     ) -> None:
         self.data_dir = Path(data_dir)
         self.workspace = Path(workspace).resolve() if workspace else self.data_dir.parent.resolve()
@@ -501,6 +522,7 @@ class DesktopConnectorManager:
         self.audit_path = self.data_dir / 'connector-audit.jsonl'
         self.captures_dir = self.data_dir / 'connector-captures'
         self.upload_callback = upload_callback
+        self.rag_index = rag_index
 
         self._lock = threading.Lock()
         self._stopping = threading.Event()
@@ -510,6 +532,10 @@ class DesktopConnectorManager:
     def set_upload_callback(self, cb: Callable[[str, bytes, str, str], dict] | None) -> None:
         with self._lock:
             self.upload_callback = cb
+
+    def set_rag_index(self, rag: Any) -> None:
+        with self._lock:
+            self.rag_index = rag
 
     def stop(self) -> None:
         self._stopping.set()
@@ -641,13 +667,27 @@ class DesktopConnectorManager:
             cfg = self._read_raw_config()
             pol = cfg['policies']
             enabled_count = sum(1 for v in pol.values() if v != 'off')
-            return {
+            summary: dict[str, Any] = {
                 'policies': pol,
                 'allowed_roots': cfg['allowed_roots'],
                 'allowed_root_names': [Path(r).name or r for r in cfg['allowed_roots']],
                 'enabled_count': enabled_count,
                 'pending_count': sum(1 for v in self._pending_approvals.values() if v.get('status') == 'pending'),
             }
+            rag = self.rag_index
+        if rag is not None:
+            try:
+                st = rag.status()
+                summary['rag'] = {
+                    'doc_count': st.get('doc_count', 0),
+                    'chunk_count': st.get('chunk_count', 0),
+                    'indexing': bool(st.get('indexing', False)),
+                    'embed_mode': st.get('embed_mode', 'local-hybrid'),
+                    'last_indexed_at': st.get('last_indexed_at', ''),
+                }
+            except Exception:
+                pass
+        return summary
 
     def _pending_list_locked(self) -> list[dict[str, Any]]:
         now_t = time.monotonic()
@@ -790,6 +830,9 @@ class DesktopConnectorManager:
         elif action == 'clipboard.write':
             if 'text' not in args:
                 raise ValueError('缺少要写入剪贴板的 text 参数')
+        elif action == 'rag.search':
+            if not str(args.get('query') or '').strip():
+                raise ValueError('请提供知识库检索问题或关键词 query')
 
     def _execute_action(self, action: str, args: dict[str, Any]) -> tuple[str, dict[str, Any]]:
         if action == 'files.roots':
@@ -1059,6 +1102,30 @@ class DesktopConnectorManager:
                 charge = '充电中' if bat.get('charging') else '未插电'
                 parts.append(f"电量 {bat.get('percent')}%（{charge}）")
             return '；'.join(parts), info
+
+        if action == 'rag.status':
+            with self._lock:
+                rag = self.rag_index
+            if rag is None:
+                raise RuntimeError('本地知识库模块未初始化')
+            st = rag.status()
+            return (
+                f"电脑知识库已索引 {st.get('doc_count', 0)} 篇文档 / {st.get('chunk_count', 0)} 个切片（{st.get('embed_mode', 'local-hybrid')}）",
+                st,
+            )
+
+        if action == 'rag.search':
+            with self._lock:
+                rag = self.rag_index
+            if rag is None:
+                raise RuntimeError('本地知识库模块未初始化')
+            query = str(args.get('query') or '').strip()
+            top_k = min(15, max(1, int(args.get('top_k') or 6)))
+            source_type = str(args.get('source_type') or '').strip()
+            res = rag.search(query=query, top_k=top_k, source_type=source_type, source='connector')
+            hits = res.get('hits') or []
+            msg = f"在电脑知识库命中 {len(hits)} 条相关片段" if hits else '电脑知识库中暂无与该问题高度匹配的内容'
+            return msg, res
 
         raise ValueError(f'未知连接器动作：{action}')
 

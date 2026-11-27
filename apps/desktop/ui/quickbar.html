@@ -173,6 +173,7 @@
         <button class="chip" data-mode="pipeline" type="button">三阶段流水线</button>
         <button class="chip" data-mode="explore" type="button">只读探索</button>
         <button class="chip" data-mode="search" type="button">🔍 Firecrawl 秒查</button>
+        <button class="chip" data-mode="rag" type="button">🧠 搜知识库</button>
         <button class="chip" data-mode="files" type="button">📁 查本地文件</button>
         <button class="chip" id="btn-chip-clipboard" data-mode="clipboard" type="button">📋 读剪贴板</button>
       </div>
@@ -196,10 +197,13 @@
       function setMode(next) {
         mode = next;
         chips.forEach((c) => c.classList.toggle('active', c.dataset.mode === next));
-        btnSubmit.textContent = next === 'search' ? '检索' : (next === 'files' ? '查找' : '执行');
+        btnSubmit.textContent = next === 'search' ? '检索' : (next === 'rag' ? '搜知识库' : (next === 'files' ? '查找' : '执行'));
         if (next === 'search') {
           statusLine.className = '';
           statusLine.textContent = '使用本机 Firecrawl 配置实时检索公开网页';
+        } else if (next === 'rag') {
+          statusLine.className = '';
+          statusLine.textContent = '在桌面本地知识库（白名单目录 / 个人资料 / 任务记录）中语义检索';
         } else if (next === 'files') {
           statusLine.className = '';
           statusLine.textContent = '在桌面「🔌 个人连接器」白名单目录中检索文件名';
@@ -238,6 +242,8 @@
         const val = input.value.trimStart();
         if (/^\/(?:s|search)\s+/i.test(val) && mode !== 'search') {
           setMode('search');
+        } else if (/^\/(?:k|rag)\s+/i.test(val) && mode !== 'rag') {
+          setMode('rag');
         } else if (/^\/(?:f|find)\s+/i.test(val) && mode !== 'files') {
           setMode('files');
         }
@@ -293,14 +299,59 @@
 
         const isSlashSearch = /^\/(?:s|search)\s+(.+)$/i.exec(raw);
         const searchQuery = isSlashSearch ? isSlashSearch[1].trim() : (mode === 'search' ? raw : '');
+        const isSlashRag = /^\/(?:k|rag)\s+(.+)$/i.exec(raw);
+        const ragQuery = !searchQuery ? (isSlashRag ? isSlashRag[1].trim() : (mode === 'rag' ? raw : '')) : '';
         const isSlashFind = /^\/(?:f|find)\s+(.+)$/i.exec(raw);
-        const fileQuery = !searchQuery ? (isSlashFind ? isSlashFind[1].trim() : (mode === 'files' ? raw : '')) : '';
+        const fileQuery = !searchQuery && !ragQuery ? (isSlashFind ? isSlashFind[1].trim() : (mode === 'files' ? raw : '')) : '';
 
         btnSubmit.disabled = true;
         statusLine.className = '';
 
         try {
-          if (fileQuery) {
+          if (ragQuery) {
+            statusLine.textContent = `正在语义检索知识库「${ragQuery}」…`;
+            const res = await invoke('quickbar_rag_search', { query: ragQuery });
+            resultsBox.innerHTML = '';
+            const hits = Array.isArray(res && res.hits) ? res.hits : [];
+            if (!hits.length) {
+              resultsBox.hidden = true;
+              statusLine.textContent = '知识库未命中高度相关片段';
+              await invoke('quickbar_set_height', { height: 152 });
+              return;
+            }
+            hits.slice(0, 6).forEach((h) => {
+              const row = document.createElement('div');
+              row.className = 'res-item';
+              const main = document.createElement('div');
+              main.className = 'res-main';
+              const t = document.createElement('div');
+              t.className = 'res-title';
+              t.textContent = `${h.title || h.source_path} · ${h.match_mode || ''} (${h.score || ''})`;
+              const u = document.createElement('div');
+              u.className = 'res-url';
+              u.textContent = `${h.heading ? h.heading + ' · ' : ''}${h.source_path || ''}`;
+              const s = document.createElement('div');
+              s.className = 'res-snippet';
+              s.textContent = h.snippet || '';
+              main.append(t, u, s);
+              const act = document.createElement('button');
+              act.type = 'button';
+              act.className = 'btn-mini';
+              act.textContent = '转成任务';
+              act.addEventListener('click', async (e) => {
+                e.stopPropagation();
+                await createTaskFromPrompt(
+                  `请参考本地知识库命中的内容处理：\n来源：${h.source_path}\n章节：${h.heading || ''}\n片段：${h.snippet || ''}`,
+                  `参考：${h.title || ragQuery}`
+                );
+              });
+              row.append(main, act);
+              resultsBox.appendChild(row);
+            });
+            resultsBox.hidden = false;
+            statusLine.textContent = `知识库命中 ${hits.length} 条片段（${res.mode || 'local-hybrid'}）`;
+            await invoke('quickbar_set_height', { height: 420 });
+          } else if (fileQuery) {
             statusLine.textContent = `正在授权目录中查找「${fileQuery}」…`;
             const res = await invoke('quickbar_connector_invoke', { action: 'files.find', args: { query: fileQuery, limit: 10 } });
             resultsBox.innerHTML = '';

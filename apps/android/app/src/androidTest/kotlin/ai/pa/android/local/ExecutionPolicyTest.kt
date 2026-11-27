@@ -109,12 +109,19 @@ class ExecutionPolicyTest : InstrumentationTestCase() {
         val chips = FollowUpSuggester.suggest("今晚这场：Codeforces Round 1138 (Div. 3)，北京时间 22:35 开赛。要我给你设个提醒吗？")
         assertTrue(chips.any { it.contains("闹钟") })
 
-        // 0.15.0: pc_action decoding for remote desktop personal connectors
+        // 0.15.0: pc_action decoding for remote desktop personal connectors & 0.16.0 rag.search
         val pcPlan = ChatPlanCodec.decode(
             """{"reply":"","tasks":[],"memory":[],"todos":[],"pc_action":{"action":"files.find","args":{"query":"合同"}}}""",
         )
         assertNotNull(pcPlan.pcAction)
         assertEquals("files.find", pcPlan.pcAction!!.action)
         assertEquals("{\"query\":\"合同\"}", pcPlan.pcAction!!.args.toString())
+
+        val ragPlan = ChatPlanCodec.decode(
+            """{"reply":"","tasks":[],"memory":[],"todos":[],"pc_action":{"action":"rag.search","args":{"query":"差旅报销","top_k":6}}}""",
+        )
+        assertNotNull(ragPlan.pcAction)
+        assertEquals("rag.search", ragPlan.pcAction!!.action)
+        assertEquals(6, (ragPlan.pcAction!!.args["top_k"] as? kotlinx.serialization.json.JsonPrimitive)?.content?.toInt())
     }
 }

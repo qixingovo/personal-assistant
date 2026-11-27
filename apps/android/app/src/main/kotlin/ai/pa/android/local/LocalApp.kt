@@ -1317,11 +1317,16 @@ internal fun Work(
     var showArchivedTasks by rememberSaveable { mutableStateOf(false) }
     var onlyOngoingTasks by rememberSaveable { mutableStateOf(false) }
     var detailTab by rememberSaveable(m.selectedTask) { mutableIntStateOf(0) }
+    var dbgFilter by rememberSaveable(m.selectedTask) { mutableStateOf("all") }
     var steerText by rememberSaveable(m.selectedTask) { mutableStateOf("") }
     Column(Modifier.fillMaxSize()) {
         if(task == null) {
             TaskModeSelector(workTab, onWorkTab)
-            if(workTab == 1) {
+            if (workTab == 2) {
+                PcKnowledgePanel(m)
+            } else if (workTab == 3) {
+                RealtimeDebugPanel(m)
+            } else if(workTab == 1) {
                 var expandedScheduleId by rememberSaveable { mutableStateOf<String?>(null) }
                 val hasActiveSchedule = schedules.any { it.str("status") == "active" }
                 LazyColumn(
@@ -1762,19 +1767,42 @@ internal fun Work(
                 } else if (detailTab == 2) {
                     item {
                         Surface(color = TodayPalette.CardSoft, shape = RoundedCornerShape(14.dp), border = BorderStroke(1.dp, TodayPalette.BorderSoft), modifier = Modifier.fillMaxWidth()) {
-                            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                Text("执行角色：$roleLabel", style = MaterialTheme.typography.labelLarge, color = TodayPalette.Ink)
+                            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                    Text("执行角色：$roleLabel", style = MaterialTheme.typography.labelLarge, color = TodayPalette.Ink)
+                                    TextButton(
+                                        onClick = {
+                                            if (m.computer.mapped(taskId)) m.fetchComputer(taskId) else m.refresh()
+                                        },
+                                        enabled = !m.busy,
+                                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                        modifier = Modifier.height(26.dp),
+                                    ) { Text("刷新进度", style = MaterialTheme.typography.labelSmall) }
+                                }
                                 val scopes = remoteProgress?.scopePaths?.takeIf { it.isNotEmpty() }
                                     ?: (task["scope_paths"] as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }.orEmpty()
                                 if (scopes.isNotEmpty()) {
                                     Text("限定目录：${scopes.joinToString(", ")}", style = MaterialTheme.typography.bodySmall, color = TodayPalette.InkSecondary)
+                                }
+                                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    listOf("all" to "全部", "tool" to "工具", "approval" to "审批", "state" to "状态").forEach { (k, lbl) ->
+                                        FilterChip(selected = dbgFilter == k, onClick = { dbgFilter = k }, label = { Text(lbl) })
+                                    }
                                 }
                             }
                         }
                     }
                     val timeline = remoteProgress?.events?.takeIf { it.isNotEmpty() }
                     if (timeline != null) {
-                        items(timeline.takeLast(60)) { ev ->
+                        val filteredTimeline = timeline.filter { ev ->
+                            when (dbgFilter) {
+                                "tool" -> ev.tool.isNotBlank() || ev.type in setOf("tool_start", "tool_end")
+                                "approval" -> ev.type.contains("approval") || ev.status in setOf("denied", "blocked", "waiting_approval")
+                                "state" -> ev.type in setOf("steer", "state", "error")
+                                else -> true
+                            }
+                        }
+                        items(filteredTimeline.takeLast(60)) { ev ->
                             Surface(color = TodayPalette.CardPure, shape = RoundedCornerShape(12.dp), border = BorderStroke(1.dp, TodayPalette.BorderSubtle), modifier = Modifier.fillMaxWidth()) {
                                 Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
@@ -1787,7 +1815,16 @@ internal fun Work(
                             }
                         }
                     } else {
-                        items(task.rows("events")) { Bubble(it) }
+                        val localEvs = task.rows("events").filter { ev ->
+                            val tp = ev.str("type")
+                            when (dbgFilter) {
+                                "tool" -> tp in setOf("tool_start", "tool_end")
+                                "approval" -> tp.contains("approval")
+                                "state" -> tp in setOf("state", "error", "steer")
+                                else -> true
+                            }
+                        }
+                        items(localEvs) { Bubble(it) }
                     }
                 } else {
                 if (isRemoteOngoing) {
@@ -2606,6 +2643,269 @@ private fun RemoteDesktopConnectorsBox(m: LocalViewModel) {
                                 TextButton(onClick = { m.approveDesktopConnector(false) }, enabled = !m.desktopConnectorBusy) { Text("✕ 拒绝") }
                             }
                         }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun PcKnowledgePanel(m: LocalViewModel) {
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        item {
+            Surface(
+                color = TodayPalette.CardSoft,
+                shape = RoundedCornerShape(16.dp),
+                border = BorderStroke(1.dp, TodayPalette.BorderSoft),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Text("🧠 电脑本地混合知识库 (RAG)", style = MaterialTheme.typography.titleSmall, color = TodayPalette.Ink)
+                        StatusBadge(
+                            if (m.computer.isReady) (if (m.computer.isCloudRelayMode) "5G/云已配" else "局域网") else "未连电脑",
+                            if (m.computer.isReady) TodayPalette.Success else TodayPalette.Neutral,
+                        )
+                    }
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(
+                            value = m.pcRagQuery,
+                            onValueChange = { m.pcRagQuery = it },
+                            label = { Text("检索桌面文档、PDF、笔记或任务成果") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(12.dp),
+                        )
+                        Button(
+                            onClick = { m.searchPcKnowledge() },
+                            enabled = m.computer.isReady && m.pcRagQuery.isNotBlank() && !m.pcRagBusy,
+                            shape = RoundedCornerShape(12.dp),
+                        ) { Text(if (m.pcRagBusy) "…" else "检索") }
+                    }
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        listOf("" to "全部", "whitelist" to "白名单目录", "library" to "个人资料", "task" to "任务历史").forEach { (code, lbl) ->
+                            FilterChip(
+                                selected = m.pcRagSourceFilter == code,
+                                onClick = {
+                                    m.pcRagSourceFilter = code
+                                    if (m.pcRagQuery.isNotBlank() && m.computer.isReady) m.searchPcKnowledge(m.pcRagQuery, code)
+                                },
+                                label = { Text(lbl) },
+                            )
+                        }
+                    }
+                    if (m.pcRagSummary.isNotBlank()) {
+                        Text(m.pcRagSummary, style = MaterialTheme.typography.labelSmall, color = TodayPalette.Primary)
+                    }
+                }
+            }
+        }
+        if (m.pcRagError.isNotBlank()) {
+            item {
+                Surface(color = TodayPalette.Danger.container, shape = RoundedCornerShape(14.dp), border = BorderStroke(1.dp, TodayPalette.Danger.border), modifier = Modifier.fillMaxWidth()) {
+                    Text(m.pcRagError, style = MaterialTheme.typography.bodySmall, color = TodayPalette.Danger.text, modifier = Modifier.padding(12.dp))
+                }
+            }
+        }
+        m.desktopConnectorResult?.takeIf { it.action in setOf("files.read", "files.send_to_phone") }?.let { res ->
+            item(key = "rag_conn_receipt") {
+                Surface(color = TodayPalette.CardPure, shape = RoundedCornerShape(14.dp), border = BorderStroke(1.dp, TodayPalette.Primary.copy(alpha = 0.35f)), modifier = Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                            Text("${res.action} · ${res.status}", style = MaterialTheme.typography.labelLarge, color = TodayPalette.Primary)
+                            TextButton(onClick = m::dismissDesktopConnectorResult, contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)) { Text("关闭") }
+                        }
+                        val content = res.data?.str("content").orEmpty()
+                        if (content.isNotBlank()) {
+                            SelectionContainer {
+                                Text(content.take(2000), style = MaterialTheme.typography.bodySmall, color = TodayPalette.Ink)
+                            }
+                        } else {
+                            Text(res.summary.ifBlank { res.error }, style = MaterialTheme.typography.bodySmall, color = TodayPalette.InkSecondary)
+                        }
+                    }
+                }
+            }
+        }
+        if (m.pcRagHits.isEmpty() && !m.pcRagBusy && m.pcRagError.isBlank()) {
+            item {
+                Surface(color = TodayPalette.CardPure.copy(alpha = 0.9f), shape = RoundedCornerShape(14.dp), border = BorderStroke(1.dp, TodayPalette.BorderSubtle), modifier = Modifier.fillMaxWidth()) {
+                    Text(
+                        if (m.computer.isReady) "输入问题并点击「检索」，可通过 5G/局域网检索电脑桌面文档、PDF 与过往任务；也可直接在对话里向助理提问。" else "请先在「设置 → 账号云备份」登录账号或配置电脑连接，即可远程检索电脑知识库。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TodayPalette.InkSecondary,
+                        modifier = Modifier.padding(14.dp),
+                    )
+                }
+            }
+        }
+        items(m.pcRagHits) { hit ->
+            val srcLabel = when (hit.sourceType) {
+                "whitelist" -> "白名单"
+                "library" -> "资料库"
+                "task" -> "任务"
+                else -> hit.sourceType
+            }
+            Surface(color = TodayPalette.CardPure, shape = RoundedCornerShape(16.dp), border = BorderStroke(1.dp, TodayPalette.BorderSubtle), modifier = Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Text(hit.title, style = MaterialTheme.typography.titleSmall, color = TodayPalette.Ink, modifier = Modifier.weight(1f).padding(end = 8.dp), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        StatusBadge("$srcLabel · ${hit.matchMode}", TodayPalette.Running)
+                    }
+                    Text(
+                        listOfNotNull(hit.heading.takeIf { it.isNotBlank() }, hit.sourcePath.takeIf { it.isNotBlank() }).joinToString(" · "),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = TodayPalette.Muted,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    SelectionContainer {
+                        Text(hit.snippet, style = MaterialTheme.typography.bodySmall, color = TodayPalette.InkSecondary)
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        if (hit.sourceType == "whitelist" && hit.sourcePath.isNotBlank()) {
+                            TextButton(
+                                onClick = { m.runDesktopConnector("files.read", buildJsonObject { put("path", hit.sourcePath); put("max_chars", 4000) }) },
+                                enabled = !m.desktopConnectorBusy,
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                            ) { Text("读原文") }
+                            TextButton(
+                                onClick = { m.runDesktopConnector("files.send_to_phone", buildJsonObject { put("path", hit.sourcePath) }) },
+                                enabled = !m.desktopConnectorBusy,
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                            ) { Text("传手机") }
+                        }
+                        TextButton(
+                            onClick = { m.askChatAboutRagHit(hit) },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                        ) { Text("去对话问") }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun RealtimeDebugPanel(m: LocalViewModel) {
+    LaunchedEffect(m.computer.isReady) {
+        if (m.computer.isReady && m.remoteDebugSnapshot == null) {
+            m.refreshRemoteDebugSnapshot()
+        }
+    }
+    var catFilter by rememberSaveable { mutableStateOf("all") }
+    val snap = m.remoteDebugSnapshot
+    val localOngoing = m.data.rows("tasks").filter { it.str("status") in setOf("running", "queued", "waiting_computer", "cancelling") }
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        item {
+            Surface(color = TodayPalette.CardSoft, shape = RoundedCornerShape(16.dp), border = BorderStroke(1.dp, TodayPalette.BorderSoft), modifier = Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Text("🛰 跨端持续任务与工具调试", style = MaterialTheme.typography.titleSmall, color = TodayPalette.Ink)
+                        TextButton(
+                            onClick = { m.refreshRemoteDebugSnapshot() },
+                            enabled = m.computer.isReady && !m.remoteDebugBusy,
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                            modifier = Modifier.height(28.dp),
+                        ) { Text(if (m.remoteDebugBusy) "刷新中…" else "刷新实时流") }
+                    }
+                    val statusLine = when {
+                        !m.computer.isReady -> "当前仅展示手机端记录（未连接电脑端）"
+                        snap == null -> "点击上方「刷新实时流」拉取电脑端实时任务与追踪"
+                        else -> "${if (snap.online) "电脑在线" else "电脑离线"} · ${snap.host} · 知识库 ${snap.ragDocCount} 篇 / ${snap.ragChunkCount} 切片"
+                    }
+                    Text(statusLine, style = MaterialTheme.typography.bodySmall, color = TodayPalette.InkSecondary)
+                }
+            }
+        }
+        if (localOngoing.isNotEmpty()) {
+            item { Text("手机当前进行中（${localOngoing.size}）", style = MaterialTheme.typography.labelLarge, color = TodayPalette.Muted) }
+            items(localOngoing, key = { "loc-${it.str("id")}" }) { t ->
+                Surface(color = TodayPalette.Running.container, shape = RoundedCornerShape(14.dp), border = BorderStroke(1.dp, TodayPalette.Running.border), modifier = Modifier.fillMaxWidth().clickable { m.selectedTask = t.str("id") }) {
+                    Row(Modifier.padding(12.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Text(t.str("title"), style = MaterialTheme.typography.titleSmall, color = TodayPalette.Ink, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        StatusBadge(t.str("status"), TodayPalette.Running)
+                    }
+                }
+            }
+        }
+        val remoteTasks = snap?.ongoingTasks.orEmpty()
+        if (remoteTasks.isNotEmpty()) {
+            item { Text("电脑端与 5G 持续任务（${remoteTasks.size}）", style = MaterialTheme.typography.labelLarge, color = TodayPalette.Muted) }
+            items(remoteTasks, key = { "rem-${it.id}" }) { t ->
+                Surface(color = TodayPalette.CardPure, shape = RoundedCornerShape(14.dp), border = BorderStroke(1.dp, TodayPalette.BorderSubtle), modifier = Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                            Text(t.title, style = MaterialTheme.typography.titleSmall, color = TodayPalette.Ink, modifier = Modifier.weight(1f).padding(end = 8.dp), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            StatusBadge(t.status, TodayPalette.statusTone(t.status))
+                        }
+                        val meta = listOfNotNull(t.role.takeIf { it.isNotBlank() }, if (t.eventsCount > 0) "${t.eventsCount} 步" else null, t.latestTool.takeIf { it.isNotBlank() }).joinToString(" · ")
+                        if (meta.isNotBlank()) Text(meta, style = MaterialTheme.typography.labelSmall, color = TodayPalette.Primary)
+                        if (t.latestContent.isNotBlank()) Text(t.latestContent.take(180), style = MaterialTheme.typography.bodySmall, color = TodayPalette.InkSecondary)
+                        t.pendingApprovals.forEach { ap ->
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Text("待批：${ap.tool}", style = MaterialTheme.typography.labelSmall, color = TodayPalette.Warning.text, modifier = Modifier.weight(1f))
+                                FilledTonalButton(onClick = { m.resolveRemoteTraceApproval(t.id, ap.tokenId, true) }, enabled = !m.busy) { Text("批准") }
+                                TextButton(onClick = { m.resolveRemoteTraceApproval(t.id, ap.tokenId, false) }, enabled = !m.busy) { Text("拒绝") }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        item {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                listOf("all" to "全部追踪", "agent_tool" to "电脑工具", "connector" to "连接器", "rag" to "知识库", "approval" to "审批", "phone" to "手机工具").forEach { (k, lbl) ->
+                    FilterChip(selected = catFilter == k, onClick = { catFilter = k }, label = { Text(lbl) })
+                }
+            }
+        }
+        val filteredRemoteTraces = snap?.traces.orEmpty().filter { tr ->
+            when (catFilter) {
+                "all" -> true
+                "phone" -> false
+                "approval" -> tr.category == "approval" || tr.status == "waiting_approval"
+                else -> tr.category == catFilter
+            }
+        }
+        items(filteredRemoteTraces.take(40), key = { "tr-${it.id}-${it.at}" }) { tr ->
+            Surface(color = TodayPalette.CardPure, shape = RoundedCornerShape(12.dp), border = BorderStroke(1.dp, if (tr.status == "waiting_approval") TodayPalette.Warning.border else TodayPalette.BorderSubtle), modifier = Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(11.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("${tr.tool.ifBlank { tr.type }} · ${tr.taskTitle.ifBlank { tr.source }}", style = MaterialTheme.typography.labelMedium, color = TodayPalette.Primary, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(tr.status.ifBlank { tr.category }, style = MaterialTheme.typography.labelSmall, color = TodayPalette.Muted)
+                    }
+                    if (tr.summary.isNotBlank()) Text(tr.summary, style = MaterialTheme.typography.bodySmall, color = TodayPalette.InkSecondary)
+                    if (tr.status == "waiting_approval" && tr.tokenId.isNotBlank()) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            FilledTonalButton(onClick = { m.resolveRemoteTraceApproval(tr.taskId, tr.tokenId, true, tr.callId) }, enabled = !m.busy) { Text("✓ 允许一次") }
+                            TextButton(onClick = { m.resolveRemoteTraceApproval(tr.taskId, tr.tokenId, false, tr.callId) }, enabled = !m.busy) { Text("✕ 拒绝") }
+                        }
+                    }
+                }
+            }
+        }
+        if (catFilter == "all" || catFilter == "phone") {
+            items(m.toolAuditRecords.take(10), key = { "ph-${it.id}" }) { rec ->
+                Surface(color = TodayPalette.CardSoft, shape = RoundedCornerShape(12.dp), border = BorderStroke(1.dp, TodayPalette.BorderSubtle), modifier = Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(11.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            val recOk = rec.status == ToolExecutionStatus.SUCCESS
+                            Text("手机工具 · ${rec.toolId}", style = MaterialTheme.typography.labelMedium, color = TodayPalette.Ink)
+                            Text(rec.status.code, style = MaterialTheme.typography.labelSmall, color = if (recOk) TodayPalette.Success.text else TodayPalette.Danger.text)
+                        }
+                        if (rec.inputSummary.isNotBlank()) Text(rec.inputSummary, style = MaterialTheme.typography.bodySmall, color = TodayPalette.InkSecondary, maxLines = 2, overflow = TextOverflow.Ellipsis)
                     }
                 }
             }

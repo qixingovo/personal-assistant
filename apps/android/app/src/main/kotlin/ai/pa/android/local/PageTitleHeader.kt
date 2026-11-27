@@ -124,7 +124,7 @@ internal fun TaskModeSelector(selected: Int, onSelect: (Int) -> Unit) {
             modifier = Modifier.fillMaxWidth().selectableGroup().padding(3.dp),
             horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            listOf("任务", "定时").forEachIndexed { index, title ->
+            listOf("任务", "定时", "知识库", "调试").forEachIndexed { index, title ->
                 val isSelected = selected == index
                 Surface(
                     modifier = Modifier.weight(1f).heightIn(min = 38.dp)
@@ -137,7 +137,7 @@ internal fun TaskModeSelector(selected: Int, onSelect: (Int) -> Unit) {
                     Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(vertical = 6.dp)) {
                         Text(
                             text = title,
-                            fontSize = 15.sp,
+                            fontSize = 13.5.sp,
                             fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
                             color = if (isSelected) TodayPalette.Ink else TodayPalette.InkSecondary,
                             maxLines = 1,

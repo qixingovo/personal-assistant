@@ -246,14 +246,105 @@ class RelayManager:
                 from apps.cowork.coding_runner import detect_dsh_command
             return 'dsh' if detect_dsh_command() else 'local'
 
+    def _build_heartbeat_telemetry(self) -> tuple[list[dict], list[dict]]:
+        ongoing: list[dict] = []
+        traces: list[dict] = []
+        try:
+            tasks = [t for t in self.wb.tasks() if t.get('kind') != 'chat']
+            by_id = {str(t.get('id') or ''): t for t in tasks}
+            with self.wb.lock:
+                approvals_map = dict(self.wb.pending_approvals)
+            for t in tasks:
+                if t.get('status') in ('running', 'queued', 'cancelling'):
+                    tid = str(t['id'])
+                    pcnt = sum(1 for a in approvals_map.get(tid, {}).values() if a.get('status') == 'pending')
+                    ongoing.append({
+                        'id': tid,
+                        'title': str(t.get('title') or tid)[:80],
+                        'status': str(t.get('status') or ''),
+                        'role': str(t.get('role') or 'implement'),
+                        'pipeline': bool(t.get('pipeline', False)),
+                        'updated_at': str(t.get('updated_at') or ''),
+                        'pending_approvals_count': pcnt,
+                    })
+                    if len(ongoing) >= 10:
+                        break
+            with self.wb.db() as db:
+                rows = db.execute(
+                    'SELECT id, task_id, type, payload, created_at FROM events ORDER BY id DESC LIMIT 20'
+                ).fetchall()
+            for r in rows:
+                tid = str(r['task_id'] or '')
+                if tid == '__main_chat__':
+                    continue
+                try:
+                    p = json.loads(r['payload'] or '{}')
+                except Exception:
+                    p = {}
+                traces.append({
+                    'id': f"ev_{r['id']}",
+                    'category': 'agent_tool',
+                    'source': 'workbench',
+                    'task_id': tid,
+                    'task_title': str((by_id.get(tid) or {}).get('title') or tid)[:60],
+                    'type': str(r['type'] or 'state'),
+                    'tool': str(p.get('tool') or ''),
+                    'status': str(p.get('status') or ''),
+                    'summary': str(p.get('content') or p.get('arguments') or '')[:220],
+                    'at': str(r['created_at'] or ''),
+                })
+        except Exception:
+            pass
+        conn = self.connectors or getattr(self.wb, 'connectors', None)
+        if conn is not None:
+            try:
+                for au in conn.get_config().get('audit', [])[:10]:
+                    traces.append({
+                        'id': f"aud_{au.get('id') or ''}",
+                        'category': 'connector',
+                        'source': str(au.get('source') or 'desktop'),
+                        'task_id': '__connectors__',
+                        'task_title': '桌面个人连接器',
+                        'type': 'connector',
+                        'tool': str(au.get('action') or ''),
+                        'status': str(au.get('status') or ''),
+                        'summary': str(au.get('summary') or '')[:220],
+                        'at': str(au.get('at') or ''),
+                    })
+            except Exception:
+                pass
+        rag = getattr(conn, 'rag_index', None) if conn is not None else None
+        if rag is not None:
+            try:
+                for rq in rag.recent_queries(limit=8):
+                    traces.append({
+                        'id': str(rq.get('id') or ''),
+                        'category': 'rag',
+                        'source': str(rq.get('source') or 'desktop'),
+                        'task_id': '__rag__',
+                        'task_title': '本地知识库检索',
+                        'type': 'rag_search',
+                        'tool': f"rag.search ({rq.get('mode') or 'local'})",
+                        'status': 'completed',
+                        'summary': f"「{rq.get('query') or ''}」命中 {rq.get('hit_count', 0)} 条 · {rq.get('duration_ms', 0)}ms",
+                        'at': str(rq.get('at') or ''),
+                    })
+            except Exception:
+                pass
+        traces.sort(key=lambda x: str(x.get('at') or ''), reverse=True)
+        return ongoing, traces[:25]
+
     def _send_heartbeat_once(self, sess: dict) -> bool:
         base = sess['endpoint'].rstrip('/')
         headers = {'Authorization': f"Bearer {sess['token']}"}
         conn = self.connectors or getattr(self.wb, 'connectors', None)
+        ongoing_tasks, recent_traces = self._build_heartbeat_telemetry()
         payload = {
             'host': self.host,
             'coding_runner': self._runner_label(),
             'workspace': str(self.dsh_workspace),
+            'ongoing_tasks': ongoing_tasks,
+            'recent_traces': recent_traces,
         }
         if conn is not None:
             try:

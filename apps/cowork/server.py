@@ -50,6 +50,11 @@ try:
 except ImportError:
     from apps.cowork.connectors import DesktopConnectorManager
 
+try:
+    from rag_index import LocalRagIndex
+except ImportError:
+    from apps.cowork.rag_index import LocalRagIndex
+
 DEFAULT_TOOL_POLICIES: dict[str, str] = {
     'run_command': 'auto',
     'write_file': 'auto',
@@ -1063,6 +1068,27 @@ class ConnectorInvokeBody(BaseModel):
     non_blocking: bool = False
 
 
+class RagSearchBody(BaseModel):
+    query: str = Field(min_length=1, max_length=512)
+    top_k: int = Field(default=6, ge=1, le=15)
+    source_type: str = Field(default='', max_length=32)
+
+
+class RagReindexBody(BaseModel):
+    force: bool = False
+    sync: bool = False
+
+
+class RagConfigUpdate(BaseModel):
+    include_whitelist: bool | None = None
+    include_library: bool | None = None
+    include_tasks: bool | None = None
+    embedding_base_url: str | None = Field(default=None, max_length=512)
+    embedding_model: str | None = Field(default=None, max_length=160)
+    embedding_api_key: str | None = Field(default=None, max_length=512)
+    clear_embedding_key: bool = False
+
+
 _SINGLE_INSTANCE_LOCK_FH = None
 
 
@@ -1132,6 +1158,13 @@ def make_app(service=None, lan=False, token=None, enable_embedded_services=None)
         app.state.connectors = getattr(app.state.service, 'connectors', None) or DesktopConnectorManager(app.state.service.data, workspace=WORKSPACE)
         app.state.service.connectors = app.state.connectors
         app.state.connectors.set_upload_callback(lambda name, raw, mime, note: _upload_bytes_to_phone(app.state.service, name, raw, mime, note))
+        app.state.rag = getattr(app.state.service, 'rag', None) or LocalRagIndex(
+            app.state.service.data,
+            workbench=app.state.service,
+            connectors=app.state.connectors,
+        )
+        app.state.service.rag = app.state.rag
+        app.state.connectors.set_rag_index(app.state.rag)
         embed = (
             bool(enable_embedded_services)
             if enable_embedded_services is not None
@@ -1427,9 +1460,207 @@ def make_app(service=None, lan=False, token=None, enable_embedded_services=None)
                 'port': lan_st['port'],
             },
             'connectors': request.app.state.connectors.status_summary(),
+            'rag': request.app.state.rag.status(),
             'ongoing_tasks': ongoing,
             'recent_finished': recent_finished,
             'pending_approvals': pending_approvals,
+        }
+
+    @app.get('/api/rag/status')
+    def rag_status(request: Request):
+        return request.app.state.rag.status()
+
+    @app.post('/api/rag/search')
+    async def rag_search(body: RagSearchBody, request: Request):
+        from starlette.concurrency import run_in_threadpool
+        try:
+            return await run_in_threadpool(
+                request.app.state.rag.search,
+                body.query,
+                top_k=body.top_k,
+                source_type=body.source_type,
+                source=('lan' if lan else 'desktop'),
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+
+    @app.get('/api/rag/docs')
+    def rag_docs(request: Request, source_type: str = '', limit: int = 120):
+        if lan:
+            raise HTTPException(403, '仅限本机桌面端查看知识库文档清单')
+        return {
+            'docs': request.app.state.rag.list_docs(source_type=source_type, limit=limit),
+            'status': request.app.state.rag.status(),
+        }
+
+    @app.get('/api/rag/config')
+    def rag_config_get(request: Request):
+        if lan:
+            raise HTTPException(403, '仅限本机桌面端访问知识库配置')
+        return request.app.state.rag.get_config()
+
+    @app.post('/api/rag/config')
+    def rag_config_set(body: RagConfigUpdate, request: Request):
+        if lan:
+            raise HTTPException(403, '仅限本机桌面端修改知识库配置')
+        try:
+            return request.app.state.rag.update_config(
+                include_whitelist=body.include_whitelist,
+                include_library=body.include_library,
+                include_tasks=body.include_tasks,
+                embedding_base_url=body.embedding_base_url,
+                embedding_model=body.embedding_model,
+                embedding_api_key=body.embedding_api_key,
+                clear_embedding_key=body.clear_embedding_key,
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+
+    @app.post('/api/rag/reindex')
+    async def rag_reindex(body: RagReindexBody, request: Request):
+        from starlette.concurrency import run_in_threadpool
+        if lan:
+            raise HTTPException(403, '仅限本机桌面端重建本地知识库索引')
+        if body.sync:
+            st = await run_in_threadpool(request.app.state.rag.rebuild, force=body.force)
+            return {'ok': True, 'started': True, 'status': st}
+        started = request.app.state.rag.rebuild_async(force=body.force)
+        return {'ok': True, 'started': started, 'status': request.app.state.rag.status()}
+
+    @app.get('/api/debug/stream')
+    def debug_stream(request: Request, limit: int = 80):
+        service = svc(request)
+        lim = max(10, min(150, int(limit)))
+        tasks = [t for t in service.tasks() if t.get('kind') != 'chat']
+        by_id = {str(t['id']): t for t in tasks}
+        event_counts: dict[str, int] = {}
+        latest_events: dict[str, str] = {}
+        traces: list[dict] = []
+
+        with service.db() as db:
+            for r in db.execute('SELECT task_id, COUNT(*) AS cnt FROM events GROUP BY task_id'):
+                event_counts[str(r['task_id'])] = int(r['cnt'])
+            rows = db.execute(
+                'SELECT id, task_id, type, payload, created_at FROM events ORDER BY id DESC LIMIT ?',
+                (lim,),
+            ).fetchall()
+
+        for r in rows:
+            tid = str(r['task_id'] or '')
+            if tid == '__main_chat__':
+                continue
+            try:
+                p = json.loads(r['payload'] or '{}')
+            except Exception:
+                p = {}
+            summary = str(p.get('content') or p.get('arguments') or '').strip()
+            if tid not in latest_events and summary:
+                latest_events[tid] = summary[:140]
+            ev_type = str(r['type'] or 'state')
+            ev_status = str(p.get('status') or '')
+            cat = 'approval' if ('approval' in ev_type or ev_status in ('denied', 'blocked')) else ('steer' if ev_type == 'steer' else 'agent_tool')
+            traces.append({
+                'id': f"ev_{r['id']}",
+                'category': cat,
+                'source': 'workbench',
+                'task_id': tid,
+                'task_title': str((by_id.get(tid) or {}).get('title') or tid)[:80],
+                'type': ev_type,
+                'tool': str(p.get('tool') or ''),
+                'status': ev_status,
+                'arguments': str(p.get('arguments') or '')[:240],
+                'summary': summary[:320],
+                'at': str(r['created_at'] or ''),
+            })
+
+        pending_approvals = []
+        approvals_per_task: dict[str, int] = {}
+        with service.lock:
+            for tid, bucket in service.pending_approvals.items():
+                ttitle = str((by_id.get(tid) or {}).get('title') or tid)
+                for item in bucket.values():
+                    if item.get('status') == 'pending':
+                        approvals_per_task[tid] = approvals_per_task.get(tid, 0) + 1
+                        pending_approvals.append({
+                            'task_id': tid,
+                            'task_title': ttitle,
+                            'token_id': item['token_id'],
+                            'tool': item['tool'],
+                            'args_summary': item['args_summary'],
+                            'reason': item['reason'],
+                            'expires_at': item.get('expires_at') or '',
+                        })
+        conn_pending = request.app.state.connectors.pending_approvals()
+        pending_approvals.extend(conn_pending)
+
+        for au in request.app.state.connectors.get_config().get('audit', [])[:30]:
+            st = str(au.get('status') or '')
+            traces.append({
+                'id': f"aud_{au.get('id') or ''}",
+                'category': 'approval' if st in ('blocked', 'denied', 'timeout') else 'connector',
+                'source': str(au.get('source') or 'desktop'),
+                'task_id': '__connectors__',
+                'task_title': '桌面个人连接器',
+                'type': 'connector',
+                'tool': str(au.get('action') or ''),
+                'status': st,
+                'arguments': '',
+                'summary': str(au.get('summary') or '')[:260],
+                'at': str(au.get('at') or ''),
+            })
+
+        for rq in request.app.state.rag.recent_queries(limit=20):
+            traces.append({
+                'id': str(rq.get('id') or ''),
+                'category': 'rag',
+                'source': str(rq.get('source') or 'desktop'),
+                'task_id': '__rag__',
+                'task_title': '本地知识库检索',
+                'type': 'rag_search',
+                'tool': f"rag.search ({rq.get('mode') or 'local'})",
+                'status': 'completed',
+                'arguments': '',
+                'summary': f"「{rq.get('query') or ''}」命中 {rq.get('hit_count', 0)} 条 · {rq.get('duration_ms', 0)}ms",
+                'at': str(rq.get('at') or ''),
+            })
+
+        traces.sort(key=lambda x: str(x.get('at') or ''), reverse=True)
+        ongoing_tasks = [
+            {
+                'id': str(t['id']),
+                'title': str(t['title']),
+                'status': str(t['status']),
+                'role': str(t.get('role') or 'implement'),
+                'pipeline': bool(t.get('pipeline', False)),
+                'updated_at': str(t.get('updated_at') or ''),
+                'latest_event': latest_events.get(str(t['id']), ''),
+                'event_count': event_counts.get(str(t['id']), 0),
+                'pending_approvals_count': approvals_per_task.get(str(t['id']), 0),
+            }
+            for t in tasks
+            if t.get('status') in ('running', 'queued', 'cancelling')
+        ][:15]
+        recent_tasks = [
+            {
+                'id': str(t['id']),
+                'title': str(t['title']),
+                'status': str(t['status']),
+                'role': str(t.get('role') or 'implement'),
+                'pipeline': bool(t.get('pipeline', False)),
+                'updated_at': str(t.get('updated_at') or ''),
+                'latest_event': latest_events.get(str(t['id']), ''),
+                'event_count': event_counts.get(str(t['id']), 0),
+            }
+            for t in sorted(tasks, key=lambda x: str(x.get('updated_at') or ''), reverse=True)[:12]
+        ]
+        return {
+            'ok': True,
+            'ongoing_tasks': ongoing_tasks,
+            'recent_tasks': recent_tasks,
+            'pending_approvals': pending_approvals,
+            'traces': traces[:lim],
+            'policies': service.tool_policies(),
+            'rag': request.app.state.rag.status(),
         }
 
     @app.get('/api/connectors')

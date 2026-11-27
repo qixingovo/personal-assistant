@@ -112,6 +112,68 @@ internal data class DesktopConnectorResult(
     val relayFileId: String get() = data?.str("relay_file_id").orEmpty()
 }
 
+internal data class RagSearchHit(
+    val docId: String = "",
+    val sourceType: String = "",
+    val sourcePath: String = "",
+    val title: String = "",
+    val heading: String = "",
+    val snippet: String = "",
+    val score: Double = 0.0,
+    val matchMode: String = "",
+)
+
+internal data class RagSearchResponse(
+    val ok: Boolean = false,
+    val status: String = "",
+    val query: String = "",
+    val mode: String = "",
+    val docCount: Int = 0,
+    val chunkCount: Int = 0,
+    val hits: List<RagSearchHit> = emptyList(),
+    val error: String = "",
+)
+
+internal data class OngoingComputerTask(
+    val id: String = "",
+    val title: String = "",
+    val status: String = "",
+    val role: String = "implement",
+    val pipeline: Boolean = false,
+    val eventsCount: Int = 0,
+    val latestContent: String = "",
+    val latestTool: String = "",
+    val pendingApprovals: List<RemotePendingApproval> = emptyList(),
+    val updatedAt: String = "",
+)
+
+internal data class RemoteTraceEntry(
+    val id: String = "",
+    val category: String = "",
+    val source: String = "",
+    val taskId: String = "",
+    val taskTitle: String = "",
+    val type: String = "",
+    val tool: String = "",
+    val status: String = "",
+    val arguments: String = "",
+    val summary: String = "",
+    val at: String = "",
+    val callId: String = "",
+    val tokenId: String = "",
+)
+
+internal data class ComputerDebugSnapshot(
+    val online: Boolean = false,
+    val host: String = "",
+    val viaCloud: Boolean = false,
+    val ragDocCount: Int = 0,
+    val ragChunkCount: Int = 0,
+    val ragEmbedMode: String = "",
+    val ongoingTasks: List<OngoingComputerTask> = emptyList(),
+    val traces: List<RemoteTraceEntry> = emptyList(),
+)
+
 internal data class ComputerHealth(
     val host: String,
     val codingRunner: String,
@@ -121,6 +183,11 @@ internal data class ComputerHealth(
     val accountUsername: String = "",
     val connectors: Map<String, String> = emptyMap(),
     val allowedRoots: List<String> = emptyList(),
+    val ragDocCount: Int = 0,
+    val ragChunkCount: Int = 0,
+    val ragIndexing: Boolean = false,
+    val ragEmbedMode: String = "local-hybrid",
+    val ragLastIndexedAt: String = "",
 )
 
 /** Optional computer connection. Supports zero-config same-account cloud relay AND LAN fallback. */
@@ -197,7 +264,9 @@ internal class ComputerBridge(context: Context) {
         if (cloud != null) {
             val res = relayRequest(cloud, "GET", "workbench/status")
             val online = (res["online"] as? JsonPrimitive)?.booleanOrNull ?: false
-            val (conns, roots) = parseConnectorSummary(res["connectors"] as? JsonObject)
+            val connObj = res["connectors"] as? JsonObject
+            val (conns, roots) = parseConnectorSummary(connObj)
+            val ragObj = (res["rag"] as? JsonObject) ?: (connObj?.get("rag") as? JsonObject)
             return ComputerHealth(
                 host = res.str("host").ifBlank { "未检测到在线电脑" },
                 codingRunner = res.str("coding_runner").ifBlank { "dsh" },
@@ -207,11 +276,17 @@ internal class ComputerBridge(context: Context) {
                 accountUsername = res.str("username").ifBlank { cloud.username },
                 connectors = conns,
                 allowedRoots = roots,
+                ragDocCount = (ragObj?.get("doc_count") as? JsonPrimitive)?.intOrNull ?: 0,
+                ragChunkCount = (ragObj?.get("chunk_count") as? JsonPrimitive)?.intOrNull ?: 0,
+                ragIndexing = (ragObj?.get("indexing") as? JsonPrimitive)?.booleanOrNull ?: false,
+                ragEmbedMode = ragObj?.str("embed_mode")?.ifBlank { null } ?: "local-hybrid",
+                ragLastIndexedAt = ragObj?.str("last_indexed_at").orEmpty(),
             )
         }
         val res = client().get("api", "health")
         val connSt = runCatching { client().get("api", "connectors", "status") }.getOrNull()
         val (conns, roots) = parseConnectorSummary(connSt)
+        val ragObj = (connSt?.get("rag") as? JsonObject) ?: runCatching { client().get("api", "rag", "status") }.getOrNull()
         return ComputerHealth(
             host = res.str("host").ifBlank { address },
             codingRunner = res.str("coding_runner").ifBlank { res.str("execution").ifBlank { "unknown" } },
@@ -220,6 +295,208 @@ internal class ComputerBridge(context: Context) {
             viaCloudAccount = false,
             connectors = conns,
             allowedRoots = roots,
+            ragDocCount = (ragObj?.get("doc_count") as? JsonPrimitive)?.intOrNull ?: 0,
+            ragChunkCount = (ragObj?.get("chunk_count") as? JsonPrimitive)?.intOrNull ?: 0,
+            ragIndexing = (ragObj?.get("indexing") as? JsonPrimitive)?.booleanOrNull ?: false,
+            ragEmbedMode = ragObj?.str("embed_mode")?.ifBlank { null } ?: "local-hybrid",
+            ragLastIndexedAt = ragObj?.str("last_indexed_at").orEmpty(),
+        )
+    }
+
+    suspend fun searchPcKnowledge(query: String, topK: Int = 6, sourceType: String = ""): RagSearchResponse {
+        val clean = query.trim()
+        require(clean.isNotEmpty()) { "请输入知识库检索问题或关键词" }
+        val args = buildJsonObject {
+            put("query", clean)
+            put("top_k", topK.coerceIn(1, 15))
+            if (sourceType.isNotBlank()) put("source_type", sourceType.trim())
+        }
+        val res = invokeConnector("rag.search", args, timeoutMs = 19_000L)
+        if (!res.ok) {
+            return RagSearchResponse(
+                ok = false,
+                status = res.status.ifBlank { "failed" },
+                query = clean,
+                error = res.error.ifBlank { res.summary }.ifBlank { "电脑知识库检索失败" },
+            )
+        }
+        val data = res.data
+        val hits = (data?.get("hits") as? JsonArray)?.mapNotNull { el ->
+            val o = el as? JsonObject ?: return@mapNotNull null
+            RagSearchHit(
+                docId = o.str("doc_id"),
+                sourceType = o.str("source_type"),
+                sourcePath = o.str("source_path"),
+                title = o.str("title").ifBlank { o.str("source_path") },
+                heading = o.str("heading"),
+                snippet = o.str("snippet"),
+                score = (o["score"] as? JsonPrimitive)?.doubleOrNull ?: 0.0,
+                matchMode = o.str("match_mode"),
+            )
+        }.orEmpty()
+        return RagSearchResponse(
+            ok = true,
+            status = "completed",
+            query = data?.str("query")?.ifBlank { null } ?: clean,
+            mode = data?.str("mode")?.ifBlank { null } ?: "local-hybrid",
+            docCount = (data?.get("doc_count") as? JsonPrimitive)?.intOrNull ?: 0,
+            chunkCount = (data?.get("chunk_count") as? JsonPrimitive)?.intOrNull ?: 0,
+            hits = hits,
+        )
+    }
+
+    suspend fun fetchOngoingAndTraces(): ComputerDebugSnapshot {
+        val cloud = activeCloudAccount()
+        if (cloud != null) {
+            val res = relayRequest(cloud, "GET", "workbench/ongoing")
+            val ragObj = res["rag"] as? JsonObject
+            val ongoingList = mutableListOf<OngoingComputerTask>()
+            val seenIds = mutableSetOf<String>()
+            (res["cloud_tasks"] as? JsonArray)?.forEach { el ->
+                val o = el as? JsonObject ?: return@forEach
+                val id = o.str("id")
+                if (id.isBlank() || !seenIds.add(id)) return@forEach
+                val le = o["latestEvent"] as? JsonObject
+                val aprs = (o["pendingApprovals"] as? JsonArray)?.mapNotNull { ael ->
+                    val ao = ael as? JsonObject ?: return@mapNotNull null
+                    val tid = ao.str("tokenId").ifBlank { ao.str("token_id") }
+                    if (tid.isBlank()) null else RemotePendingApproval(
+                        tokenId = tid,
+                        tool = ao.str("tool"),
+                        argsSummary = ao.str("argsSummary").ifBlank { ao.str("args_summary") },
+                        reason = ao.str("reason"),
+                        status = ao.str("status").ifBlank { "pending" },
+                        expiresAt = ao.str("expiresAt"),
+                    )
+                }.orEmpty()
+                ongoingList += OngoingComputerTask(
+                    id = id,
+                    title = o.str("title").ifBlank { id },
+                    status = o.str("status"),
+                    role = o.str("role").ifBlank { "implement" },
+                    pipeline = (o["pipeline"] as? JsonPrimitive)?.booleanOrNull ?: false,
+                    eventsCount = (o["eventsCount"] as? JsonPrimitive)?.intOrNull ?: 0,
+                    latestContent = le?.str("content").orEmpty(),
+                    latestTool = le?.str("tool").orEmpty(),
+                    pendingApprovals = aprs,
+                    updatedAt = o.str("updatedAt"),
+                )
+            }
+            (res["desktop_ongoing"] as? JsonArray)?.forEach { el ->
+                val o = el as? JsonObject ?: return@forEach
+                val id = o.str("id")
+                if (id.isBlank() || !seenIds.add(id)) return@forEach
+                ongoingList += OngoingComputerTask(
+                    id = id,
+                    title = o.str("title").ifBlank { id },
+                    status = o.str("status"),
+                    role = o.str("role").ifBlank { "implement" },
+                    pipeline = (o["pipeline"] as? JsonPrimitive)?.booleanOrNull ?: false,
+                    updatedAt = o.str("updated_at"),
+                )
+            }
+            val traces = mutableListOf<RemoteTraceEntry>()
+            (res["desktop_traces"] as? JsonArray)?.forEach { el ->
+                val o = el as? JsonObject ?: return@forEach
+                traces += RemoteTraceEntry(
+                    id = o.str("id"),
+                    category = o.str("category").ifBlank { "agent_tool" },
+                    source = o.str("source"),
+                    taskId = o.str("task_id"),
+                    taskTitle = o.str("task_title"),
+                    type = o.str("type"),
+                    tool = o.str("tool"),
+                    status = o.str("status"),
+                    arguments = o.str("arguments"),
+                    summary = o.str("summary"),
+                    at = o.str("at"),
+                )
+            }
+            (res["rpc_calls"] as? JsonArray)?.forEach { el ->
+                val o = el as? JsonObject ?: return@forEach
+                val apr = o["approval"] as? JsonObject
+                val tokenId = apr?.str("tokenId").orEmpty()
+                val status = o.str("status")
+                traces += RemoteTraceEntry(
+                    id = "rpc_${o.str("id")}",
+                    category = if (status == "waiting_approval") "approval" else "connector",
+                    source = "5G RPC",
+                    taskId = "__connectors__",
+                    taskTitle = "5G 连接器调用",
+                    type = "rpc",
+                    tool = o.str("action"),
+                    status = status,
+                    summary = o.str("summary").ifBlank { o.str("error") }.ifBlank { apr?.str("reason").orEmpty() },
+                    at = o.str("updatedAt"),
+                    callId = o.str("id"),
+                    tokenId = tokenId,
+                )
+            }
+            return ComputerDebugSnapshot(
+                online = (res["online"] as? JsonPrimitive)?.booleanOrNull ?: false,
+                host = res.str("host"),
+                viaCloud = true,
+                ragDocCount = (ragObj?.get("doc_count") as? JsonPrimitive)?.intOrNull ?: 0,
+                ragChunkCount = (ragObj?.get("chunk_count") as? JsonPrimitive)?.intOrNull ?: 0,
+                ragEmbedMode = ragObj?.str("embed_mode")?.ifBlank { null } ?: "local-hybrid",
+                ongoingTasks = ongoingList,
+                traces = traces.distinctBy { it.id }.sortedByDescending { it.at }.take(60),
+            )
+        }
+        val res = client().get("api", "debug", "stream")
+        val ragObj = res["rag"] as? JsonObject
+        val approvals = (res["pending_approvals"] as? JsonArray)?.mapNotNull { el ->
+            val o = el as? JsonObject ?: return@mapNotNull null
+            val tid = o.str("token_id")
+            if (tid.isBlank()) null else o.str("task_id") to RemotePendingApproval(
+                tokenId = tid,
+                tool = o.str("tool"),
+                argsSummary = o.str("args_summary"),
+                reason = o.str("reason"),
+                status = "pending",
+                expiresAt = o.str("expires_at"),
+            )
+        }.orEmpty().groupBy({ it.first }, { it.second })
+        val ongoingList = (res["ongoing_tasks"] as? JsonArray)?.mapNotNull { el ->
+            val o = el as? JsonObject ?: return@mapNotNull null
+            val id = o.str("id")
+            if (id.isBlank()) null else OngoingComputerTask(
+                id = id,
+                title = o.str("title").ifBlank { id },
+                status = o.str("status"),
+                role = o.str("role").ifBlank { "implement" },
+                pipeline = (o["pipeline"] as? JsonPrimitive)?.booleanOrNull ?: false,
+                eventsCount = (o["event_count"] as? JsonPrimitive)?.intOrNull ?: 0,
+                latestContent = o.str("latest_event"),
+                pendingApprovals = approvals[id].orEmpty(),
+                updatedAt = o.str("updated_at"),
+            )
+        }.orEmpty()
+        val traces = (res["traces"] as? JsonArray)?.mapNotNull { el ->
+            val o = el as? JsonObject ?: return@mapNotNull null
+            RemoteTraceEntry(
+                id = o.str("id"),
+                category = o.str("category"),
+                source = o.str("source"),
+                taskId = o.str("task_id"),
+                taskTitle = o.str("task_title"),
+                type = o.str("type"),
+                tool = o.str("tool"),
+                status = o.str("status"),
+                arguments = o.str("arguments"),
+                summary = o.str("summary"),
+                at = o.str("at"),
+            )
+        }.orEmpty()
+        return ComputerDebugSnapshot(
+            online = true,
+            host = address,
+            viaCloud = false,
+            ragDocCount = (ragObj?.get("doc_count") as? JsonPrimitive)?.intOrNull ?: 0,
+            ragChunkCount = (ragObj?.get("chunk_count") as? JsonPrimitive)?.intOrNull ?: 0,
+            ragEmbedMode = ragObj?.str("embed_mode")?.ifBlank { null } ?: "local-hybrid",
+            ongoingTasks = ongoingList,
+            traces = traces,
         )
     }
 

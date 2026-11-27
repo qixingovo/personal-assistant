@@ -84,6 +84,7 @@ pub fn run() {
             commands::quickbar_create_task,
             commands::quickbar_web_search,
             commands::quickbar_connector_invoke,
+            commands::quickbar_rag_search,
             commands::open_external_url,
             commands::capsule_get_state,
             commands::capsule_resolve_approval,

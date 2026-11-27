@@ -390,6 +390,8 @@ function loadWorkbenchDevice(userId) {
     workspace: String(data.workspace || ''),
     lastSeenAt: String(data.lastSeenAt || ''),
     connectors: data.connectors && typeof data.connectors === 'object' ? data.connectors : null,
+    ongoingTasks: Array.isArray(data.ongoingTasks) ? data.ongoingTasks : [],
+    recentTraces: Array.isArray(data.recentTraces) ? data.recentTraces : [],
     online: Number.isFinite(ageMs) && ageMs >= 0 && ageMs <= 45_000,
   };
 }
@@ -765,6 +767,8 @@ const server = http.createServer(async (req, res) => {
           codingRunner: sanitizeHeader(body.coding_runner || body.codingRunner || 'dsh', 32),
           workspace: sanitizeHeader(body.workspace || '', 240),
           connectors: body.connectors && typeof body.connectors === 'object' ? body.connectors : null,
+          ongoingTasks: Array.isArray(body.ongoing_tasks) ? body.ongoing_tasks.slice(0, 15) : [],
+          recentTraces: Array.isArray(body.recent_traces) ? body.recent_traces.slice(0, 25) : [],
           lastSeenAt: new Date().toISOString(),
         };
         writeJsonAtomic(deviceFile, rec);
@@ -784,7 +788,66 @@ const server = http.createServer(async (req, res) => {
         workspace: device ? device.workspace : '',
         last_seen_at: device ? device.lastSeenAt : '',
         connectors: device ? device.connectors : null,
+        rag: device?.connectors?.rag || null,
       });
+    }
+
+    if (method === 'GET' && pathname === '/v1/workbench/ongoing') {
+      const snap = await withLock(async () => {
+        const device = loadWorkbenchDevice(principal.userId);
+        const allTasks = listWorkbenchTasks(principal.userId).slice().reverse();
+        const activeCloud = allTasks.filter((t) => ['queued', 'running', 'cancelling'].includes(t.status));
+        const recentDone = allTasks.filter((t) => !['queued', 'running', 'cancelling'].includes(t.status)).slice(0, 8);
+        const cloudTasks = [...activeCloud, ...recentDone].slice(0, 12).map((t) => {
+          const evs = Array.isArray(t.events) ? t.events : [];
+          const aprs = Array.isArray(t.approvals) ? t.approvals : [];
+          const lastEv = evs.length ? evs[evs.length - 1] : null;
+          return {
+            id: t.id,
+            title: t.title,
+            kind: t.kind,
+            role: t.role || 'implement',
+            pipeline: Boolean(t.pipeline),
+            status: t.status,
+            eventsCount: evs.length,
+            latestEvent: lastEv
+              ? {
+                  type: lastEv.type,
+                  tool: lastEv.tool || '',
+                  status: lastEv.status || '',
+                  content: String(lastEv.content || lastEv.arguments || '').slice(0, 220),
+                  createdAt: lastEv.createdAt || '',
+                }
+              : null,
+            pendingApprovals: aprs.filter((a) => a.status === 'pending'),
+            updatedAt: t.updatedAt || t.createdAt || '',
+          };
+        });
+        const rpcCalls = listRpcCalls(principal.userId).slice(-20).reverse().map((c) => ({
+          id: c.id,
+          action: c.action,
+          status: c.status,
+          ok: Boolean(c.ok),
+          summary: String(c.summary || '').slice(0, 220),
+          error: String(c.error || '').slice(0, 200),
+          approval: c.approval || null,
+          updatedAt: c.updatedAt || c.createdAt || '',
+        }));
+        return {
+          ok: true,
+          online: Boolean(device && device.online),
+          host: device ? device.host : '',
+          coding_runner: device ? device.codingRunner : '',
+          last_seen_at: device ? device.lastSeenAt : '',
+          connectors: device ? device.connectors : null,
+          rag: device?.connectors?.rag || null,
+          cloud_tasks: cloudTasks,
+          desktop_ongoing: Array.isArray(device?.ongoingTasks) ? device.ongoingTasks : [],
+          rpc_calls: rpcCalls,
+          desktop_traces: Array.isArray(device?.recentTraces) ? device.recentTraces : [],
+        };
+      });
+      return sendJson(res, 200, snap);
     }
 
     if (method === 'POST' && pathname === '/v1/workbench/tasks') {

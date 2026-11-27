@@ -214,6 +214,37 @@ pub async fn quickbar_connector_invoke(
 }
 
 #[tauri::command]
+pub async fn quickbar_rag_search(query: String) -> Result<serde_json::Value, String> {
+    let clean = query.trim().to_string();
+    if clean.is_empty() {
+        return Err("请输入知识库检索关键词".into());
+    }
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(18))
+        .build()
+        .map_err(|e| format!("初始化请求失败：{e}"))?;
+
+    let resp = client
+        .post(format!("{API_BASE}/api/rag/search"))
+        .json(&serde_json::json!({ "query": clean, "top_k": 8 }))
+        .send()
+        .await
+        .map_err(|e| format!("请求本地知识库失败：{e}"))?;
+
+    let status = resp.status();
+    let body: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("解析知识库结果失败：{e}"))?;
+    if !status.is_success() {
+        let msg = body["error"].as_str().unwrap_or("知识库检索失败");
+        return Err(msg.to_string());
+    }
+    Ok(body)
+}
+
+#[tauri::command]
 pub fn open_external_url(url: String) -> Result<(), String> {
     let parsed = tauri::Url::parse(url.trim()).map_err(|_| "无效的网页链接".to_string())?;
     let scheme = parsed.scheme();

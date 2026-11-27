@@ -7,8 +7,8 @@
   <meta name="theme-color" content="#f6f9fd">
   <title>个人助理 · 桌面端</title>
   <link rel="icon" href="/static/app.ico">
-  <link rel="stylesheet" href="/static/style.css?v=20261127-3">
-  <script src="/static/app.js?v=20261127-3" defer></script>
+  <link rel="stylesheet" href="/static/style.css?v=20261127-4">
+  <script src="/static/app.js?v=20261127-4" defer></script>
 </head>
 <body>
   <div class="app">
@@ -37,6 +37,7 @@
       <div class="mode-switch" role="tablist" aria-label="视图切换">
         <button class="mode-btn active" data-view="tasks" type="button">任务 <span class="mode-count" id="nav-task-count">0</span></button>
         <button class="mode-btn" data-view="library" type="button">资料</button>
+        <button class="mode-btn" data-view="rag" type="button">知识库 <span class="mode-count" id="nav-rag-count">0</span></button>
       </div>
 
       <!-- Tasks sidebar list -->
@@ -63,7 +64,22 @@
         <div id="library-tree" class="sb-list"></div>
       </div>
 
+      <!-- RAG sidebar doc index -->
+      <div id="sb-rag" class="sb-pane" hidden>
+        <div class="sb-tools">
+          <div class="search-box">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+            <input id="rag-doc-filter" type="search" placeholder="筛选已索引文档" aria-label="筛选已索引文档">
+          </div>
+        </div>
+        <div id="rag-doc-list" class="sb-list"></div>
+      </div>
+
       <div class="sb-footer">
+        <button id="btn-debug-console" class="tools-policy-btn" type="button" title="实时查看进行中任务、Agent 工具、连接器与知识库检索追踪">
+          <span>🛰 实时调试台</span>
+          <span id="debug-live-badge" class="weixin-badge">0 运行</span>
+        </button>
         <button id="btn-connectivity" class="weixin-btn" type="button" title="管理 5G 云中继同账号在线与局域网 9901 直连">
           <span>☁ 5G 与手机连接</span>
           <span id="relay-badge" class="weixin-badge offline">检测中</span>
@@ -91,6 +107,7 @@
 
     <main class="stage">
       <div id="global-error" class="global-banner" role="alert" hidden></div>
+      <div id="ongoing-global-strip" class="ongoing-global-strip" hidden></div>
 
       <!-- Task Detail Stage -->
       <section id="stage-tasks" class="stage-pane">
@@ -151,6 +168,12 @@
               </div>
 
               <div id="panel-debug" class="sub-panel" hidden>
+                <div class="debug-filter-bar" id="task-debug-filters">
+                  <button class="filter-chip active" data-tdbg="all" type="button">全部</button>
+                  <button class="filter-chip" data-tdbg="tool" type="button">工具调用</button>
+                  <button class="filter-chip" data-tdbg="approval" type="button">审批与拦截</button>
+                  <button class="filter-chip" data-tdbg="state" type="button">纠偏与状态</button>
+                </div>
                 <div id="debug-summary" class="debug-summary"></div>
                 <div id="debug-timeline" class="debug-timeline"></div>
               </div>
@@ -189,6 +212,47 @@
           </header>
           <div class="editor-wrap">
             <textarea id="lib-textarea" class="md-editor" spellcheck="false"></textarea>
+          </div>
+        </div>
+      </section>
+
+      <!-- Hybrid Semantic RAG Stage -->
+      <section id="stage-rag" class="stage-pane" hidden>
+        <div class="detail-shell">
+          <header class="stage-bar">
+            <div class="bar-left">
+              <span class="status-pill running">本地知识库</span>
+              <span id="rag-status-meta" class="bar-meta">正在读取索引状态…</span>
+            </div>
+            <div class="bar-right">
+              <button id="btn-rag-reindex-inc" class="btn primary sm" type="button">增量更新索引</button>
+              <button id="btn-rag-reindex-full" class="btn ghost sm" type="button">全量重建</button>
+              <button id="btn-rag-config" class="btn ghost sm" type="button">向量模型设置</button>
+            </div>
+          </header>
+          <div class="stage-scroll">
+            <div class="content-col">
+              <form id="rag-search-form" class="rag-search-row">
+                <input id="rag-search-input" type="search" maxlength="300" placeholder="按自然语言或关键词语义检索桌面文档、PDF、笔记与历史任务…" autocomplete="off">
+                <button class="btn primary sm" type="submit">语义检索</button>
+              </form>
+              <div id="rag-source-chips" class="rag-source-chips">
+                <button class="filter-chip active" data-src="" type="button">全部来源</button>
+                <button class="filter-chip" data-src="whitelist" type="button">白名单目录</button>
+                <button class="filter-chip" data-src="library" type="button">个人资料</button>
+                <button class="filter-chip" data-src="task" type="button">任务历史</button>
+              </div>
+              <div id="rag-hits-wrap" class="rag-hits-wrap">
+                <div class="empty-inline">输入问题或点击上方「增量更新索引」，支持混合语义 + FTS5 中文分词检索。</div>
+              </div>
+              <div id="rag-preview-box" class="rag-preview-box" hidden>
+                <div class="rag-preview-head">
+                  <strong id="rag-preview-title">文档预览</strong>
+                  <button id="btn-rag-close-preview" class="btn ghost sm" type="button">收起</button>
+                </div>
+                <pre id="rag-preview-content" class="rag-preview-pre"></pre>
+              </div>
+            </div>
           </div>
         </div>
       </section>
@@ -400,6 +464,66 @@
       <div class="dialog-ops">
         <button id="btn-save-connectors" class="btn primary sm" type="button">保存设置</button>
         <button type="button" class="btn ghost sm" data-close="connectors-dialog">关闭</button>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="rag-config-dialog">
+    <form id="rag-config-form" class="dialog-form">
+      <h2>🧠 知识库索引范围与向量模型</h2>
+      <p class="dialog-hint">默认启用零配置本地双语混合索引（SQLite FTS5 + 384 维语义特征哈希，完全离线）。如需接云端或 Ollama Dense Embedding，可在此选填。</p>
+      <label class="checkbox-inline"><input id="rag-inc-whitelist" type="checkbox" checked> 索引「🔌 个人连接器」白名单目录（支持 MD/TXT/PDF/Word/Excel/代码）</label>
+      <label class="checkbox-inline"><input id="rag-inc-library" type="checkbox" checked> 索引个人 Markdown 资料库（trials/personal）</label>
+      <label class="checkbox-inline"><input id="rag-inc-tasks" type="checkbox" checked> 索引已完成/进行中的工作任务与结果</label>
+      <div class="policy-sep"></div>
+      <label>Dense Embedding API 地址（可选，兼容 OpenAI `/v1/embeddings`）
+        <input id="rag-embed-url" type="url" placeholder="https://api.openai.com/v1 或 http://127.0.0.1:11434/v1" autocomplete="off">
+      </label>
+      <label>Embedding 模型名称（可选）
+        <input id="rag-embed-model" type="text" placeholder="如 text-embedding-3-small 或 bge-m3" autocomplete="off">
+      </label>
+      <label>Embedding API Key <span id="rag-embed-key-status" class="muted-tag"></span>
+        <input id="rag-embed-key" type="password" placeholder="留空保留已保存 Key" autocomplete="off">
+      </label>
+      <label class="checkbox-inline"><input id="rag-embed-clear" type="checkbox"> 清除已保存的 Embedding API Key</label>
+      <div class="dialog-ops">
+        <button type="button" class="btn ghost" data-close="rag-config-dialog">取消</button>
+        <button type="submit" class="btn primary">保存配置</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="debug-console-dialog">
+    <div class="dialog-form">
+      <div class="conn-section-head">
+        <h2>🛰 跨端持续任务与实时调试台</h2>
+        <label class="checkbox-inline" style="font-size:12px;">
+          <input id="dbg-auto-refresh" type="checkbox" checked> 自动刷新
+        </label>
+      </div>
+      <div class="conn-section">
+        <div class="conn-section-title">进行中任务与待审批</div>
+        <div id="dbg-ongoing-list" class="dbg-card-list"></div>
+        <div id="dbg-approvals-list" class="approvals-wrap" hidden></div>
+      </div>
+      <div class="conn-section">
+        <div class="conn-section-head">
+          <span class="conn-section-title">统一工具与调用追踪</span>
+          <button id="btn-refresh-debug" class="btn ghost sm" type="button">刷新</button>
+        </div>
+        <div id="dbg-cat-chips" class="rag-source-chips">
+          <button class="filter-chip active" data-cat="all" type="button">全部</button>
+          <button class="filter-chip" data-cat="agent_tool" type="button">Agent 工具</button>
+          <button class="filter-chip" data-cat="connector" type="button">个人连接器</button>
+          <button class="filter-chip" data-cat="rag" type="button">知识库检索</button>
+          <button class="filter-chip" data-cat="approval" type="button">审批与拦截</button>
+          <button class="filter-chip" data-cat="steer" type="button">实时纠偏</button>
+        </div>
+        <input id="dbg-keyword" type="search" placeholder="按工具名、任务或摘要筛选追踪记录…" autocomplete="off">
+        <div id="dbg-trace-list" class="dbg-trace-list"></div>
+      </div>
+      <div class="dialog-ops">
+        <button type="button" class="btn ghost sm" data-close="debug-console-dialog">关闭</button>
       </div>
     </div>
   </dialog>

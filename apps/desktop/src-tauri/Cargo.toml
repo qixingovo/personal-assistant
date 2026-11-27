@@ -1,6 +1,6 @@
 [package]
 name = "personal-assistant-desktop"
-version = "0.16.0"
+version = "0.17.0"
 description = "Personal Assistant Lightweight Desktop (Tauri v2)"
 authors = ["Qixing"]
 edition = "2021"

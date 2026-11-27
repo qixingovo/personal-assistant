@@ -54,6 +54,14 @@ internal class LocalViewModel @JvmOverloads constructor(app: Application, val ru
     var codingProgress by mutableStateOf<Map<String, RemoteTaskProgress>>(emptyMap()); private set
     var desktopConnectorBusy by mutableStateOf(false); private set
     var desktopConnectorResult by mutableStateOf<DesktopConnectorResult?>(null); private set
+    var pcRagBusy by mutableStateOf(false); private set
+    var pcRagQuery by mutableStateOf("")
+    var pcRagSourceFilter by mutableStateOf("")
+    var pcRagHits by mutableStateOf<List<RagSearchHit>>(emptyList()); private set
+    var pcRagSummary by mutableStateOf(""); private set
+    var pcRagError by mutableStateOf(""); private set
+    var remoteDebugBusy by mutableStateOf(false); private set
+    var remoteDebugSnapshot by mutableStateOf<ComputerDebugSnapshot?>(null); private set
 
     fun runDesktopConnector(action: String, args: JsonObject = buildJsonObject {}) {
         if (desktopConnectorBusy) return
@@ -122,6 +130,68 @@ internal class LocalViewModel @JvmOverloads constructor(app: Application, val ru
         desktopConnectorResult = null
     }
 
+    fun searchPcKnowledge(query: String = pcRagQuery, sourceType: String = pcRagSourceFilter) {
+        val clean = query.trim()
+        pcRagQuery = query
+        pcRagSourceFilter = sourceType
+        if (clean.isEmpty() || pcRagBusy) return
+        viewModelScope.launch {
+            pcRagBusy = true
+            pcRagError = ""
+            try {
+                val res = withContext(Dispatchers.IO) {
+                    computer.searchPcKnowledge(clean, topK = 8, sourceType = sourceType)
+                }
+                if (res.ok) {
+                    pcRagHits = res.hits
+                    pcRagSummary = "已检索 ${res.docCount} 篇 / ${res.chunkCount} 切片 · 命中 ${res.hits.size} 条（${res.mode}）"
+                } else {
+                    pcRagHits = emptyList()
+                    pcRagError = res.error.ifBlank { "检索未成功" }
+                }
+            } catch (e: Exception) {
+                pcRagHits = emptyList()
+                pcRagError = e.message ?: "连接电脑知识库失败"
+            } finally {
+                pcRagBusy = false
+            }
+        }
+    }
+
+    fun askChatAboutRagHit(hit: RagSearchHit) {
+        input = "请结合我电脑知识库「${hit.title}」（${hit.sourcePath}）的这段内容回答我：\n${hit.snippet.take(400)}"
+        tab = 0
+    }
+
+    fun refreshRemoteDebugSnapshot() {
+        if (remoteDebugBusy || !computer.isReady) return
+        viewModelScope.launch {
+            remoteDebugBusy = true
+            try {
+                val snap = withContext(Dispatchers.IO) { computer.fetchOngoingAndTraces() }
+                remoteDebugSnapshot = snap
+            } catch (_: Exception) {
+            } finally {
+                remoteDebugBusy = false
+            }
+        }
+    }
+
+    fun resolveRemoteTraceApproval(taskId: String, tokenId: String, approve: Boolean, callId: String = "") {
+        if (tokenId.isBlank()) return
+        action {
+            if (callId.isNotBlank() || taskId == "__connectors__") {
+                computer.resolveConnectorApproval(callId, tokenId, approve)
+            } else {
+                computer.resolveApproval(taskId, tokenId, approve)
+            }
+            val snap = runCatching { computer.fetchOngoingAndTraces() }.getOrNull()
+            if (snap != null) {
+                withContext(Dispatchers.Main) { remoteDebugSnapshot = snap }
+            }
+        }
+    }
+
     fun saveComputer(address: String, token: String, clear: Boolean) = action {
         computer.save(address, token, clear)
         withContext(Dispatchers.Main) {
@@ -142,11 +212,11 @@ internal class LocalViewModel @JvmOverloads constructor(app: Application, val ru
         withContext(Dispatchers.Main) {
             computerStatus = when {
                 info.viaCloudAccount && info.online ->
-                    "同账号已自动连接：${info.host}（在线 · 执行器 ${info.codingRunner} · 支持 5G）"
+                    "同账号已自动连接：${info.host}（在线 · ${info.codingRunner} · 知识库 ${info.ragDocCount} 篇 · 支持 5G）"
                 info.viaCloudAccount && !info.online ->
                     "已绑定同账号（${info.accountUsername}），但电脑端当前离线；在电脑登录同一账号后自动上线。"
                 else ->
-                    "局域网连接正常：${info.host} · 执行器 ${info.codingRunner}"
+                    "局域网连接正常：${info.host} · ${info.codingRunner} · 知识库 ${info.ragDocCount} 篇"
             }
         }
     }

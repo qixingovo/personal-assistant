@@ -130,13 +130,27 @@ test('cloud-backup workbench supports role, scopePaths, incremental events, stee
       body: JSON.stringify({
         host: 'TEST-PC',
         coding_runner: 'claude',
-        connectors: { policies: { files: 'allow', screen: 'approve' }, allowed_root_names: ['Desktop'] },
+        connectors: {
+          policies: { files: 'allow', screen: 'approve' },
+          allowed_root_names: ['Desktop'],
+          rag: { doc_count: 12, chunk_count: 48, embed_mode: 'local-hybrid' },
+        },
+        ongoing_tasks: [{ id: 't_local_1', title: '本地任务', status: 'running', role: 'implement' }],
+        recent_traces: [{ id: 'ev_1', category: 'rag', tool: 'rag.search', status: 'completed', summary: '命中 3 条', at: '2026-11-27T12:00:00Z' }],
       }),
     });
     assert.equal(hbResp.status, 200);
     const stResp = await (await fetch(`${baseUrl}/v1/workbench/status`, { headers: authHeaders })).json();
     assert.equal(stResp.online, true);
     assert.deepEqual(stResp.connectors.allowed_root_names, ['Desktop']);
+    assert.equal(stResp.rag.doc_count, 12);
+
+    const ongoingResp = await (await fetch(`${baseUrl}/v1/workbench/ongoing`, { headers: authHeaders })).json();
+    assert.equal(ongoingResp.ok, true);
+    assert.equal(ongoingResp.rag.chunk_count, 48);
+    assert.equal(ongoingResp.desktop_ongoing.length, 1);
+    assert.equal(ongoingResp.desktop_traces[0].category, 'rag');
+    assert.equal(ongoingResp.cloud_tasks.length, 1);
 
     // Invoke connector concurrently while simulating PC claim + complete
     const invokePromise = fetch(`${baseUrl}/v1/workbench/connectors/invoke`, {
