@@ -7,8 +7,16 @@ internal object ExecutionPolicy {
     fun explicitMemory(source: String, content: String): Boolean {
         return MemoryIntent.grounded(source, content)
     }
+    fun isAssistantComplaintOrNegation(source: String): Boolean {
+        val clean = source.trim()
+        if (clean.isEmpty()) return false
+        return Regex("(?:^|[，,。！!？?\\s])(?:你)?(?:没有|没|未|并未|并没有|怎么没|为什么没|咋没|还没|忘了|忘记)(?:帮我|给我)?(?:真正)?(?:设置|设|定|建|添加|保存|安排|创建|开启|记|提醒)").containsMatchIn(clean) ||
+            Regex("^(?:你)?(?:没有|没)(?:设置|设|定|建|提醒|记)(?:好|上|过)?").containsMatchIn(clean)
+    }
+
     fun todoAllowed(source: String): Boolean =
-        !Regex("不要(?:记录|提醒|添加|定|设)|别(?:记录|提醒|添加|定|设)|只是举例|测试数据").containsMatchIn(source) &&
+        !isAssistantComplaintOrNegation(source) &&
+            !Regex("不要(?:记录|提醒|添加|定|设)|别(?:记录|提醒|添加|定|设)|只是举例|测试数据").containsMatchIn(source) &&
             Regex("待办|提醒|记得|记一下|记下|记录|安排|闹钟|定个|定一个|设个|设一个|叫我|喊我|叫醒|倒计时|备忘|todo|remind|alarm|timer|add .*task", RegexOption.IGNORE_CASE).containsMatchIn(source)
 
     /** True when the user's message is a short follow-up referring to a just-mentioned event (e.g. "记录这场等会提醒我", "提醒我"). */
@@ -66,10 +74,10 @@ internal object ExecutionPolicy {
      */
     fun extractDirectTodo(source: String): ChatPlanCodec.TodoSpec? {
         val trimmed = source.trim()
-        if (trimmed.isEmpty() || !todoAllowed(trimmed) || scheduleAllowed(trimmed) || shortOnly(trimmed)) return null
+        if (trimmed.isEmpty() || isAssistantComplaintOrNegation(trimmed) || !todoAllowed(trimmed) || scheduleAllowed(trimmed) || shortOnly(trimmed)) return null
         if (Regex("喜欢|口味|偏好|爱吃").containsMatchIn(trimmed)) return null
         if (Regex("取消|删除|去掉|不用(?:再)?提醒|有什么|有哪些|几个|几条|看看|查看|列出|帮我查|怎么|如何|能不能|可以吗|吗[？?]?$|呢[？?]?$|[？?]$").containsMatchIn(trimmed)) return null
-        val hasExplicitVerb = Regex("提醒我|记得提醒|记(?:个|一条|一下|下|为|成)?待办|添加待办|加个待办|定(?:个|一个)?.*闹钟|设(?:个|一个)?.*闹钟|叫醒我|到点叫我|remind\\s+me|set\\s+an?\\s+alarm", RegexOption.IGNORE_CASE).containsMatchIn(trimmed)
+        val hasExplicitVerb = Regex("提醒我|记得提醒|记(?:个|一条|一下|下|为|成)?待办|添加待办|加个待办|叫醒我|到点叫我|remind\\s+me", RegexOption.IGNORE_CASE).containsMatchIn(trimmed)
         if (!hasExplicitVerb) return null
 
         val due = TodoTimeResolver.extractTimeSpan(trimmed)
@@ -94,6 +102,8 @@ internal object ExecutionPolicy {
             .trim()
 
         if (rest.length < 2 || rest.length > 80) return null
+        if (Regex("^(?:没有|没|未|不要|别)").containsMatchIn(rest)) return null
+        if (rest in setOf("设置闹钟", "定闹钟", "设闹钟", "闹钟")) return null
         if (Regex("^(?:这个|那个|这条|那条|这场|那场|这件事|那件事|事|事情|任务|待办|提醒|它|一下|我|你)$").matches(rest)) return null
         if (!todoGrounded(rest, trimmed)) return null
         return ChatPlanCodec.TodoSpec(title = rest, due = due)
@@ -197,6 +207,9 @@ internal object ExecutionPolicy {
                 "提前$number$normalizedUnit"
             }
         }
+        if (Regex("提前(?:一点|一些时间|一些|点|一下|些|会儿|一会儿)|早点提醒|早一点提醒|提前提醒|早点叫我").containsMatchIn(source)) {
+            return "提前30分钟"
+        }
         // Alarms / wake-ups / countdowns naturally fire on time unless user gave an explicit lead time.
         if (Regex("闹钟|叫醒|倒计时|alarm|timer", RegexOption.IGNORE_CASE).containsMatchIn(source)) {
             return "准时提醒"
@@ -241,6 +254,32 @@ internal object ExecutionPolicy {
         receipts.any { it.startsWith("记忆待确认：") } -> "这条内容先放在待确认中，确认后才会写入资料。"
         receipts.any { it.startsWith("资料已包含") } -> "资料里已有这条内容，这次没有重复追加。"
         else -> "你想让我记住哪条具体信息？"
+    }
+
+    private val ALARM_CLAIM_PATTERN = Regex("(?:已安排|已设置|已设好|已设成|已定好|已定|已经设成|已经设置|已经设好|现在补上|为你补设)[\\s\\S]{0,60}(?:闹钟|倒计时)")
+
+    fun hasUnbackedAlarmClaim(reply: String): Boolean = ALARM_CLAIM_PATTERN.containsMatchIn(reply)
+
+    fun sanitizeAlarmClaim(reply: String, alarmOutcome: SystemAlarmConnector.ExecutionOutcome): String {
+        val trimmed = reply.trim()
+        if (!alarmOutcome.handled) {
+            return if (trimmed.isNotEmpty() && hasUnbackedAlarmClaim(trimmed)) {
+                "$trimmed\n\n（注：本次未触发系统时钟写入，如需真正设置系统闹钟，请直接回复具体时间如「定明天10:15体测闹钟」，或确认已开启「设置 → 连接应用 → 闹钟和计时器」。）"
+            } else trimmed
+        }
+        if (alarmOutcome.succeeded) return trimmed
+
+        val action = alarmOutcome.action
+        val targetDesc = when {
+            action == null -> "系统闹钟/倒计时"
+            action.isTimer -> "${SystemAlarmConnector.formatDuration(action.seconds)} 倒计时（${action.label}）"
+            else -> "%02d:%02d 系统闹钟（%s）".format(action.hour, action.minute, action.label)
+        }
+        return if (alarmOutcome.needsEnableConnector) {
+            "尚未开启「闹钟和计时器」连接，所以还没真正写入系统时钟（待设置：$targetDesc）。点击下方按钮即可一键开启并写入系统时钟。"
+        } else {
+            "未能成功唤起系统时钟（待设置：$targetDesc）。请确认手机系统时钟可用或允许后台弹出界面，也可以点击下方按钮重试。"
+        }
     }
 
     fun todoReply(receipts: List<String>): String = when {

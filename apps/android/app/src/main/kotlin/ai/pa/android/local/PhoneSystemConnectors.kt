@@ -13,6 +13,8 @@ import android.location.LocationManager
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
 import android.provider.AlarmClock
 import android.provider.ContactsContract
 import android.provider.DocumentsContract
@@ -34,6 +36,8 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 @Serializable
 internal data class SavedAlarmRecord(
@@ -45,6 +49,15 @@ internal data class SavedAlarmRecord(
     val durationSeconds: Int = 0,
     val label: String,
     val createdAt: String,
+)
+
+internal data class ChatAlarmAction(
+    val hour: Int = 0,
+    val minute: Int = 0,
+    val seconds: Int = 0,
+    val label: String = "",
+    val isTimer: Boolean = false,
+    val needsEnable: Boolean = false,
 )
 
 internal data class SystemAlarmSnapshot(
@@ -188,8 +201,11 @@ internal object SystemAlarmConnector {
 
     data class ExecutionOutcome(
         val handled: Boolean,
+        val succeeded: Boolean = false,
         val isTimer: Boolean = false,
         val receipt: String = "",
+        val needsEnableConnector: Boolean = false,
+        val action: ChatAlarmAction? = null,
     )
 
     fun hasClockApp(context: Context): Boolean {
@@ -212,6 +228,14 @@ internal object SystemAlarmConnector {
             savedAlarms = if (enabled) savedAlarms else emptyList(),
         )
 
+    private fun leadMinutesFromText(text: String): Int {
+        val lead = ExecutionPolicy.reminderText(text)
+        if (lead.isBlank() || lead == "准时提醒") return 0
+        Regex("提前(\\d+)分钟").find(lead)?.let { return it.groupValues[1].toIntOrNull() ?: 0 }
+        Regex("提前(\\d+)小时").find(lead)?.let { return (it.groupValues[1].toIntOrNull() ?: 0) * 60 }
+        return 0
+    }
+
     /** Pure, testable parser for Chinese natural-language alarm & countdown timer requests. */
     fun parseCommand(message: String): Command? {
         val clean = message.trim()
@@ -225,7 +249,7 @@ internal object SystemAlarmConnector {
             val seconds = parseDurationSeconds(clean)
             if (seconds != null && seconds in 1..86400) {
                 val label = clean
-                    .replace(Regex("请|帮我|给我|开始|开启|启动|定个|定一个|设个|设一个|设置|来个|弄个|的?倒计时|计时器|计时"), "")
+                    .replace(Regex("请|帮我|给我|开始|开启|启动|定个|定一个|设个|设一个|设置|安排|来个|弄个|的?倒计时|计时器|计时"), "")
                     .replace(Regex("\\d+\\s*(?:个小时|小时|分钟|分|秒钟|秒)|半\\s*小时"), "")
                     .replace(Regex("[，,。.！!：:\\s]+"), " ")
                     .trim()
@@ -235,14 +259,21 @@ internal object SystemAlarmConnector {
             }
         }
 
-        // 2. System Alarm: "定一个今天中午12点的闹钟" / "设明天早上7:30起床闹钟" / "早上7点半叫醒我"
-        val wantsAlarm = Regex("(?:定|设|设置|加|建|调|开|来|弄).*闹钟|闹钟.*(?:定|设|在|为)|叫醒我|喊我起床").containsMatchIn(clean)
+        // 2. System Alarm: "定一个今天中午12点的闹钟" / "设明天早上7:30起床闹钟" / "明天早上10点45体测你帮我安排一个闹钟，提前一些时间"
+        val wantsAlarm = Regex("(?:定|设|设置|安排|加|建|调|开|来|弄|补|补设|补定|重新定|重新设).*闹钟|闹钟.*(?:定|设|安排|在|为)|叫醒我|喊我起床").containsMatchIn(clean)
         if (wantsAlarm) {
             val hm = parseHourMinute(clean)
             if (hm != null) {
-                val (hour, minute) = hm
+                var (hour, minute) = hm
+                val leadMinutes = leadMinutesFromText(clean)
+                if (leadMinutes in 1 until 1440) {
+                    val total = (((hour * 60 + minute) - leadMinutes) % 1440 + 1440) % 1440
+                    hour = total / 60
+                    minute = total % 60
+                }
                 val label = clean
-                    .replace(Regex("请|帮我|给我|定一个|定个|设一个|设个|设置一个|设置|加一个|来一个|的?闹钟|叫醒我|喊我起床"), "")
+                    .replace(Regex("提前(?:一点|一些时间|一些|点|一下|些|会儿|一会儿|\\d+个?(?:分钟|分|小时|钟头))?(?:提醒我?|叫我)?"), "")
+                    .replace(Regex("请|帮我|给我|你|安排一个|安排个|定一个|定个|设一个|设个|设置一个|设置|补设|补定|重新设|重新定|加一个|来一个|的?闹钟|叫醒我|喊我起床"), "")
                     .replace(Regex("今天|明天|后天|今晚|明早|早上|早晨|清晨|上午|中午|下午|傍晚|晚上|凌晨"), "")
                     .replace(Regex("\\d{1,2}\\s*[:：点时]\\s*(?:\\d{1,2}分?|半|一刻|三刻)?"), "")
                     .replace(Regex("[的，,。.！!：:\\s]+"), " ")
@@ -321,7 +352,28 @@ internal object SystemAlarmConnector {
         return out
     }
 
-    fun launchAlarm(context: Context, hour: Int, minute: Int, message: String, skipUi: Boolean = true): Boolean {
+    private fun startActivityOnMain(context: Context, intent: Intent): Boolean {
+        if (intent.resolveActivity(context.packageManager) == null) return false
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            return runCatching {
+                context.startActivity(intent)
+                true
+            }.getOrDefault(false)
+        }
+        val latch = CountDownLatch(1)
+        var launched = false
+        Handler(Looper.getMainLooper()).post {
+            launched = runCatching {
+                context.startActivity(intent)
+                true
+            }.getOrDefault(false)
+            latch.countDown()
+        }
+        runCatching { latch.await(1500L, TimeUnit.MILLISECONDS) }
+        return launched
+    }
+
+    fun launchAlarm(context: Context, hour: Int, minute: Int, message: String, skipUi: Boolean = false): Boolean {
         val intent = Intent(AlarmClock.ACTION_SET_ALARM).apply {
             putExtra(AlarmClock.EXTRA_HOUR, hour.coerceIn(0, 23))
             putExtra(AlarmClock.EXTRA_MINUTES, minute.coerceIn(0, 59))
@@ -329,23 +381,17 @@ internal object SystemAlarmConnector {
             putExtra(AlarmClock.EXTRA_SKIP_UI, skipUi)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
-        return runCatching {
-            context.startActivity(intent)
-            true
-        }.getOrDefault(false)
+        return startActivityOnMain(context, intent)
     }
 
-    fun launchTimer(context: Context, seconds: Int, message: String, skipUi: Boolean = true): Boolean {
+    fun launchTimer(context: Context, seconds: Int, message: String, skipUi: Boolean = false): Boolean {
         val intent = Intent(AlarmClock.ACTION_SET_TIMER).apply {
             putExtra(AlarmClock.EXTRA_LENGTH, seconds.coerceIn(1, 86400))
             if (message.isNotBlank()) putExtra(AlarmClock.EXTRA_MESSAGE, message.take(60))
             putExtra(AlarmClock.EXTRA_SKIP_UI, skipUi)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
-        return runCatching {
-            context.startActivity(intent)
-            true
-        }.getOrDefault(false)
+        return startActivityOnMain(context, intent)
     }
 
     fun formatDuration(seconds: Int): String {
@@ -359,20 +405,36 @@ internal object SystemAlarmConnector {
         }
     }
 
-    fun tryExecuteChatCommand(
+    private fun toAction(cmd: Command, needsEnable: Boolean): ChatAlarmAction = when (cmd) {
+        is Command.Alarm -> ChatAlarmAction(
+            hour = cmd.hour,
+            minute = cmd.minute,
+            label = cmd.message,
+            isTimer = false,
+            needsEnable = needsEnable,
+        )
+        is Command.Timer -> ChatAlarmAction(
+            seconds = cmd.seconds,
+            label = cmd.message,
+            isTimer = true,
+            needsEnable = needsEnable,
+        )
+    }
+
+    private fun executeSingleCommand(
         context: Context,
         settings: ConnectorSettings,
-        userMessage: String,
-        dryRun: Boolean = false,
+        cmd: Command,
+        skipUi: Boolean,
+        dryRun: Boolean,
     ): ExecutionOutcome {
-        if (!settings.load().alarmClockEnabled) return ExecutionOutcome(handled = false)
-        val cmd = parseCommand(userMessage) ?: return ExecutionOutcome(handled = false)
         val createdAt = LocalDateTime.now().format(DateTimeFormatter.ofPattern("MM-dd HH:mm"))
         return when (cmd) {
             is Command.Alarm -> {
                 val timeStr = "%02d:%02d".format(cmd.hour, cmd.minute)
-                val ok = if (dryRun) true else launchAlarm(context, cmd.hour, cmd.minute, cmd.message, skipUi = true)
+                val ok = if (dryRun) true else launchAlarm(context, cmd.hour, cmd.minute, cmd.message, skipUi = skipUi)
                 val label = "设置系统闹钟 $timeStr（${cmd.message}）"
+                val action = toAction(cmd, needsEnable = false)
                 if (ok) {
                     settings.setLastAlarmAction("最近执行：$label")
                     settings.addSavedAlarm(
@@ -386,15 +448,16 @@ internal object SystemAlarmConnector {
                             createdAt = createdAt,
                         ),
                     )
-                    ExecutionOutcome(handled = true, isTimer = false, receipt = "已调用系统时钟：$label，并记录到「今日 → 助理闹钟」。")
+                    ExecutionOutcome(handled = true, succeeded = true, isTimer = false, receipt = "已调用系统时钟：$label，并记录到「今日 → 助理闹钟」。", action = action)
                 } else {
-                    ExecutionOutcome(handled = true, isTimer = false, receipt = "未能唤起系统时钟设置闹钟（请确认手机已安装系统时钟 App）。")
+                    ExecutionOutcome(handled = true, succeeded = false, isTimer = false, receipt = "未能唤起系统时钟设置闹钟（$timeStr · ${cmd.message}；请确认手机已安装系统时钟 App 并允许跳转）。", action = action)
                 }
             }
             is Command.Timer -> {
                 val dur = formatDuration(cmd.seconds)
-                val ok = if (dryRun) true else launchTimer(context, cmd.seconds, cmd.message, skipUi = true)
+                val ok = if (dryRun) true else launchTimer(context, cmd.seconds, cmd.message, skipUi = skipUi)
                 val label = "开始 $dur 倒计时（${cmd.message}）"
+                val action = toAction(cmd, needsEnable = false)
                 if (ok) {
                     settings.setLastAlarmAction("最近执行：$label")
                     settings.addSavedAlarm(
@@ -407,12 +470,77 @@ internal object SystemAlarmConnector {
                             createdAt = createdAt,
                         ),
                     )
-                    ExecutionOutcome(handled = true, isTimer = true, receipt = "已调用系统时钟：$label，并记录到「今日 → 助理闹钟」。")
+                    ExecutionOutcome(handled = true, succeeded = true, isTimer = true, receipt = "已调用系统时钟：$label，并记录到「今日 → 助理闹钟」。", action = action)
                 } else {
-                    ExecutionOutcome(handled = true, isTimer = true, receipt = "未能唤起系统时钟开始倒计时（请确认手机已安装系统时钟 App）。")
+                    ExecutionOutcome(handled = true, succeeded = false, isTimer = true, receipt = "未能唤起系统时钟开始倒计时（$dur · ${cmd.message}；请确认手机已安装系统时钟 App）。", action = action)
                 }
             }
         }
+    }
+
+    fun executePlannedCommands(
+        context: Context,
+        settings: ConnectorSettings,
+        alarms: List<ChatPlanCodec.AlarmSpec>,
+        timers: List<ChatPlanCodec.TimerSpec>,
+        userMessage: String,
+        dryRun: Boolean = false,
+    ): ExecutionOutcome {
+        if (BoundaryAuditor.hasHardVeto(userMessage) ||
+            Regex("不要.*(?:闹钟|倒计时)|别(?:定|设|安排).*(?:闹钟|倒计时)|取消.*(?:闹钟|倒计时)|删.*(?:闹钟|倒计时)").containsMatchIn(userMessage)
+        ) {
+            return ExecutionOutcome(handled = false)
+        }
+        val commands = buildList<Command> {
+            alarms.forEach { add(Command.Alarm(it.hour, it.minute, it.label)) }
+            timers.forEach { add(Command.Timer(it.seconds, it.label)) }
+            if (isEmpty()) {
+                parseCommand(userMessage)?.let { add(it) }
+            }
+        }
+        if (commands.isEmpty()) return ExecutionOutcome(handled = false)
+
+        val firstAction = toAction(commands.first(), needsEnable = !settings.load().alarmClockEnabled)
+        if (!settings.load().alarmClockEnabled) {
+            val receipts = commands.map { cmd ->
+                when (cmd) {
+                    is Command.Alarm -> "系统闹钟未设置（%02d:%02d · ${cmd.message}）：尚未开启「闹钟和计时器」连接，请点击下方按钮一键开启并写入系统时钟。".format(cmd.hour, cmd.minute)
+                    is Command.Timer -> "系统倒计时未启动（${formatDuration(cmd.seconds)} · ${cmd.message}）：尚未开启「闹钟和计时器」连接，请点击下方按钮一键开启并启动。"
+                }
+            }
+            return ExecutionOutcome(
+                handled = true,
+                succeeded = false,
+                isTimer = firstAction.isTimer,
+                receipt = receipts.joinToString("\n"),
+                needsEnableConnector = true,
+                action = firstAction,
+            )
+        }
+
+        val multi = commands.size > 1
+        val outcomes = commands.map { cmd ->
+            executeSingleCommand(context, settings, cmd, skipUi = multi, dryRun = dryRun)
+        }
+        return ExecutionOutcome(
+            handled = true,
+            succeeded = outcomes.any { it.succeeded },
+            isTimer = outcomes.first().isTimer,
+            receipt = outcomes.map { it.receipt }.filter { it.isNotBlank() }.joinToString("\n"),
+            needsEnableConnector = false,
+            action = outcomes.firstOrNull { it.succeeded }?.action ?: outcomes.first().action,
+        )
+    }
+
+    fun tryExecuteChatCommand(
+        context: Context,
+        settings: ConnectorSettings,
+        userMessage: String,
+        dryRun: Boolean = false,
+    ): ExecutionOutcome {
+        if (!settings.load().alarmClockEnabled) return ExecutionOutcome(handled = false)
+        val cmd = parseCommand(userMessage) ?: return ExecutionOutcome(handled = false)
+        return executeSingleCommand(context, settings, cmd, skipUi = false, dryRun = dryRun)
     }
 }
 

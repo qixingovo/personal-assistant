@@ -34,8 +34,8 @@ android {
         manifestPlaceholders["appLabel"] = if (restoreAcceptance.get()) "个人助理 · 恢复验收" else "@string/app_name"
         minSdk = 26
         targetSdk = 36
-        versionCode = 86
-        versionName = "0.14.1"
+        versionCode = 87
+        versionName = "0.14.2"
         testInstrumentationRunner = providers.gradleProperty("r1Runner").orNull ?: "android.test.InstrumentationTestRunner"
     }
 

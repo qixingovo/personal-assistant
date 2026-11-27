@@ -5,7 +5,10 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
+import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
 import android.webkit.WebView
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
@@ -64,7 +67,7 @@ internal object ShareIntentExtractor {
     }
 }
 
-/** #3 Native Android speech-to-text intent helper (zero external SDK / key required). */
+/** #3 Native Android speech-to-text helper (Activity or inline RecognitionService). */
 internal object VoiceSpeechHelper {
     fun buildIntent(): Intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
         putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
@@ -76,8 +79,79 @@ internal object VoiceSpeechHelper {
     fun isAvailable(context: Context): Boolean =
         runCatching { buildIntent().resolveActivity(context.packageManager) != null }.getOrDefault(false)
 
+    fun isInlineServiceAvailable(context: Context): Boolean =
+        runCatching { SpeechRecognizer.isRecognitionAvailable(context) }.getOrDefault(false)
+
     fun extractTranscript(data: Intent?): String =
         data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()?.trim().orEmpty()
+}
+
+internal class InlineVoiceRecognizer(
+    private val context: Context,
+    private val onTranscript: (String) -> Unit,
+    private val onStatusHint: (String) -> Unit,
+    private val onListeningChanged: (Boolean) -> Unit,
+) {
+    private var recognizer: SpeechRecognizer? = null
+
+    fun start() {
+        stop()
+        val sr = runCatching { SpeechRecognizer.createSpeechRecognizer(context) }.getOrNull()
+        if (sr == null) {
+            onListeningChanged(false)
+            onStatusHint("已唤起输入法，可直接点击键盘上的语音键说话")
+            return
+        }
+        sr.setRecognitionListener(object : RecognitionListener {
+            override fun onReadyForSpeech(params: Bundle?) {
+                onListeningChanged(true)
+                onStatusHint("正在聆听，请说话…（再点一次结束）")
+            }
+            override fun onBeginningOfSpeech() {}
+            override fun onRmsChanged(rmsdB: Float) {}
+            override fun onBufferReceived(buffer: ByteArray?) {}
+            override fun onEndOfSpeech() { onListeningChanged(false) }
+            override fun onError(error: Int) {
+                onListeningChanged(false)
+                val msg = when (error) {
+                    SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "未识别到清晰语音，可重试或使用输入法语音键"
+                    SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "需要录音权限才能语音转文字"
+                    else -> "语音识别暂不可用，可直接点击键盘上的语音键说话"
+                }
+                onStatusHint(msg)
+                destroy()
+            }
+            override fun onResults(results: Bundle?) {
+                onListeningChanged(false)
+                val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.trim().orEmpty()
+                if (text.isNotEmpty()) onTranscript(text)
+                destroy()
+            }
+            override fun onPartialResults(partialResults: Bundle?) {}
+            override fun onEvent(eventType: Int, params: Bundle?) {}
+        })
+        recognizer = sr
+        val started = runCatching {
+            sr.startListening(VoiceSpeechHelper.buildIntent())
+            true
+        }.getOrDefault(false)
+        if (!started) {
+            onListeningChanged(false)
+            onStatusHint("已唤起输入法，可直接点击键盘上的语音键说话")
+            destroy()
+        }
+    }
+
+    fun stop() {
+        runCatching { recognizer?.stopListening() }
+        onListeningChanged(false)
+    }
+
+    fun destroy() {
+        runCatching { recognizer?.destroy() }
+        recognizer = null
+        onListeningChanged(false)
+    }
 }
 
 /** #5 Interactive HTML block detector & sandboxed WebView previewer. */
@@ -157,6 +231,8 @@ internal object FollowUpSuggester {
                 listOf("给我一份本周作息改善建议", "对比最近几天的运动趋势")
             Regex("代码|函数|报错|bug|python|kotlin|html", RegexOption.IGNORE_CASE).containsMatchIn(t) ->
                 listOf("给我一个可直接运行的完整示例", "帮我梳理潜在边界问题")
+            Regex("设个提醒|设提醒|定个闹钟|设闹钟|提醒你|开赛|报名截止|几点提醒").containsMatchIn(t) ->
+                listOf("好的，提前半小时设个闹钟", "记成待办并提前提醒我")
             Regex("待办|日程|安排|计划|闹钟").containsMatchIn(t) ->
                 listOf("帮我按优先级排个顺序", "检查一下和系统日历有没有冲突")
             Regex("论文|报告|总结|要点|大纲").containsMatchIn(t) ->

@@ -250,6 +250,7 @@ internal object BoundaryAuditor {
 2. 白名单硬约束：connectors 数组中的元素必须严格来自输入提供的「已开启连接编号列表」，列表外编号严禁出现。
 3. 自然语义与多源联动：
    - 行程/空暇/课表/会议冲突 → calendar（若同时问当地天气/穿衣带伞，组合 ["calendar","location"]）
+   - “今天的/今晚的/明天的 + 闹钟/提醒/提前” 或 “没设闹钟/补设闹钟” → 组合 ["calendar","alarm"]（仅选已开启项）
    - 找某人电话/手机号/邮箱 → contacts，并在 search_hint 填入人名关键词（如 "王老师"）
    - 电脑刚传来的文档/微信刚存的文件/下载目录资料 → files，search_hint 填文件名或主题词
    - 包裹/驿站/取件码/淘宝拼多多京东发货物流 → 优先 taobao（未开则按已开启项选 sms / notifications）

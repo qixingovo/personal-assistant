@@ -367,4 +367,58 @@ class PhoneConnectorsTest : InstrumentationTestCase() {
             real.deleteSharedPreferences("$prefix-today_fold_prefs_v1")
         }
     }
+
+    fun testAlarmAdvanceLeadTimeAndPlannedExecution() {
+        val real = instrumentation.targetContext
+        val prefix = "r7-alm-${UUID.randomUUID()}"
+        val isolated = object : ContextWrapper(real) {
+            override fun getApplicationContext(): Context = this
+            override fun getSharedPreferences(name: String, mode: Int) =
+                real.getSharedPreferences("$prefix-$name", mode)
+        }
+        try {
+            val parsed = SystemAlarmConnector.parseCommand("明天早上10点45体测你帮我安排一个闹钟，提前一些时间。") as? SystemAlarmConnector.Command.Alarm
+            assertNotNull(parsed)
+            assertEquals(10, parsed!!.hour)
+            assertEquals(15, parsed.minute)
+            assertEquals("体测", parsed.message)
+
+            assertNull(SystemAlarmConnector.parseCommand("你没有设置闹钟"))
+
+            val mgr = PhoneConnectorsManager(isolated)
+            val plannedAlarms = listOf(ChatPlanCodec.AlarmSpec(hour = 10, minute = 15, label = "体测"))
+            val disabledExec = SystemAlarmConnector.executePlannedCommands(
+                context = isolated,
+                settings = mgr.settings,
+                alarms = plannedAlarms,
+                timers = emptyList(),
+                userMessage = "明天早上10点45体测你帮我安排一个闹钟，提前一些时间。",
+                dryRun = true,
+            )
+            assertTrue(disabledExec.handled)
+            assertFalse(disabledExec.succeeded)
+            assertTrue(disabledExec.needsEnableConnector)
+            assertTrue(disabledExec.receipt.contains("尚未开启"))
+            assertTrue(mgr.settings.loadSavedAlarms().isEmpty())
+
+            mgr.settings.setAlarmClock(true)
+            val enabledExec = SystemAlarmConnector.executePlannedCommands(
+                context = isolated,
+                settings = mgr.settings,
+                alarms = plannedAlarms,
+                timers = emptyList(),
+                userMessage = "你没有设置闹钟",
+                dryRun = true,
+            )
+            assertTrue(enabledExec.handled)
+            assertTrue(enabledExec.succeeded)
+            assertFalse(enabledExec.needsEnableConnector)
+            val saved = mgr.settings.loadSavedAlarms()
+            assertEquals(1, saved.size)
+            assertEquals("10:15", saved.single().timeLabel)
+            assertEquals("体测", saved.single().label)
+        } finally {
+            real.deleteSharedPreferences("$prefix-phone_connectors_v1")
+        }
+    }
 }

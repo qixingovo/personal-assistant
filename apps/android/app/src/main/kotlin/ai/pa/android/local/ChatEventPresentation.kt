@@ -13,6 +13,7 @@ internal data class ChatNotice(
     val kind: ChatNoticeKind = ChatNoticeKind.OTHER,
     val statusBadge: String? = null,
     val displayTitle: String? = null,
+    val alarmAction: ChatAlarmAction? = null,
 )
 
 internal data class AttachedChatOperation(
@@ -93,6 +94,7 @@ internal fun chatNotice(content: String, tasks: List<JsonObject>): ChatNotice {
                 title = detail.lineSequence().firstOrNull().orEmpty().take(140),
                 detail = detail,
                 kind = classifyReceiptKind(detail),
+                alarmAction = parseAlarmActionFromDetail(detail),
             )
         }
         content.startsWith("已在手机创建") -> {
@@ -145,11 +147,61 @@ internal fun chatNotice(content: String, tasks: List<JsonObject>): ChatNotice {
     }
 }
 
+private fun parseAlarmActionFromDetail(detail: String): ChatAlarmAction? {
+    Regex("系统闹钟未设置（(\\d{2}):(\\d{2})\\s*·\\s*([^）]+)）").find(detail)?.let { m ->
+        return ChatAlarmAction(
+            hour = m.groupValues[1].toIntOrNull() ?: 0,
+            minute = m.groupValues[2].toIntOrNull() ?: 0,
+            label = m.groupValues[3].trim(),
+            isTimer = false,
+            needsEnable = true,
+        )
+    }
+    Regex("已调用系统时钟：设置系统闹钟\\s*(\\d{2}):(\\d{2})（([^）]+)）").find(detail)?.let { m ->
+        return ChatAlarmAction(
+            hour = m.groupValues[1].toIntOrNull() ?: 0,
+            minute = m.groupValues[2].toIntOrNull() ?: 0,
+            label = m.groupValues[3].trim(),
+            isTimer = false,
+            needsEnable = false,
+        )
+    }
+    Regex("未能唤起系统时钟设置闹钟（(\\d{2}):(\\d{2})\\s*·\\s*([^；）]+)").find(detail)?.let { m ->
+        return ChatAlarmAction(
+            hour = m.groupValues[1].toIntOrNull() ?: 0,
+            minute = m.groupValues[2].toIntOrNull() ?: 0,
+            label = m.groupValues[3].trim(),
+            isTimer = false,
+            needsEnable = false,
+        )
+    }
+    Regex("系统倒计时未启动（([^·）]+)·\\s*([^）]+)）").find(detail)?.let { m ->
+        val secs = SystemAlarmConnector.parseDurationSeconds(m.groupValues[1]) ?: 60
+        return ChatAlarmAction(
+            seconds = secs,
+            label = m.groupValues[2].trim(),
+            isTimer = true,
+            needsEnable = true,
+        )
+    }
+    Regex("已调用系统时钟：开始\\s*(.+?)\\s*倒计时（([^）]+)）").find(detail)?.let { m ->
+        val secs = SystemAlarmConnector.parseDurationSeconds(m.groupValues[1]) ?: 60
+        return ChatAlarmAction(
+            seconds = secs,
+            label = m.groupValues[2].trim(),
+            isTimer = true,
+            needsEnable = false,
+        )
+    }
+    return null
+}
+
 private fun isMemoryReceiptLine(line: String): Boolean =
     line.contains("记忆") || line.contains("资料") || line.contains("文档") || line.contains("profile.md")
 
 private fun isTodoReceiptLine(line: String): Boolean =
-    line.contains("待办") || line.contains("事项") || line.contains("提醒")
+    (line.contains("待办") || line.contains("事项") || line.contains("提醒")) &&
+        !line.contains("系统闹钟") && !line.contains("系统倒计时")
 
 private fun classifyReceiptKind(detail: String): ChatNoticeKind {
     val lines = detail.lineSequence().map { it.trim() }.filter { it.isNotBlank() }.toList()
@@ -176,7 +228,7 @@ private fun splitReceiptNotices(content: String): List<ChatNotice> {
             ChatNoticeKind.TODO -> "待办记录"
             else -> "处理记录"
         }
-        return listOf(ChatNotice(header, detail, kind = kind))
+        return listOf(ChatNotice(header, detail, kind = kind, alarmAction = parseAlarmActionFromDetail(detail)))
     }
     val memoryLines = mutableListOf<String>()
     val todoLines = mutableListOf<String>()
@@ -191,7 +243,10 @@ private fun splitReceiptNotices(content: String): List<ChatNotice> {
     return buildList {
         if (memoryLines.isNotEmpty()) add(ChatNotice("资料记录", memoryLines.joinToString("\n"), kind = ChatNoticeKind.MEMORY))
         if (todoLines.isNotEmpty()) add(ChatNotice("待办记录", todoLines.joinToString("\n"), kind = ChatNoticeKind.TODO))
-        if (otherLines.isNotEmpty()) add(ChatNotice("处理记录", otherLines.joinToString("\n"), kind = ChatNoticeKind.OTHER))
+        if (otherLines.isNotEmpty()) {
+            val otherText = otherLines.joinToString("\n")
+            add(ChatNotice("处理记录", otherText, kind = ChatNoticeKind.OTHER, alarmAction = parseAlarmActionFromDetail(otherText)))
+        }
     }
 }
 

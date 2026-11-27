@@ -75,5 +75,38 @@ class ExecutionPolicyTest : InstrumentationTestCase() {
         assertTrue(parsedVerdict.allowTodo)
         assertTrue(parsedVerdict.todoDefaultOnTime)
         assertFalse(parsedVerdict.allowMemory)
+
+        // 0.14.2: Assistant complaints must not create bogus todos; vague advance lead time; structured alarms codec & claim guard.
+        assertTrue(ExecutionPolicy.isAssistantComplaintOrNegation("你没有设置闹钟"))
+        assertFalse(ExecutionPolicy.todoAllowed("你没有设置闹钟"))
+        assertNull(ExecutionPolicy.extractDirectTodo("你没有设置闹钟"))
+        assertNull(ExecutionPolicy.extractDirectTodo("你怎么没帮我设闹钟"))
+        assertEquals("提前30分钟", ExecutionPolicy.reminderText("明天早上10点45体测你帮我安排一个闹钟，提前一些时间。"))
+
+        val alarmPlan = ChatPlanCodec.decode(
+            """{"reply":"正在为你设置闹钟。","tasks":[],"memory":[],"todos":[],"alarms":[{"hour":10,"minute":15,"label":"体测"}],"timers":[{"seconds":300,"label":"泡茶"}]}""",
+        )
+        assertEquals(1, alarmPlan.alarms.size)
+        assertEquals(10, alarmPlan.alarms.single().hour)
+        assertEquals(15, alarmPlan.alarms.single().minute)
+        assertEquals("体测", alarmPlan.alarms.single().label)
+        assertEquals(1, alarmPlan.timers.size)
+        assertEquals(300, alarmPlan.timers.single().seconds)
+
+        val disabledOutcome = SystemAlarmConnector.ExecutionOutcome(
+            handled = true,
+            succeeded = false,
+            isTimer = false,
+            receipt = "系统闹钟未设置（10:15 · 体测）：尚未开启「闹钟和计时器」连接，请点击下方按钮一键开启并写入系统时钟。",
+            needsEnableConnector = true,
+            action = ChatAlarmAction(hour = 10, minute = 15, label = "体测", isTimer = false, needsEnable = true),
+        )
+        val sanitizedReply = ExecutionPolicy.sanitizeAlarmClaim("已安排：明天（11/28 周六）10:15 的闹钟，比 10:45 的体测提前 30 分钟。", disabledOutcome)
+        assertFalse(sanitizedReply.contains("已安排"))
+        assertTrue(sanitizedReply.contains("尚未开启"))
+        assertTrue(sanitizedReply.contains("10:15"))
+
+        val chips = FollowUpSuggester.suggest("今晚这场：Codeforces Round 1138 (Div. 3)，北京时间 22:35 开赛。要我给你设个提醒吗？")
+        assertTrue(chips.any { it.contains("闹钟") })
     }
 }

@@ -575,6 +575,57 @@ internal class LocalViewModel @JvmOverloads constructor(app: Application, val ru
         connectorMessage = if (ok) "已在系统时钟打开「${rec.timeLabel} ${rec.label}」。" else "未检测到系统时钟应用。"
     }
 
+    fun executeChatAlarmAction(action: ChatAlarmAction) {
+        viewModelScope.launch {
+            val ok = withContext(Dispatchers.IO) {
+                if (action.needsEnable) {
+                    runtime.connectors.settings.setAlarmClock(true)
+                }
+                val launched = if (action.isTimer) {
+                    SystemAlarmConnector.launchTimer(getApplication(), action.seconds.coerceAtLeast(1), action.label, skipUi = false)
+                } else {
+                    SystemAlarmConnector.launchAlarm(getApplication(), action.hour, action.minute, action.label, skipUi = false)
+                }
+                if (launched) {
+                    val createdAt = java.time.LocalDateTime.now().format(java.time.format.DateTimeFormatter.ofPattern("MM-dd HH:mm"))
+                    if (action.isTimer) {
+                        val dur = SystemAlarmConnector.formatDuration(action.seconds.coerceAtLeast(1))
+                        runtime.connectors.settings.setLastAlarmAction("最近执行：开始 $dur 倒计时（${action.label}）")
+                        runtime.connectors.settings.addSavedAlarm(
+                            SavedAlarmRecord(
+                                id = "tmr_${java.util.UUID.randomUUID().toString().take(8)}",
+                                kind = "timer",
+                                timeLabel = dur,
+                                durationSeconds = action.seconds.coerceAtLeast(1),
+                                label = action.label,
+                                createdAt = createdAt,
+                            ),
+                        )
+                    } else {
+                        val timeStr = "%02d:%02d".format(action.hour, action.minute)
+                        runtime.connectors.settings.setLastAlarmAction("最近执行：设置系统闹钟 $timeStr（${action.label}）")
+                        runtime.connectors.settings.addSavedAlarm(
+                            SavedAlarmRecord(
+                                id = "alm_${java.util.UUID.randomUUID().toString().take(8)}",
+                                kind = "alarm",
+                                timeLabel = timeStr,
+                                hour = action.hour,
+                                minute = action.minute,
+                                label = action.label,
+                                createdAt = createdAt,
+                            ),
+                        )
+                    }
+                }
+                launched
+            }
+            refreshConnectors()
+            if (!ok) {
+                error = "未能唤起系统时钟（请确认手机已安装系统时钟 App 并允许跳转）。"
+            }
+        }
+    }
+
     fun setAlarmClockConnector(enabled: Boolean) {
         viewModelScope.launch {
             val snap = withContext(Dispatchers.IO) {
@@ -1479,6 +1530,7 @@ internal class LocalViewModel @JvmOverloads constructor(app: Application, val ru
             error = "填写 Word 状态需要单独选择一份 DOCX，再点击发送。"
             return
         }
+        error = null
         val quoted = replyQuote.trim()
         val combinedMessage = if (quoted.isNotBlank() && message.isNotBlank()) {
             "> 引用：${quoted.replace('\n', ' ').take(120)}\n\n$message"

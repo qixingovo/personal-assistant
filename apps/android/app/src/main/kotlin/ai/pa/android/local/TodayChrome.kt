@@ -39,11 +39,14 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -273,6 +276,8 @@ internal fun TodayDock(
     replyQuote: String = "",
     onClearReplyQuote: () -> Unit = {},
     onVoiceInput: (() -> Unit)? = null,
+    inputFocusRequester: FocusRequester? = null,
+    voiceListening: Boolean = false,
 ) {
     val imeOpen = WindowInsets.ime.getBottom(LocalDensity.current) > 0
     val compactTabs = imeOpen && showComposer
@@ -355,15 +360,23 @@ internal fun TodayDock(
                                 IconButton(
                                     onClick = onVoiceInput,
                                     enabled = actionsEnabled,
-                                    modifier = Modifier.size(36.dp).semantics { contentDescription = "语音转文字" },
+                                    modifier = Modifier
+                                        .size(36.dp)
+                                        .then(
+                                            if (voiceListening) {
+                                                Modifier.clip(CircleShape).background(TodayPalette.PrimaryContainer)
+                                            } else Modifier
+                                        )
+                                        .semantics { contentDescription = if (voiceListening) "停止语音输入" else "语音转文字" },
                                 ) {
-                                    Text("🎤", fontSize = 15.sp)
+                                    Text(if (voiceListening) "⏹" else "🎤", fontSize = 15.sp)
                                 }
                             }
                             BasicTextField(
                                 value = input,
                                 onValueChange = onInput,
                                 modifier = Modifier.weight(1f).heightIn(min = 40.dp)
+                                    .then(if (inputFocusRequester != null) Modifier.focusRequester(inputFocusRequester) else Modifier)
                                     .pointerInput(actionsEnabled) {
                                         if(actionsEnabled) {
                                             var distance = 0f
@@ -583,6 +596,7 @@ internal fun TodayMessage(
     onToggleGroup: ((String, Boolean) -> Unit)? = null,
     onPreviewHtml: ((String) -> Unit)? = null,
     onQuoteReply: ((String) -> Unit)? = null,
+    onTriggerAlarmAction: ((ChatAlarmAction) -> Unit)? = null,
 ) {
     val isUser = type == "user"
     val isProgress = type == "state" || type == "tool_start" || type == "tool_end"
@@ -596,7 +610,7 @@ internal fun TodayMessage(
         if (isProgress) {
             val info = notice ?: chatNotice(content, emptyList())
             Box(Modifier.fillMaxWidth(0.94f).widthIn(max = 560.dp)) {
-                AttachedOperationCard(notice = info, rawContent = content, onOpenTask = onOpenTask, onOpenSchedules = onOpenSchedules)
+                AttachedOperationCard(notice = info, rawContent = content, onOpenTask = onOpenTask, onOpenSchedules = onOpenSchedules, onTriggerAlarmAction = onTriggerAlarmAction)
             }
         } else {
             val isError = type == "error"
@@ -762,6 +776,29 @@ internal fun TodayMessage(
                             }
                         }
                         if (hasAttachments) {
+                            val alarmAction = attachedGroups.asSequence()
+                                .flatMap { it.operations.asSequence() }
+                                .mapNotNull { it.notice.alarmAction }
+                                .firstOrNull()
+                            if (alarmAction != null && onTriggerAlarmAction != null) {
+                                val actionLabel = when {
+                                    alarmAction.needsEnable && alarmAction.isTimer ->
+                                        "⏱ 开启并启动 ${SystemAlarmConnector.formatDuration(alarmAction.seconds)} 倒计时"
+                                    alarmAction.needsEnable ->
+                                        "⏰ 开启并设置 %02d:%02d 系统闹钟".format(alarmAction.hour, alarmAction.minute)
+                                    alarmAction.isTimer ->
+                                        "⏱ 打开系统计时器"
+                                    else ->
+                                        "⏰ 在系统时钟查看 %02d:%02d 闹钟".format(alarmAction.hour, alarmAction.minute)
+                                }
+                                FilledTonalButton(
+                                    onClick = { onTriggerAlarmAction(alarmAction) },
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                    modifier = Modifier.padding(top = 6.dp, bottom = 2.dp).defaultMinSize(minHeight = 34.dp),
+                                ) {
+                                    Text(actionLabel, style = MaterialTheme.typography.labelLarge)
+                                }
+                            }
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.End),
@@ -800,6 +837,7 @@ internal fun TodayMessage(
                                         rawContent = op.rawContent,
                                         onOpenTask = onOpenTask,
                                         onOpenSchedules = onOpenSchedules,
+                                        onTriggerAlarmAction = onTriggerAlarmAction,
                                     )
                                 }
                             }
@@ -900,6 +938,7 @@ private fun AttachedOperationCard(
     rawContent: String,
     onOpenTask: ((String) -> Unit)?,
     onOpenSchedules: (() -> Unit)? = null,
+    onTriggerAlarmAction: ((ChatAlarmAction) -> Unit)? = null,
 ) {
     when (notice.kind) {
         ChatNoticeKind.RESULT -> {
@@ -1109,6 +1148,23 @@ private fun AttachedOperationCard(
                     }
                     HorizontalDivider(color = TodayPalette.BorderSoft)
                     ReadableMarkdown(notice.detail.ifBlank { rawContent })
+                    notice.alarmAction?.let { act ->
+                        if (onTriggerAlarmAction != null) {
+                            val btnText = when {
+                                act.needsEnable && act.isTimer -> "⏱ 开启并启动 ${SystemAlarmConnector.formatDuration(act.seconds)} 倒计时"
+                                act.needsEnable -> "⏰ 开启并设置 %02d:%02d 系统闹钟".format(act.hour, act.minute)
+                                act.isTimer -> "⏱ 打开系统计时器"
+                                else -> "⏰ 在系统时钟查看 %02d:%02d 闹钟".format(act.hour, act.minute)
+                            }
+                            FilledTonalButton(
+                                onClick = { onTriggerAlarmAction(act) },
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                modifier = Modifier.defaultMinSize(minHeight = 34.dp),
+                            ) {
+                                Text(btnText, style = MaterialTheme.typography.labelLarge)
+                            }
+                        }
+                    }
                 }
             }
         }

@@ -1509,8 +1509,8 @@ internal class PhoneConnectorsManager(private val context: Context) {
         } else query
 
         val wantsOverview = !useAgentRoute && Regex("连接.*应用|连了什么|连接了什么|应用连接|有哪些连接|还有连接").containsMatchIn(query)
-        val wantsAlarm = cfg.alarmClockEnabled && if (useAgentRoute) "alarm" in route!!.connectors else wantsOverview
-        val wantsCal = cfg.calendarEnabled && if (useAgentRoute) "calendar" in route!!.connectors else (wantsOverview || Regex("日历|日程|课表|会议|安排|冲突|今天有什么|明天有什么|这周有什么").containsMatchIn(query))
+        val wantsAlarm = cfg.alarmClockEnabled && if (useAgentRoute) "alarm" in route!!.connectors else (wantsOverview || Regex("闹钟|倒计时|计时器|叫醒").containsMatchIn(query))
+        val wantsCal = cfg.calendarEnabled && if (useAgentRoute) "calendar" in route!!.connectors else (wantsOverview || Regex("日历|日程|课表|会议|安排|冲突|今天有什么|明天有什么|这周有什么|(?:今天|今晚|明天).*(?:闹钟|提醒|提前)").containsMatchIn(query))
         val wantsUsage = cfg.usageStatsEnabled && if (useAgentRoute) "usage" in route!!.connectors else (wantsOverview || Regex("应用使用|使用情况|使用记录|手机使用|使用时长|屏幕时间|玩了多久|用了哪些|应用统计|沉迷|复盘|今日总结|app.*使用|软件.*使用", RegexOption.IGNORE_CASE).containsMatchIn(query))
         val wantsContacts = cfg.contactsEnabled && if (useAgentRoute) "contacts" in route!!.connectors else (wantsOverview || Regex("通讯录|联系人|联系方式|电话号码|手机号|电话|号码|找.*联系|查.*电话|打给").containsMatchIn(query))
         val wantsFiles = cfg.filesEnabled && if (useAgentRoute) "files" in route!!.connectors else (wantsOverview || Regex("助理文件夹|电脑传.*文件|传过来.*文件|最近.*文件|文件.*内容|下载.*文件|手机文件|文件系统|本地文件|下载目录|文件夹|找.*文件|查.*文件|pdf|docx|文档|手机里.*(?:文件|文档|资料)", RegexOption.IGNORE_CASE).containsMatchIn(query))

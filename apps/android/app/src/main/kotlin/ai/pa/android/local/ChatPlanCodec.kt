@@ -8,6 +8,8 @@ internal object ChatPlanCodec {
     data class MemorySpec(val path: String, val content: String, val category: String = "")
     data class TodoSpec(val title: String, val due: String)
     data class ScheduleSpec(val title: String, val schedule: String, val prompt: String, val domain: String)
+    data class AlarmSpec(val hour: Int, val minute: Int, val label: String, val dayOffset: Int = 0)
+    data class TimerSpec(val seconds: Int, val label: String)
     data class Plan(
         val reply: String,
         val tasks: List<TaskSpec> = emptyList(),
@@ -17,6 +19,8 @@ internal object ChatPlanCodec {
         val schedules: List<ScheduleSpec> = emptyList(),
         val webSearch: String = "",
         val webFetch: String = "",
+        val alarms: List<AlarmSpec> = emptyList(),
+        val timers: List<TimerSpec> = emptyList(),
     )
 
     fun decode(raw: String): Plan {
@@ -32,7 +36,7 @@ internal object ChatPlanCodec {
             v == null || (v is JsonArray && v.isEmpty())
         }
         if ((webSearch.isNotEmpty() || webFetch.isNotEmpty()) &&
-            listOf("tasks", "memory", "todos", "schedules").all(emptyOrAbsent)
+            listOf("tasks", "memory", "todos", "schedules", "alarms", "timers").all(emptyOrAbsent)
         ) {
             return Plan(reply = root.text("reply"), webSearch = webSearch, webFetch = webFetch)
         }
@@ -41,6 +45,10 @@ internal object ChatPlanCodec {
         if (listOf("tasks", "memory", "todos").any { key -> (root[key] as JsonArray).any { it !is JsonObject } }) throw IllegalArgumentException("MODEL_FORMAT")
         val rawSchedules = root["schedules"]
         if (rawSchedules != null && (rawSchedules !is JsonArray || rawSchedules.any { it !is JsonObject })) throw IllegalArgumentException("MODEL_FORMAT")
+        val rawAlarms = root["alarms"]
+        if (rawAlarms != null && (rawAlarms !is JsonArray || rawAlarms.any { it !is JsonObject })) throw IllegalArgumentException("MODEL_FORMAT")
+        val rawTimers = root["timers"]
+        if (rawTimers != null && (rawTimers !is JsonArray || rawTimers.any { it !is JsonObject })) throw IllegalArgumentException("MODEL_FORMAT")
         val issues = mutableListOf<String>()
         if(root.objects("tasks").size > 3 || root.objects("memory").size > 3 || root.objects("todos").size > 5 || root.objects("schedules").size > 3) {
             issues += "超出本轮数量上限的操作未执行。"
@@ -71,7 +79,29 @@ internal object ChatPlanCodec {
             if (title.isEmpty() || schedule.isEmpty() || domain !in DOMAINS) { issues += "定时任务未创建：字段或领域不合法。"; null }
             else ScheduleSpec(title, schedule, prompt, domain)
         }
-        return Plan(reply, tasks, memories, todos, issues, schedules, webSearch, webFetch)
+        val alarms = root.objects("alarms").take(3).mapNotNull { item ->
+            val hour = item.intValue("hour")
+            val minute = item.intValue("minute") ?: 0
+            val label = item.text("label").trim().replace('\n', ' ').replace('\r', ' ').take(60).ifBlank { "个人助理闹钟" }
+            val dayOffset = (item.intValue("day_offset") ?: 0).coerceIn(0, 7)
+            if (hour == null || hour !in 0..23 || minute !in 0..59) {
+                issues += "系统闹钟参数不合法，未设置。"
+                null
+            } else {
+                AlarmSpec(hour = hour, minute = minute, label = label, dayOffset = dayOffset)
+            }
+        }
+        val timers = root.objects("timers").take(3).mapNotNull { item ->
+            val seconds = item.intValue("seconds")
+            val label = item.text("label").trim().replace('\n', ' ').replace('\r', ' ').take(60).ifBlank { "个人助理倒计时" }
+            if (seconds == null || seconds !in 1..86400) {
+                issues += "系统倒计时参数不合法，未启动。"
+                null
+            } else {
+                TimerSpec(seconds = seconds, label = label)
+            }
+        }
+        return Plan(reply, tasks, memories, todos, issues, schedules, webSearch, webFetch, alarms, timers)
     }
 
     fun validMemoryPath(path: String): Boolean = path == "profile.md" ||
@@ -80,5 +110,6 @@ internal object ChatPlanCodec {
     private val DOMAINS = setOf("learning", "life", "projects")
     private fun JsonObject.textOrNull(key: String): String? = (this[key] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
     private fun JsonObject.text(key: String): String = textOrNull(key) ?: ""
+    private fun JsonObject.intValue(key: String): Int? = (this[key] as? JsonPrimitive)?.contentOrNull?.trim()?.toIntOrNull()
     private fun JsonObject.objects(key: String): List<JsonObject> = (this[key] as? JsonArray)?.mapNotNull { it as? JsonObject } ?: emptyList()
 }
