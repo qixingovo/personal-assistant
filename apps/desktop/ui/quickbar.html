@@ -173,6 +173,8 @@
         <button class="chip" data-mode="pipeline" type="button">三阶段流水线</button>
         <button class="chip" data-mode="explore" type="button">只读探索</button>
         <button class="chip" data-mode="search" type="button">🔍 Firecrawl 秒查</button>
+        <button class="chip" data-mode="files" type="button">📁 查本地文件</button>
+        <button class="chip" id="btn-chip-clipboard" data-mode="clipboard" type="button">📋 读剪贴板</button>
       </div>
       <span class="hint">Enter 提交 · Esc 收起</span>
     </div>
@@ -194,17 +196,40 @@
       function setMode(next) {
         mode = next;
         chips.forEach((c) => c.classList.toggle('active', c.dataset.mode === next));
-        btnSubmit.textContent = next === 'search' ? '检索' : '执行';
+        btnSubmit.textContent = next === 'search' ? '检索' : (next === 'files' ? '查找' : '执行');
         if (next === 'search') {
           statusLine.className = '';
           statusLine.textContent = '使用本机 Firecrawl 配置实时检索公开网页';
+        } else if (next === 'files') {
+          statusLine.className = '';
+          statusLine.textContent = '在桌面「🔌 个人连接器」白名单目录中检索文件名';
         } else {
           statusLine.className = '';
           statusLine.textContent = '按下 Enter 直接在桌面工作台创建并运行任务';
         }
       }
 
-      chips.forEach((c) => c.addEventListener('click', () => {
+      chips.forEach((c) => c.addEventListener('click', async () => {
+        if (c.dataset.mode === 'clipboard') {
+          statusLine.className = '';
+          statusLine.textContent = '正在读取电脑剪贴板…';
+          try {
+            const res = await invoke('quickbar_connector_invoke', { action: 'clipboard.read', args: {} });
+            if (res && res.ok && res.data && res.data.text) {
+              const txt = String(res.data.text);
+              input.value = `请帮我分析或处理以下剪贴板内容：\n${txt.slice(0, 1200)}`;
+              statusLine.textContent = `已读入剪贴板（${txt.length} 字符），按 Enter 派发分析`;
+            } else {
+              statusLine.className = 'err';
+              statusLine.textContent = (res && (res.error || res.summary)) || '剪贴板为空或未获授权';
+            }
+          } catch (err) {
+            statusLine.className = 'err';
+            statusLine.textContent = String(err || '读取剪贴板失败');
+          }
+          input.focus();
+          return;
+        }
         setMode(c.dataset.mode);
         input.focus();
       }));
@@ -213,6 +238,8 @@
         const val = input.value.trimStart();
         if (/^\/(?:s|search)\s+/i.test(val) && mode !== 'search') {
           setMode('search');
+        } else if (/^\/(?:f|find)\s+/i.test(val) && mode !== 'files') {
+          setMode('files');
         }
       });
 
@@ -266,12 +293,58 @@
 
         const isSlashSearch = /^\/(?:s|search)\s+(.+)$/i.exec(raw);
         const searchQuery = isSlashSearch ? isSlashSearch[1].trim() : (mode === 'search' ? raw : '');
+        const isSlashFind = /^\/(?:f|find)\s+(.+)$/i.exec(raw);
+        const fileQuery = !searchQuery ? (isSlashFind ? isSlashFind[1].trim() : (mode === 'files' ? raw : '')) : '';
 
         btnSubmit.disabled = true;
         statusLine.className = '';
 
         try {
-          if (searchQuery) {
+          if (fileQuery) {
+            statusLine.textContent = `正在授权目录中查找「${fileQuery}」…`;
+            const res = await invoke('quickbar_connector_invoke', { action: 'files.find', args: { query: fileQuery, limit: 10 } });
+            resultsBox.innerHTML = '';
+            if (!res || !res.ok) {
+              resultsBox.hidden = true;
+              statusLine.className = 'err';
+              statusLine.textContent = (res && res.error) || '文件查找失败';
+              await invoke('quickbar_set_height', { height: 152 });
+              return;
+            }
+            const items = Array.isArray(res.data && res.data.items) ? res.data.items : [];
+            if (!items.length) {
+              resultsBox.hidden = true;
+              statusLine.textContent = '授权目录中未找到匹配文件';
+              await invoke('quickbar_set_height', { height: 152 });
+              return;
+            }
+            items.forEach((f) => {
+              const row = document.createElement('div');
+              row.className = 'res-item';
+              const main = document.createElement('div');
+              main.className = 'res-main';
+              const t = document.createElement('div');
+              t.className = 'res-title';
+              t.textContent = f.name || f.path;
+              const u = document.createElement('div');
+              u.className = 'res-url';
+              u.textContent = f.path || '';
+              main.append(t, u);
+              const act = document.createElement('button');
+              act.type = 'button';
+              act.className = 'btn-mini';
+              act.textContent = '转成任务';
+              act.addEventListener('click', async (e) => {
+                e.stopPropagation();
+                await createTaskFromPrompt(`请查看并处理本机文件：${f.path}`, `处理文件：${f.name || f.path}`);
+              });
+              row.append(main, act);
+              resultsBox.appendChild(row);
+            });
+            resultsBox.hidden = false;
+            statusLine.textContent = `命中 ${items.length} 个本地文件`;
+            await invoke('quickbar_set_height', { height: 420 });
+          } else if (searchQuery) {
             statusLine.textContent = `正在用 Firecrawl 检索「${searchQuery}」…`;
             const res = await invoke('quickbar_web_search', { query: searchQuery });
             const items = Array.isArray(res && res.results) ? res.results : [];

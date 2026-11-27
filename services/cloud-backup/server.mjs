@@ -280,9 +280,81 @@ function userWorkbenchDir(userId) {
   const wb = path.join(root, 'workbench');
   const tasks = path.join(wb, 'tasks');
   const files = path.join(wb, 'files');
+  const rpc = path.join(wb, 'rpc');
   fs.mkdirSync(tasks, { recursive: true, mode: 0o700 });
   fs.mkdirSync(files, { recursive: true, mode: 0o700 });
-  return { wb, tasks, files, filesIndex: path.join(files, 'index.json'), deviceFile: path.join(wb, 'device.json') };
+  fs.mkdirSync(rpc, { recursive: true, mode: 0o700 });
+  return { wb, tasks, files, rpc, filesIndex: path.join(files, 'index.json'), deviceFile: path.join(wb, 'device.json') };
+}
+
+const RPC_ID_RE = /^rpc_[a-f0-9]{16}$/;
+const rpcWaiters = new Map();
+
+function notifyRpcWaiters(callId, callObj) {
+  const set = rpcWaiters.get(callId);
+  if (!set || set.size === 0) return;
+  for (const fn of Array.from(set)) {
+    try {
+      fn(callObj);
+    } catch {}
+  }
+}
+
+function waitForRpcUpdate(userId, callId, waitMs, predicate) {
+  if (!waitMs || waitMs <= 0) {
+    return Promise.resolve(loadRpcCall(userId, callId));
+  }
+  return new Promise((resolve) => {
+    let settled = false;
+    let timer = null;
+    const finish = (obj) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      const set = rpcWaiters.get(callId);
+      if (set) {
+        set.delete(onUpdate);
+        if (set.size === 0) rpcWaiters.delete(callId);
+      }
+      resolve(obj);
+    };
+    const onUpdate = (obj) => {
+      if (!predicate || predicate(obj)) {
+        finish(obj);
+      }
+    };
+    let set = rpcWaiters.get(callId);
+    if (!set) {
+      set = new Set();
+      rpcWaiters.set(callId, set);
+    }
+    set.add(onUpdate);
+    timer = setTimeout(() => {
+      finish(loadRpcCall(userId, callId));
+    }, Math.min(20_000, Math.max(200, waitMs)));
+  });
+}
+
+function listRpcCalls(userId) {
+  const { rpc } = userWorkbenchDir(userId);
+  const out = [];
+  for (const name of fs.readdirSync(rpc)) {
+    if (!name.endsWith('.json')) continue;
+    const item = readJsonOrDefault(path.join(rpc, name), null);
+    if (item && typeof item === 'object' && item.id) out.push(item);
+  }
+  return out.sort((a, b) => String(a.createdAt || '').localeCompare(String(b.createdAt || '')));
+}
+
+function loadRpcCall(userId, callId) {
+  if (!RPC_ID_RE.test(callId)) return null;
+  const { rpc } = userWorkbenchDir(userId);
+  return readJsonOrDefault(path.join(rpc, `${callId}.json`), null);
+}
+
+function saveRpcCallAtomic(userId, call) {
+  const { rpc } = userWorkbenchDir(userId);
+  writeJsonAtomic(path.join(rpc, `${call.id}.json`), call);
 }
 
 function loadWorkbenchFilesIndex(userId) {
@@ -317,6 +389,7 @@ function loadWorkbenchDevice(userId) {
     codingRunner: String(data.codingRunner || 'dsh'),
     workspace: String(data.workspace || ''),
     lastSeenAt: String(data.lastSeenAt || ''),
+    connectors: data.connectors && typeof data.connectors === 'object' ? data.connectors : null,
     online: Number.isFinite(ageMs) && ageMs >= 0 && ageMs <= 45_000,
   };
 }
@@ -681,7 +754,7 @@ const server = http.createServer(async (req, res) => {
     if (method === 'POST' && pathname === '/v1/workbench/heartbeat') {
       let body;
       try {
-        body = await readJsonBody(req, 8 * 1024);
+        body = await readJsonBody(req, 16 * 1024);
       } catch {
         return sendJson(res, 400, { error: 'INVALID_JSON', message: '请求体格式错误' });
       }
@@ -691,6 +764,7 @@ const server = http.createServer(async (req, res) => {
           host: sanitizeHeader(body.host || 'Windows-PC', 80),
           codingRunner: sanitizeHeader(body.coding_runner || body.codingRunner || 'dsh', 32),
           workspace: sanitizeHeader(body.workspace || '', 240),
+          connectors: body.connectors && typeof body.connectors === 'object' ? body.connectors : null,
           lastSeenAt: new Date().toISOString(),
         };
         writeJsonAtomic(deviceFile, rec);
@@ -709,6 +783,7 @@ const server = http.createServer(async (req, res) => {
         coding_runner: device ? device.codingRunner : '',
         workspace: device ? device.workspace : '',
         last_seen_at: device ? device.lastSeenAt : '',
+        connectors: device ? device.connectors : null,
       });
     }
 
@@ -801,14 +876,180 @@ const server = http.createServer(async (req, res) => {
           next.updatedAt = nowIso;
           saveWorkbenchTaskAtomic(principal.userId, next);
         }
-        return { task: next, cancellingIds, activeControls };
+
+        const allRpcs = listRpcCalls(principal.userId);
+        const connectorCalls = [];
+        const connectorApprovals = [];
+        for (const call of allRpcs) {
+          if (call.status === 'queued') {
+            call.status = 'running';
+            call.updatedAt = nowIso;
+            saveRpcCallAtomic(principal.userId, call);
+            connectorCalls.push({
+              id: call.id,
+              action: call.action,
+              args: call.args || {},
+              source: call.source || 'relay_5g',
+            });
+          } else if (
+            call.status === 'waiting_approval' &&
+            call.approval &&
+            (call.approval.status === 'approved' || call.approval.status === 'denied') &&
+            !call.approval.deliveredAt
+          ) {
+            call.approval.deliveredAt = nowIso;
+            saveRpcCallAtomic(principal.userId, call);
+            connectorApprovals.push({
+              call_id: call.id,
+              token_id: call.approval.tokenId,
+              status: call.approval.status,
+            });
+          }
+        }
+        return { task: next, cancellingIds, activeControls, connectorCalls, connectorApprovals };
       });
       return sendJson(res, 200, {
         ok: true,
         task: claimed.task,
         cancelling_ids: claimed.cancellingIds,
         active_controls: claimed.activeControls,
+        connector_calls: claimed.connectorCalls,
+        connector_approvals: claimed.connectorApprovals,
       });
+    }
+
+    // --- Controlled Desktop Connectors 5G RPC ---
+    if (method === 'POST' && pathname === '/v1/workbench/connectors/invoke') {
+      let body;
+      try {
+        body = await readJsonBody(req, 32 * 1024);
+      } catch {
+        return sendJson(res, 400, { error: 'INVALID_JSON', message: '请求体格式错误' });
+      }
+      const action = sanitizeHeader(body.action || '', 64);
+      if (!action) return sendJson(res, 400, { error: 'INVALID_ACTION', message: '缺少连接器动作名' });
+      const args = body.args && typeof body.args === 'object' ? body.args : {};
+      const waitMs = Math.max(0, Math.min(20_000, parseNonNegInt(body.waitMs ?? 15000)));
+      const device = await withLock(async () => loadWorkbenchDevice(principal.userId));
+      if (!device || !device.online) {
+        return sendJson(res, 200, {
+          ok: true,
+          call: {
+            id: '',
+            action,
+            status: 'offline',
+            ok: false,
+            error: '电脑端当前离线，请确认个人助理桌面端在线',
+          },
+        });
+      }
+      const call = await withLock(async () => {
+        const all = listRpcCalls(principal.userId);
+        if (all.length >= 30) {
+          const { rpc } = userWorkbenchDir(principal.userId);
+          for (const old of all.slice(0, all.length - 29)) {
+            if (!['queued', 'running', 'waiting_approval'].includes(old.status)) {
+              try { fs.unlinkSync(path.join(rpc, `${old.id}.json`)); } catch {}
+            }
+          }
+        }
+        const nowIso = new Date().toISOString();
+        const created = {
+          id: `rpc_${crypto.randomBytes(8).toString('hex')}`,
+          action,
+          args,
+          source: sanitizeHeader(body.source || 'android', 32) || 'android',
+          status: 'queued',
+          ok: false,
+          summary: '',
+          data: null,
+          approval: null,
+          error: '',
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        };
+        saveRpcCallAtomic(principal.userId, created);
+        return created;
+      });
+      const terminalSet = new Set(['completed', 'failed', 'denied', 'disabled', 'blocked', 'timeout', 'waiting_approval']);
+      let current = call;
+      if (waitMs > 0) {
+        current = await waitForRpcUpdate(principal.userId, call.id, waitMs, (c) => c && terminalSet.has(c.status)) || call;
+      }
+      return sendJson(res, 200, { ok: true, call: current });
+    }
+
+    const rpcMatch = pathname.match(/^\/v1\/workbench\/connectors\/calls\/(rpc_[a-f0-9]{16})(?:\/(approve|complete))?$/);
+    if (rpcMatch) {
+      const callId = rpcMatch[1];
+      const subAction = rpcMatch[2] || '';
+      if (method === 'GET' && !subAction) {
+        const waitMs = Math.max(0, Math.min(20_000, parseNonNegInt(url.searchParams.get('waitMs') || 0)));
+        const afterApproval = url.searchParams.get('afterApproval') === '1';
+        let current = await withLock(async () => loadRpcCall(principal.userId, callId));
+        if (!current) return sendJson(res, 404, { error: 'NOT_FOUND', message: '未找到连接器调用记录' });
+        const terminalSet = afterApproval
+          ? new Set(['completed', 'failed', 'denied', 'disabled', 'blocked', 'timeout'])
+          : new Set(['completed', 'failed', 'denied', 'disabled', 'blocked', 'timeout', 'waiting_approval']);
+        if (waitMs > 0 && !terminalSet.has(current.status)) {
+          current = await waitForRpcUpdate(principal.userId, callId, waitMs, (c) => c && terminalSet.has(c.status)) || current;
+        }
+        return sendJson(res, 200, { ok: true, call: current });
+      }
+      if (method === 'POST' && subAction === 'approve') {
+        let body;
+        try {
+          body = await readJsonBody(req, 8 * 1024);
+        } catch {
+          return sendJson(res, 400, { error: 'INVALID_JSON', message: '请求体格式错误' });
+        }
+        const decision = String(body.decision || '').trim().toLowerCase();
+        if (!['approve', 'deny'].includes(decision)) {
+          return sendJson(res, 400, { error: 'INVALID_DECISION', message: '审批决策必须为 approve 或 deny' });
+        }
+        const updated = await withLock(async () => {
+          const cur = loadRpcCall(principal.userId, callId);
+          if (!cur) return null;
+          if (!cur.approval) cur.approval = { tokenId: sanitizeHeader(body.tokenId || '', 48) };
+          cur.approval.status = decision === 'approve' ? 'approved' : 'denied';
+          cur.approval.resolvedAt = new Date().toISOString();
+          delete cur.approval.deliveredAt;
+          cur.updatedAt = cur.approval.resolvedAt;
+          saveRpcCallAtomic(principal.userId, cur);
+          return cur;
+        });
+        if (!updated) return sendJson(res, 404, { error: 'NOT_FOUND', message: '未找到连接器调用记录' });
+        notifyRpcWaiters(callId, updated);
+        return sendJson(res, 200, { ok: true, call: updated });
+      }
+      if (method === 'POST' && subAction === 'complete') {
+        let body;
+        try {
+          body = await readJsonBody(req, 2 * 1024 * 1024);
+        } catch {
+          return sendJson(res, 400, { error: 'INVALID_JSON', message: '请求体格式错误或超过 2 MB' });
+        }
+        const updated = await withLock(async () => {
+          const cur = loadRpcCall(principal.userId, callId);
+          if (!cur) return null;
+          const allowed = new Set(['completed', 'failed', 'denied', 'disabled', 'blocked', 'timeout', 'waiting_approval']);
+          const nextSt = allowed.has(String(body.status || '')) ? String(body.status) : 'failed';
+          cur.status = nextSt;
+          cur.ok = Boolean(body.ok);
+          cur.summary = String(body.summary || '').slice(0, 1000);
+          cur.error = String(body.error || '').slice(0, 500);
+          if (body.data !== undefined) cur.data = body.data;
+          if (body.approval && typeof body.approval === 'object') {
+            cur.approval = { ...body.approval, status: 'pending' };
+          }
+          cur.updatedAt = new Date().toISOString();
+          saveRpcCallAtomic(principal.userId, cur);
+          return cur;
+        });
+        if (!updated) return sendJson(res, 404, { error: 'NOT_FOUND', message: '未找到连接器调用记录' });
+        notifyRpcWaiters(callId, updated);
+        return sendJson(res, 200, { ok: true, call: updated });
+      }
     }
 
     const wbApprovalMatch = pathname.match(/^\/v1\/workbench\/tasks\/([a-zA-Z0-9_-]{4,80})\/approvals\/([a-zA-Z0-9_-]{4,80})$/);

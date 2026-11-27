@@ -1249,6 +1249,241 @@
     } catch (e) { toast(e.message || '生成配对码失败'); }
   });
 
+  // --- Controlled Desktop Personal Connectors ---
+  const connectorLabels = {
+    files: '白名单目录检索与读取 (files.*)',
+    clipboard_read: '读取电脑剪贴板 (clipboard.read)',
+    clipboard_write: '写入电脑剪贴板 (clipboard.write)',
+    screen: '活动窗口与截屏 (screen.*)',
+    system: '电量、内存与磁盘状态 (system.info)',
+  };
+  let connectorDraftRoots = [];
+
+  function renderConnectorsModal(cfg) {
+    if (!cfg) return;
+    const pol = cfg.policies || {};
+    const enabledCount = Object.values(pol).filter((v) => v !== 'off').length;
+    const badge = $('connectors-badge');
+    if (badge) {
+      const pendingCnt = Array.isArray(cfg.pending_approvals) ? cfg.pending_approvals.length : 0;
+      badge.textContent = pendingCnt > 0 ? `待审批 ${pendingCnt}` : `${enabledCount}/5 已开`;
+      badge.className = pendingCnt > 0 ? 'weixin-badge warn' : (enabledCount > 0 ? 'weixin-badge' : 'weixin-badge offline');
+    }
+
+    const pWrap = $('connectors-pending-wrap');
+    const pending = Array.isArray(cfg.pending_approvals) ? cfg.pending_approvals : [];
+    if (pWrap) {
+      pWrap.innerHTML = '';
+      pWrap.hidden = !pending.length;
+      pending.forEach((ap) => {
+        const card = document.createElement('div');
+        card.className = 'approval-card';
+        const title = document.createElement('div');
+        title.className = 'approval-title';
+        title.textContent = `连接器待审批：${ap.tool}（${ap.reason || ''}）`;
+        const ops = document.createElement('div');
+        ops.className = 'approval-actions';
+        const okBtn = document.createElement('button');
+        okBtn.type = 'button';
+        okBtn.className = 'btn primary sm';
+        okBtn.textContent = '✓ 允许这一次';
+        okBtn.addEventListener('click', async () => {
+          try {
+            await api(`/api/connectors/approvals/${encodeURIComponent(ap.token_id)}`, { method: 'POST', body: { decision: 'approve' } });
+            toast('已批准连接器调用');
+            await loadConnectors();
+          } catch (e) { toast(e.message || '审批失败'); }
+        });
+        const noBtn = document.createElement('button');
+        noBtn.type = 'button';
+        noBtn.className = 'btn danger sm';
+        noBtn.textContent = '✕ 拒绝';
+        noBtn.addEventListener('click', async () => {
+          try {
+            await api(`/api/connectors/approvals/${encodeURIComponent(ap.token_id)}`, { method: 'POST', body: { decision: 'deny' } });
+            toast('已拒绝连接器调用');
+            await loadConnectors();
+          } catch (e) { toast(e.message || '操作失败'); }
+        });
+        ops.append(okBtn, noBtn);
+        card.append(title, ops);
+        pWrap.appendChild(card);
+      });
+    }
+
+    const pRows = $('connectors-policy-rows');
+    if (pRows) {
+      pRows.innerHTML = '';
+      Object.entries(connectorLabels).forEach(([key, label]) => {
+        const row = document.createElement('div');
+        row.className = 'policy-row';
+        const span = document.createElement('span');
+        span.textContent = label;
+        const sel = document.createElement('select');
+        sel.dataset.connPolicyKey = key;
+        [['allow', '允许'], ['approve', '每次确认'], ['off', '关闭']].forEach(([val, txt]) => {
+          const opt = document.createElement('option');
+          opt.value = val;
+          opt.textContent = txt;
+          sel.appendChild(opt);
+        });
+        sel.value = pol[key] || 'approve';
+        row.append(span, sel);
+        pRows.appendChild(row);
+      });
+    }
+
+    connectorDraftRoots = Array.isArray(cfg.allowed_roots) ? [...cfg.allowed_roots] : [];
+    const presets = Array.isArray(cfg.presets) ? cfg.presets : [];
+    const presetMap = new Map(presets.map((p) => [p.path.toLowerCase(), p]));
+
+    const renderRoots = () => {
+      const pBox = $('connectors-presets');
+      const cBox = $('connectors-custom-roots');
+      const activeLower = new Set(connectorDraftRoots.map((r) => r.toLowerCase()));
+      if (pBox) {
+        pBox.innerHTML = '';
+        presets.forEach((p) => {
+          const chip = document.createElement('button');
+          chip.type = 'button';
+          const isOn = activeLower.has(p.path.toLowerCase());
+          chip.className = `conn-preset-chip ${isOn ? 'active' : ''}`;
+          chip.disabled = !p.exists;
+          chip.title = p.path;
+          chip.textContent = `${isOn ? '✓ ' : '+ '}${p.label}`;
+          chip.addEventListener('click', () => {
+            const lower = p.path.toLowerCase();
+            if (activeLower.has(lower)) {
+              connectorDraftRoots = connectorDraftRoots.filter((r) => r.toLowerCase() !== lower);
+            } else {
+              connectorDraftRoots.push(p.path);
+            }
+            renderRoots();
+          });
+          pBox.appendChild(chip);
+        });
+      }
+      if (cBox) {
+        cBox.innerHTML = '';
+        connectorDraftRoots.forEach((rootPath) => {
+          if (presetMap.has(rootPath.toLowerCase())) return;
+          const tag = document.createElement('span');
+          tag.className = 'conn-root-tag';
+          const txt = document.createElement('span');
+          txt.textContent = rootPath;
+          const rm = document.createElement('button');
+          rm.type = 'button';
+          rm.textContent = '×';
+          rm.title = '移除目录';
+          rm.addEventListener('click', () => {
+            connectorDraftRoots = connectorDraftRoots.filter((r) => r !== rootPath);
+            renderRoots();
+          });
+          tag.append(txt, rm);
+          cBox.appendChild(tag);
+        });
+      }
+    };
+    renderRoots();
+
+    const aList = $('connectors-audit-list');
+    if (aList) {
+      aList.innerHTML = '';
+      const audits = Array.isArray(cfg.audit) ? cfg.audit : [];
+      if (!audits.length) {
+        aList.innerHTML = '<div class="empty-inline">暂无调用审计记录</div>';
+      } else {
+        audits.slice(0, 20).forEach((entry) => {
+          const row = document.createElement('div');
+          row.className = 'phone-file-row';
+          const info = document.createElement('div');
+          info.className = 'phone-file-info';
+          const t = document.createElement('div');
+          t.className = 'phone-file-name';
+          t.textContent = `[${entry.status || ''}] ${entry.action || ''} (${entry.source || ''}) · ${shortTime(entry.at)}`;
+          const m = document.createElement('div');
+          m.className = 'phone-file-meta';
+          m.textContent = entry.summary || '';
+          info.append(t, m);
+          row.appendChild(info);
+          aList.appendChild(row);
+        });
+      }
+    }
+  }
+
+  async function loadConnectors() {
+    try {
+      const cfg = await api('/api/connectors');
+      renderConnectorsModal(cfg);
+      return cfg;
+    } catch {
+      return null;
+    }
+  }
+
+  $('btn-connectors').addEventListener('click', async () => {
+    $('connectors-test-out').hidden = true;
+    $('connectors-dialog').showModal();
+    await loadConnectors();
+  });
+
+  $('btn-add-connector-root').addEventListener('click', async () => {
+    const val = $('connector-custom-root').value.trim();
+    if (!val) return;
+    const nextRoots = [...connectorDraftRoots, val];
+    try {
+      const cfg = await api('/api/connectors/config', { method: 'POST', body: { allowed_roots: nextRoots } });
+      $('connector-custom-root').value = '';
+      renderConnectorsModal(cfg);
+      toast('已添加白名单目录');
+    } catch (e) { toast(e.message || '添加目录失败'); }
+  });
+
+  $('btn-save-connectors').addEventListener('click', async () => {
+    const policies = {};
+    $('connectors-policy-rows').querySelectorAll('select[data-conn-policy-key]').forEach((sel) => {
+      policies[sel.dataset.connPolicyKey] = sel.value;
+    });
+    try {
+      const cfg = await api('/api/connectors/config', {
+        method: 'POST',
+        body: { policies, allowed_roots: connectorDraftRoots },
+      });
+      renderConnectorsModal(cfg);
+      toast('个人连接器权限与目录已保存');
+      $('connectors-dialog').close();
+    } catch (e) { toast(e.message || '保存失败'); }
+  });
+
+  document.querySelectorAll('.conn-test-btn').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const act = btn.dataset.action;
+      const outEl = $('connectors-test-out');
+      outEl.hidden = false;
+      outEl.textContent = `正在执行 ${act}…`;
+      try {
+        const res = await api('/api/connectors/invoke', {
+          method: 'POST',
+          body: { action: act, args: {}, source: 'desktop_self_test' },
+        });
+        outEl.textContent = JSON.stringify(res, null, 2);
+        await loadConnectors();
+      } catch (e) {
+        outEl.textContent = String(e.message || e);
+      }
+    });
+  });
+
+  $('btn-clear-connector-audit').addEventListener('click', async () => {
+    try {
+      const r = await fetch('/api/connectors/audit', { method: 'DELETE' });
+      if (!r.ok) throw new Error('清空失败');
+      await loadConnectors();
+      toast('已清空连接器审计日志');
+    } catch (e) { toast(e.message || '清空失败'); }
+  });
+
   window.__paSelectTask = (taskId) => {
     if (!taskId) return;
     switchView('tasks');
@@ -1261,6 +1496,8 @@
   loadWeixinStatus();
   loadToolsPolicies();
   loadConnectivity();
+  loadConnectors();
   setInterval(loadTasks, 4000);
   setInterval(loadConnectivity, 10000);
+  setInterval(loadConnectors, 8000);
 })();

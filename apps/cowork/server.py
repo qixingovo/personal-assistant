@@ -45,6 +45,11 @@ try:
 except ImportError:
     from apps.cowork.mobile_gateway import LanGatewayManager
 
+try:
+    from connectors import DesktopConnectorManager
+except ImportError:
+    from apps.cowork.connectors import DesktopConnectorManager
+
 DEFAULT_TOOL_POLICIES: dict[str, str] = {
     'run_command': 'auto',
     'write_file': 'auto',
@@ -1046,6 +1051,18 @@ class WebSearchBody(BaseModel):
     limit: int = Field(default=5, ge=1, le=8)
 
 
+class ConnectorConfigUpdate(BaseModel):
+    policies: dict[str, str] | None = None
+    allowed_roots: list[str] | None = None
+
+
+class ConnectorInvokeBody(BaseModel):
+    action: str = Field(min_length=1, max_length=64)
+    args: dict = Field(default_factory=dict)
+    source: str = Field(default='desktop', max_length=32)
+    non_blocking: bool = False
+
+
 _SINGLE_INSTANCE_LOCK_FH = None
 
 
@@ -1068,18 +1085,60 @@ def _acquire_single_instance_lock(data_dir: Path) -> bool:
     return True
 
 
+def _upload_bytes_to_phone(service, name: str, raw: bytes, mime: str = 'application/octet-stream', note: str = ''):
+    import socket
+    from urllib.parse import quote
+    from relay_worker import load_session
+    sess = load_session(service.data / 'account-session.json')
+    if not sess:
+        raise HTTPException(400, '尚未登录云账号，无法传送文件到手机')
+    clean_name = Path(name.replace('\\', '/')).name.strip() or 'file.bin'
+    clean_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', clean_name)[:120]
+    if not raw:
+        raise HTTPException(400, '文件内容为空')
+    if len(raw) > 15 * 1024 * 1024:
+        raise HTTPException(413, '单个文件不能超过 15 MB')
+    outbox = service.data / 'assistant-outbox'
+    outbox.mkdir(parents=True, exist_ok=True)
+    try:
+        (outbox / clean_name).write_bytes(raw)
+    except OSError:
+        pass
+    url = sess['endpoint'].rstrip('/') + '/workbench/files'
+    resp = requests.post(
+        url,
+        data=raw,
+        headers={
+            'Authorization': f"Bearer {sess['token']}",
+            'Content-Type': mime or 'application/octet-stream',
+            'X-File-Name': quote(clean_name, safe=''),
+            'X-File-Mime': mime or 'application/octet-stream',
+            'X-Source-Host': socket.gethostname(),
+            'X-File-Note': quote(note[:120], safe=''),
+        },
+        timeout=60,
+    )
+    data = resp.json() if resp.content else {}
+    if not resp.ok or not data.get('ok'):
+        raise HTTPException(resp.status_code if resp.status_code >= 400 else 502, data.get('message') or '上传文件到手机失败')
+    return data
+
+
 def make_app(service=None, lan=False, token=None, enable_embedded_services=None):
     @asynccontextmanager
     async def lifespan(app):
         app.state.service = service or Workbench()
         app.state.service.start()
+        app.state.connectors = getattr(app.state.service, 'connectors', None) or DesktopConnectorManager(app.state.service.data, workspace=WORKSPACE)
+        app.state.service.connectors = app.state.connectors
+        app.state.connectors.set_upload_callback(lambda name, raw, mime, note: _upload_bytes_to_phone(app.state.service, name, raw, mime, note))
         embed = (
             bool(enable_embedded_services)
             if enable_embedded_services is not None
             else (os.environ.get('COWORK_EMBEDDED_SERVICES') == '1')
         )
         app.state.embedded_services = bool(embed and not lan)
-        app.state.relay = RelayManager(app.state.service)
+        app.state.relay = RelayManager(app.state.service, connectors=app.state.connectors)
         app.state.lan_gateway = LanGatewayManager(app.state.service.data)
         if app.state.embedded_services:
             app.state.relay.start()
@@ -1089,6 +1148,7 @@ def make_app(service=None, lan=False, token=None, enable_embedded_services=None)
         finally:
             app.state.lan_gateway.stop()
             app.state.relay.stop()
+            app.state.connectors.stop()
             app.state.service.stop()
 
     app = FastAPI(lifespan=lifespan)
@@ -1350,6 +1410,7 @@ def make_app(service=None, lan=False, token=None, enable_embedded_services=None)
                             'args_summary': item['args_summary'],
                             'reason': item['reason'],
                         })
+        pending_approvals.extend(request.app.state.connectors.pending_approvals())
         relay_st = request.app.state.relay.status_view()
         lan_st = request.app.state.lan_gateway.status_view()
         return {
@@ -1365,10 +1426,61 @@ def make_app(service=None, lan=False, token=None, enable_embedded_services=None)
                 'enabled': lan_st['enabled'],
                 'port': lan_st['port'],
             },
+            'connectors': request.app.state.connectors.status_summary(),
             'ongoing_tasks': ongoing,
             'recent_finished': recent_finished,
             'pending_approvals': pending_approvals,
         }
+
+    @app.get('/api/connectors')
+    def connectors_get(request: Request):
+        if lan:
+            raise HTTPException(403, '仅限本机桌面端访问连接器配置与审计')
+        return request.app.state.connectors.get_config()
+
+    @app.get('/api/connectors/status')
+    def connectors_status(request: Request):
+        return request.app.state.connectors.status_summary()
+
+    @app.post('/api/connectors/config')
+    def connectors_set(body: ConnectorConfigUpdate, request: Request):
+        if lan:
+            raise HTTPException(403, '仅限本机桌面端修改连接器权限')
+        try:
+            return request.app.state.connectors.update_config(
+                policies=body.policies,
+                allowed_roots=body.allowed_roots,
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+
+    @app.post('/api/connectors/invoke')
+    async def connectors_invoke(body: ConnectorInvokeBody, request: Request):
+        from starlette.concurrency import run_in_threadpool
+        src = 'lan' if lan else (body.source or 'desktop')
+        return await run_in_threadpool(
+            request.app.state.connectors.invoke,
+            body.action,
+            body.args,
+            source=src,
+            non_blocking=body.non_blocking,
+        )
+
+    @app.post('/api/connectors/approvals/{token_id}')
+    def connectors_approval_resolve(token_id: str, body: ApprovalDecision, request: Request):
+        try:
+            return request.app.state.connectors.resolve_approval(token_id, body.decision)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+        except KeyError as exc:
+            raise HTTPException(404, str(exc))
+
+    @app.delete('/api/connectors/audit')
+    def connectors_audit_clear(request: Request):
+        if lan:
+            raise HTTPException(403, '仅限本机桌面端清理审计日志')
+        request.app.state.connectors.clear_audit()
+        return {'ok': True}
 
     @app.post('/api/web/search')
     def web_search(body: WebSearchBody, request: Request):
@@ -1482,6 +1594,13 @@ def make_app(service=None, lan=False, token=None, enable_embedded_services=None)
 
     @app.post('/api/tasks/{task_id}/approvals/{token_id}')
     def approvals_resolve(task_id: str, token_id: str, body: ApprovalDecision, request: Request):
+        if task_id == '__connectors__':
+            try:
+                return request.app.state.connectors.resolve_approval(token_id, body.decision)
+            except ValueError as exc:
+                raise HTTPException(400, str(exc))
+            except KeyError as exc:
+                raise HTTPException(404, str(exc))
         return svc(request).resolve_approval(task_id, token_id, body.decision)
 
     @app.post('/api/tasks/{task_id}/cancel')
@@ -1515,44 +1634,6 @@ def make_app(service=None, lan=False, token=None, enable_embedded_services=None)
     def library_save(body: SaveFile, request: Request):
         service = svc(request)
         return {'path': body.path, **service.save(service.library_path(body.path), body.content, body.revision)}
-
-    def _upload_bytes_to_phone(service: Workbench, name: str, raw: bytes, mime: str = 'application/octet-stream', note: str = ''):
-        import socket
-        from urllib.parse import quote
-        from relay_worker import load_session
-        sess = load_session(service.data / 'account-session.json')
-        if not sess:
-            raise HTTPException(400, '尚未登录云账号，无法传送文件到手机')
-        clean_name = Path(name.replace('\\', '/')).name.strip() or 'file.bin'
-        clean_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', clean_name)[:120]
-        if not raw:
-            raise HTTPException(400, '文件内容为空')
-        if len(raw) > 15 * 1024 * 1024:
-            raise HTTPException(413, '单个文件不能超过 15 MB')
-        outbox = service.data / 'assistant-outbox'
-        outbox.mkdir(parents=True, exist_ok=True)
-        try:
-            (outbox / clean_name).write_bytes(raw)
-        except OSError:
-            pass
-        url = sess['endpoint'].rstrip('/') + '/workbench/files'
-        resp = requests.post(
-            url,
-            data=raw,
-            headers={
-                'Authorization': f"Bearer {sess['token']}",
-                'Content-Type': mime or 'application/octet-stream',
-                'X-File-Name': quote(clean_name, safe=''),
-                'X-File-Mime': mime or 'application/octet-stream',
-                'X-Source-Host': socket.gethostname(),
-                'X-File-Note': quote(note[:120], safe=''),
-            },
-            timeout=60,
-        )
-        data = resp.json() if resp.content else {}
-        if not resp.ok or not data.get('ok'):
-            raise HTTPException(resp.status_code if resp.status_code >= 400 else 502, data.get('message') or '上传文件到手机失败')
-        return data
 
     @app.get('/api/phone-files')
     def phone_files_list(request: Request):

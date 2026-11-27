@@ -179,6 +179,41 @@ pub async fn quickbar_web_search(query: String) -> Result<serde_json::Value, Str
 }
 
 #[tauri::command]
+pub async fn quickbar_connector_invoke(
+    action: String,
+    args: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(20))
+        .build()
+        .map_err(|e| format!("初始化请求失败：{e}"))?;
+
+    let resp = client
+        .post(format!("{API_BASE}/api/connectors/invoke"))
+        .json(&serde_json::json!({
+            "action": action,
+            "args": args,
+            "source": "quickbar",
+            "non_blocking": false
+        }))
+        .send()
+        .await
+        .map_err(|e| format!("请求桌面连接器失败：{e}"))?;
+
+    let status = resp.status();
+    let body: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("解析连接器响应失败：{e}"))?;
+    if !status.is_success() {
+        let msg = body["error"].as_str().unwrap_or("连接器调用失败");
+        return Err(msg.to_string());
+    }
+    Ok(body)
+}
+
+#[tauri::command]
 pub fn open_external_url(url: String) -> Result<(), String> {
     let parsed = tauri::Url::parse(url.trim()).map_err(|_| "无效的网页链接".to_string())?;
     let scheme = parsed.scheme();

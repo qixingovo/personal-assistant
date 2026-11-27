@@ -123,10 +123,12 @@ class RelayManager:
         self,
         workbench,
         session_path: Path | None = None,
-        poll_seconds: float = 4.0,
+        poll_seconds: float = 2.0,
         config_path: Path | None = None,
+        connectors=None,
     ) -> None:
         self.wb = workbench
+        self.connectors = connectors or getattr(workbench, 'connectors', None)
         self.data_dir = Path(getattr(workbench, 'data', DATA))
         self.session_path = session_path or (self.data_dir / 'account-session.json')
         self.config_path = config_path or (self.data_dir / 'connectivity-config.json')
@@ -247,15 +249,22 @@ class RelayManager:
     def _send_heartbeat_once(self, sess: dict) -> bool:
         base = sess['endpoint'].rstrip('/')
         headers = {'Authorization': f"Bearer {sess['token']}"}
+        conn = self.connectors or getattr(self.wb, 'connectors', None)
+        payload = {
+            'host': self.host,
+            'coding_runner': self._runner_label(),
+            'workspace': str(self.dsh_workspace),
+        }
+        if conn is not None:
+            try:
+                payload['connectors'] = conn.status_summary()
+            except Exception:
+                pass
         try:
             resp = requests.post(
                 f'{base}/workbench/heartbeat',
                 headers=headers,
-                json={
-                    'host': self.host,
-                    'coding_runner': self._runner_label(),
-                    'workspace': str(self.dsh_workspace),
-                },
+                json=payload,
                 timeout=12,
             )
             if resp.status_code == 401:
@@ -485,6 +494,72 @@ class RelayManager:
             with self._lock:
                 self._active_cancel.pop(tid, None)
 
+    def _execute_connector_call(self, sess: dict, call: dict) -> None:
+        conn = self.connectors or getattr(self.wb, 'connectors', None)
+        call_id = str(call.get('id') or '').strip()
+        if not call_id:
+            return
+        base = sess['endpoint'].rstrip('/')
+        headers = {'Authorization': f"Bearer {sess['token']}"}
+        if conn is None:
+            try:
+                requests.post(
+                    f'{base}/workbench/connectors/calls/{call_id}/complete',
+                    headers=headers,
+                    json={'status': 'failed', 'ok': False, 'error': '桌面端连接器模块未加载'},
+                    timeout=10,
+                )
+            except Exception:
+                pass
+            return
+
+        def publish_approval(rec: dict) -> None:
+            try:
+                requests.post(
+                    f'{base}/workbench/connectors/calls/{call_id}/complete',
+                    headers=headers,
+                    json={
+                        'status': 'waiting_approval',
+                        'ok': False,
+                        'approval': {
+                            'tokenId': rec['token_id'],
+                            'tool': rec['tool'],
+                            'argsSummary': rec['args_summary'],
+                            'reason': rec['reason'],
+                            'expiresAt': rec['expires_at'],
+                        },
+                        'error': rec['reason'],
+                    },
+                    timeout=8,
+                )
+            except Exception:
+                pass
+
+        try:
+            res = conn.invoke(
+                str(call.get('action') or ''),
+                call.get('args') if isinstance(call.get('args'), dict) else {},
+                source='relay_5g',
+                approval_hook=publish_approval,
+            )
+        except Exception as exc:
+            res = {'ok': False, 'status': 'failed', 'error': str(exc)[:240]}
+        try:
+            requests.post(
+                f'{base}/workbench/connectors/calls/{call_id}/complete',
+                headers=headers,
+                json={
+                    'status': res.get('status') or ('completed' if res.get('ok') else 'failed'),
+                    'ok': bool(res.get('ok')),
+                    'summary': str(res.get('summary') or '')[:1000],
+                    'data': res.get('data'),
+                    'error': str(res.get('error') or '')[:500],
+                },
+                timeout=20,
+            )
+        except Exception:
+            pass
+
     def _loop(self) -> None:
         last_hb = 0.0
         while not self._stop_event.is_set():
@@ -549,6 +624,17 @@ class RelayManager:
                                     self.wb.resolve_approval(ctid, str(ap.get('token_id') or ''), dec)
                                 except Exception:
                                     pass
+                        conn = self.connectors or getattr(self.wb, 'connectors', None)
+                        for cap in data.get('connector_approvals') or []:
+                            if conn is not None:
+                                dec = 'approve' if cap.get('status') == 'approved' else 'deny'
+                                try:
+                                    conn.resolve_approval(str(cap.get('token_id') or ''), dec)
+                                except Exception:
+                                    pass
+                        for rpc in data.get('connector_calls') or []:
+                            if isinstance(rpc, dict) and rpc.get('id'):
+                                threading.Thread(target=self._execute_connector_call, args=(sess, rpc), daemon=True).start()
                         task = data.get('task')
                         if task and task.get('id'):
                             threading.Thread(target=self._execute_task, args=(sess, task), daemon=True).start()

@@ -1,6 +1,9 @@
 package ai.pa.android.local
 
 import android.app.Application
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.net.Uri
 import androidx.compose.runtime.*
 import androidx.lifecycle.AndroidViewModel
@@ -49,6 +52,75 @@ internal class LocalViewModel @JvmOverloads constructor(app: Application, val ru
     var computerStatus by mutableStateOf(""); private set
     var codingArtifacts by mutableStateOf<Map<String, CodingArtifacts>>(emptyMap()); private set
     var codingProgress by mutableStateOf<Map<String, RemoteTaskProgress>>(emptyMap()); private set
+    var desktopConnectorBusy by mutableStateOf(false); private set
+    var desktopConnectorResult by mutableStateOf<DesktopConnectorResult?>(null); private set
+
+    fun runDesktopConnector(action: String, args: JsonObject = buildJsonObject {}) {
+        if (desktopConnectorBusy) return
+        viewModelScope.launch {
+            desktopConnectorBusy = true
+            try {
+                val res = withContext(Dispatchers.IO) {
+                    computer.invokeConnector(action, args)
+                }
+                desktopConnectorResult = res
+                if (res.ok && res.relayFileId.isNotBlank()) {
+                    withContext(Dispatchers.IO) {
+                        val bytes = computer.downloadRelayFile(res.relayFileId)
+                        val name = res.data?.str("name").orEmpty().ifBlank { "pc_capture.jpg" }
+                        val mime = if (name.endsWith(".jpg", true) || name.endsWith(".jpeg", true)) "image/jpeg" else "application/octet-stream"
+                        AssistantFilesManager.saveFile(
+                            context = getApplication(),
+                            rawName = name,
+                            bytes = bytes,
+                            mimeType = mime,
+                            source = "电脑连接器",
+                            remoteId = res.relayFileId,
+                            note = res.summary,
+                        )
+                    }
+                }
+            } catch (e: Exception) {
+                desktopConnectorResult = DesktopConnectorResult(
+                    ok = false,
+                    status = "failed",
+                    action = action,
+                    error = e.message ?: "连接器调用失败",
+                )
+            } finally {
+                desktopConnectorBusy = false
+            }
+        }
+    }
+
+    fun approveDesktopConnector(approve: Boolean) {
+        val cur = desktopConnectorResult ?: return
+        if (cur.tokenId.isBlank() || desktopConnectorBusy) return
+        viewModelScope.launch {
+            desktopConnectorBusy = true
+            try {
+                val res = withContext(Dispatchers.IO) {
+                    computer.resolveConnectorApproval(cur.callId, cur.tokenId, approve)
+                }
+                desktopConnectorResult = res
+            } catch (e: Exception) {
+                desktopConnectorResult = cur.copy(ok = false, status = "failed", error = e.message ?: "审批操作失败")
+            } finally {
+                desktopConnectorBusy = false
+            }
+        }
+    }
+
+    fun copyTextToPhoneClipboard(text: String) {
+        if (text.isBlank()) return
+        val cm = getApplication<Application>().getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+        cm.setPrimaryClip(ClipData.newPlainText("PersonalAssistant", text))
+        computerStatus = "已复制到手机剪贴板"
+    }
+
+    fun dismissDesktopConnectorResult() {
+        desktopConnectorResult = null
+    }
 
     fun saveComputer(address: String, token: String, clear: Boolean) = action {
         computer.save(address, token, clear)

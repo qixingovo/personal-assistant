@@ -7,8 +7,8 @@
   <meta name="theme-color" content="#f6f9fd">
   <title>个人助理 · 桌面端</title>
   <link rel="icon" href="/static/app.ico">
-  <link rel="stylesheet" href="/static/style.css?v=20261127-2">
-  <script src="/static/app.js?v=20261127-2" defer></script>
+  <link rel="stylesheet" href="/static/style.css?v=20261127-3">
+  <script src="/static/app.js?v=20261127-3" defer></script>
 </head>
 <body>
   <div class="app">
@@ -75,6 +75,10 @@
         <button id="btn-send-phone" class="phone-send-btn" type="button" title="传送本地文件到手机「助理文件夹」（支持 5G）">
           <span>↗ 传文件到手机</span>
           <span id="phone-files-count" class="phone-badge" hidden>0</span>
+        </button>
+        <button id="btn-connectors" class="tools-policy-btn" type="button" title="管理桌面白名单目录、剪贴板互通、屏幕感知与审批策略">
+          <span>🔌 个人连接器</span>
+          <span id="connectors-badge" class="weixin-badge">默认</span>
         </button>
         <button id="btn-tools-policy" class="tools-policy-btn" type="button" title="配置工具执行权限与 Firecrawl 网页搜索">
           <span>⚙ 工具权限与搜索</span>
@@ -355,6 +359,47 @@
       </div>
       <div class="dialog-ops">
         <button type="button" class="btn ghost" data-close="connectivity-dialog">关闭</button>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="connectors-dialog">
+    <div class="dialog-form">
+      <h2>🔌 桌面个人连接器与授权面板</h2>
+      <p class="dialog-hint">为本机桌面端与手机 5G/局域网远程调用配置最小权限边界；系统敏感目录与凭据文件（<code>.ssh</code>、<code>.env</code>、<code>.jks</code> 等）始终硬拦截。</p>
+      <div id="connectors-pending-wrap" class="approvals-wrap" hidden></div>
+      <div class="conn-section">
+        <div class="conn-section-title">1. 连接器权限策略</div>
+        <div id="connectors-policy-rows" class="policy-grid"></div>
+      </div>
+      <div class="conn-section">
+        <div class="conn-section-title">2. 白名单目录（仅勾选或添加的目录允许检索读取）</div>
+        <div id="connectors-presets" class="conn-presets"></div>
+        <div class="conn-add-row">
+          <input id="connector-custom-root" type="text" placeholder="输入额外目录完整路径，如 D:\Notes" autocomplete="off">
+          <button id="btn-add-connector-root" class="btn ghost sm" type="button">添加目录</button>
+        </div>
+        <div id="connectors-custom-roots" class="conn-custom-roots"></div>
+      </div>
+      <div class="conn-section">
+        <div class="conn-section-title">3. 本机快速自检</div>
+        <div class="conn-test-ops">
+          <button class="btn ghost sm conn-test-btn" data-action="system.info" type="button">💻 查本机状态</button>
+          <button class="btn ghost sm conn-test-btn" data-action="screen.active_window" type="button">🪟 读活动窗口</button>
+          <button class="btn ghost sm conn-test-btn" data-action="clipboard.read" type="button">📋 读剪贴板</button>
+        </div>
+        <pre id="connectors-test-out" class="conn-test-out" hidden></pre>
+      </div>
+      <div class="conn-section">
+        <div class="conn-section-head">
+          <span class="conn-section-title">4. 最近调用审计</span>
+          <button id="btn-clear-connector-audit" class="btn ghost sm" type="button">清空记录</button>
+        </div>
+        <div id="connectors-audit-list" class="phone-files-list"></div>
+      </div>
+      <div class="dialog-ops">
+        <button id="btn-save-connectors" class="btn primary sm" type="button">保存设置</button>
+        <button type="button" class="btn ghost sm" data-close="connectors-dialog">关闭</button>
       </div>
     </div>
   </dialog>

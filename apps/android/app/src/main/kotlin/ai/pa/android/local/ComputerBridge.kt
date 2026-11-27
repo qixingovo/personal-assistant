@@ -98,6 +98,20 @@ internal data class WeixinQrPollInfo(
     val message: String,
 )
 
+internal data class DesktopConnectorResult(
+    val ok: Boolean = false,
+    val status: String = "",
+    val action: String = "",
+    val summary: String = "",
+    val data: JsonObject? = null,
+    val callId: String = "",
+    val tokenId: String = "",
+    val reason: String = "",
+    val error: String = "",
+) {
+    val relayFileId: String get() = data?.str("relay_file_id").orEmpty()
+}
+
 internal data class ComputerHealth(
     val host: String,
     val codingRunner: String,
@@ -105,6 +119,8 @@ internal data class ComputerHealth(
     val online: Boolean = true,
     val viaCloudAccount: Boolean = false,
     val accountUsername: String = "",
+    val connectors: Map<String, String> = emptyMap(),
+    val allowedRoots: List<String> = emptyList(),
 )
 
 /** Optional computer connection. Supports zero-config same-account cloud relay AND LAN fallback. */
@@ -163,11 +179,25 @@ internal class ComputerBridge(context: Context) {
         )
     }
 
+    private fun parseConnectorSummary(connObj: JsonObject?): Pair<Map<String, String>, List<String>> {
+        if (connObj == null) return emptyMap<String, String>() to emptyList()
+        val polObj = connObj["policies"] as? JsonObject
+        val pol = polObj?.entries?.mapNotNull { (k, v) ->
+            (v as? JsonPrimitive)?.contentOrNull?.let { k to it }
+        }?.toMap().orEmpty()
+        val roots = (connObj["allowed_root_names"] as? JsonArray)
+            ?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.trim() }
+            ?.filter { it.isNotEmpty() }
+            .orEmpty()
+        return pol to roots
+    }
+
     suspend fun healthCheck(): ComputerHealth {
         val cloud = activeCloudAccount()
         if (cloud != null) {
             val res = relayRequest(cloud, "GET", "workbench/status")
             val online = (res["online"] as? JsonPrimitive)?.booleanOrNull ?: false
+            val (conns, roots) = parseConnectorSummary(res["connectors"] as? JsonObject)
             return ComputerHealth(
                 host = res.str("host").ifBlank { "未检测到在线电脑" },
                 codingRunner = res.str("coding_runner").ifBlank { "dsh" },
@@ -175,15 +205,108 @@ internal class ComputerBridge(context: Context) {
                 online = online,
                 viaCloudAccount = true,
                 accountUsername = res.str("username").ifBlank { cloud.username },
+                connectors = conns,
+                allowedRoots = roots,
             )
         }
         val res = client().get("api", "health")
+        val connSt = runCatching { client().get("api", "connectors", "status") }.getOrNull()
+        val (conns, roots) = parseConnectorSummary(connSt)
         return ComputerHealth(
             host = res.str("host").ifBlank { address },
             codingRunner = res.str("coding_runner").ifBlank { res.str("execution").ifBlank { "unknown" } },
             isolation = res.str("isolation"),
             online = true,
             viaCloudAccount = false,
+            connectors = conns,
+            allowedRoots = roots,
+        )
+    }
+
+    private fun parseConnectorResult(fallbackAction: String, obj: JsonObject): DesktopConnectorResult {
+        val approval = obj["approval"] as? JsonObject
+        return DesktopConnectorResult(
+            ok = (obj["ok"] as? JsonPrimitive)?.booleanOrNull ?: false,
+            status = obj.str("status"),
+            action = obj.str("action").ifBlank { fallbackAction },
+            summary = obj.str("summary"),
+            data = obj["data"] as? JsonObject,
+            callId = obj.str("id"),
+            tokenId = approval?.str("tokenId")?.ifBlank { null } ?: obj.str("token_id"),
+            reason = approval?.str("reason")?.ifBlank { null } ?: obj.str("reason"),
+            error = obj.str("error"),
+        )
+    }
+
+    suspend fun invokeConnector(
+        action: String,
+        args: JsonObject = buildJsonObject {},
+        timeoutMs: Long = 18_000L,
+    ): DesktopConnectorResult {
+        val cloud = activeCloudAccount()
+        if (cloud != null) {
+            val res = relayRequest(cloud, "POST", "workbench/connectors/invoke", buildJsonObject {
+                put("action", action)
+                put("args", args)
+                put("source", "android")
+                put("waitMs", timeoutMs.coerceIn(2_000L, 19_000L))
+            })
+            val call = res["call"] as? JsonObject ?: error("云中继未返回连接器调用详情")
+            return parseConnectorResult(action, call)
+        }
+        val res = client().post("api", "connectors", "invoke", body = buildJsonObject {
+            put("action", action)
+            put("args", args)
+            put("source", "lan")
+            put("non_blocking", true)
+        })
+        return parseConnectorResult(action, res)
+    }
+
+    suspend fun pollConnectorCall(
+        callId: String,
+        afterApproval: Boolean = false,
+        waitMs: Long = 12_000L,
+    ): DesktopConnectorResult {
+        val cloud = activeCloudAccount() ?: error("尚未登录云账号")
+        val suffix = "workbench/connectors/calls/$callId?waitMs=${waitMs.coerceIn(500L, 18_000L)}" +
+            if (afterApproval) "&afterApproval=1" else ""
+        val res = relayRequest(cloud, "GET", suffix)
+        val call = res["call"] as? JsonObject ?: error("未找到连接器调用记录")
+        return parseConnectorResult("", call)
+    }
+
+    suspend fun resolveConnectorApproval(
+        callId: String,
+        tokenId: String,
+        approve: Boolean,
+    ): DesktopConnectorResult {
+        val decision = if (approve) "approve" else "deny"
+        val cloud = activeCloudAccount()
+        if (cloud != null && callId.isNotBlank()) {
+            val res = relayRequest(cloud, "POST", "workbench/connectors/calls/$callId/approve", buildJsonObject {
+                put("tokenId", tokenId)
+                put("decision", decision)
+            })
+            if (!approve) {
+                return DesktopConnectorResult(
+                    ok = false,
+                    status = "denied",
+                    callId = callId,
+                    tokenId = tokenId,
+                    error = "已在手机拒绝本次连接器请求",
+                )
+            }
+            return pollConnectorCall(callId, afterApproval = true, waitMs = 15_000L)
+        }
+        val res = client().post("api", "connectors", "approvals", tokenId, body = buildJsonObject {
+            put("decision", decision)
+        })
+        return DesktopConnectorResult(
+            ok = approve,
+            status = res.str("status"),
+            tokenId = tokenId,
+            summary = if (approve) "已批准，请重新触发刚才的连接器操作" else "已拒绝",
         )
     }
 

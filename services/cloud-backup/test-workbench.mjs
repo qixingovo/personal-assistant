@@ -122,6 +122,52 @@ test('cloud-backup workbench supports role, scopePaths, incremental events, stee
 
     const claim3 = await (await fetch(`${baseUrl}/v1/workbench/claim`, { method: 'POST', headers: authHeaders, body: '{}' })).json();
     assert.equal(claim3.active_controls.length, 0);
+
+    // 6. Heartbeat with connectors summary & 5G connector RPC invoke -> claim -> approval -> complete
+    const hbResp = await fetch(`${baseUrl}/v1/workbench/heartbeat`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        host: 'TEST-PC',
+        coding_runner: 'claude',
+        connectors: { policies: { files: 'allow', screen: 'approve' }, allowed_root_names: ['Desktop'] },
+      }),
+    });
+    assert.equal(hbResp.status, 200);
+    const stResp = await (await fetch(`${baseUrl}/v1/workbench/status`, { headers: authHeaders })).json();
+    assert.equal(stResp.online, true);
+    assert.deepEqual(stResp.connectors.allowed_root_names, ['Desktop']);
+
+    // Invoke connector concurrently while simulating PC claim + complete
+    const invokePromise = fetch(`${baseUrl}/v1/workbench/connectors/invoke`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ action: 'system.info', args: {}, waitMs: 5000 }),
+    }).then((r) => r.json());
+
+    let claimedCall = null;
+    for (let i = 0; i < 20; i += 1) {
+      const c = await (await fetch(`${baseUrl}/v1/workbench/claim`, { method: 'POST', headers: authHeaders, body: '{}' })).json();
+      if (c.connector_calls && c.connector_calls.length > 0) {
+        claimedCall = c.connector_calls[0];
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 30));
+    }
+    assert.ok(claimedCall, 'expected queued connector call to be claimed');
+    assert.equal(claimedCall.action, 'system.info');
+
+    const compResp = await fetch(`${baseUrl}/v1/workbench/connectors/calls/${claimedCall.id}/complete`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ status: 'completed', ok: true, summary: '主机 TEST-PC', data: { host: 'TEST-PC' } }),
+    });
+    assert.equal(compResp.status, 200);
+
+    const invokeRes = await invokePromise;
+    assert.equal(invokeRes.ok, true);
+    assert.equal(invokeRes.call.status, 'completed');
+    assert.equal(invokeRes.call.data.host, 'TEST-PC');
   } finally {
     proc.kill();
     fs.rmSync(tmpDir, { recursive: true, force: true });

@@ -2477,6 +2477,9 @@ private fun Settings(m: LocalViewModel, dismiss: () -> Unit) {
             if (m.computerStatus.isNotBlank()) {
                 Text(m.computerStatus, style = MaterialTheme.typography.bodySmall, color = TodayPalette.Primary)
             }
+            if (m.computer.isReady || m.computerAddress.isNotBlank()) {
+                RemoteDesktopConnectorsBox(m)
+            }
             OutlinedTextField(pc, { pc = it }, label = { Text("备用局域网地址（同账号已连时可留空）") }, singleLine = true)
             OutlinedTextField(pcPairCode, { pcPairCode = it.filter(Char::isDigit).take(6) }, label = { Text("6 位一次性配对码（仅局域网直连需要）") }, singleLine = true)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -2494,4 +2497,118 @@ private fun Settings(m: LocalViewModel, dismiss: () -> Unit) {
             TextButton(onClick = { m.saveComputer(pc, pcToken, pcClear); pcToken = "" }, enabled = pc.isNotBlank() && !m.busy) { Text("手动保存电脑连接") }
         }
     }, confirmButton = { TextButton(onClick = { m.saveModel(endpoint, name, key, clear, visionName) { key = ""; dismiss() } }, enabled = !m.busy && !m.diagnosing) { Text("保存设置") } }, dismissButton = { TextButton(onClick = { key = ""; dismiss() }) { Text("返回") } })
+}
+
+@Composable
+private fun RemoteDesktopConnectorsBox(m: LocalViewModel) {
+    var fileQuery by remember { mutableStateOf("") }
+    var clipDraft by remember { mutableStateOf("") }
+    Surface(
+        color = Color(0xFFF3F7FB),
+        shape = RoundedCornerShape(12.dp),
+        border = BorderStroke(1.dp, TodayPalette.BorderSoft),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                Text("🔌 远程电脑连接器（5G / 局域网）", style = MaterialTheme.typography.labelLarge, color = TodayPalette.Ink)
+                if (m.desktopConnectorBusy) {
+                    Text("请求中…", style = MaterialTheme.typography.labelSmall, color = TodayPalette.Primary)
+                }
+            }
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                TextButton(onClick = { m.runDesktopConnector("system.info") }, enabled = !m.desktopConnectorBusy, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)) { Text("💻 状态") }
+                TextButton(onClick = { m.runDesktopConnector("clipboard.read") }, enabled = !m.desktopConnectorBusy, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)) { Text("📋 剪贴板") }
+                TextButton(onClick = { m.runDesktopConnector("screen.active_window") }, enabled = !m.desktopConnectorBusy, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)) { Text("🪟 窗口") }
+                TextButton(onClick = { m.runDesktopConnector("screen.capture") }, enabled = !m.desktopConnectorBusy, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)) { Text("📸 截屏") }
+            }
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                OutlinedTextField(
+                    value = fileQuery,
+                    onValueChange = { fileQuery = it },
+                    label = { Text("找电脑白名单文件") },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f),
+                )
+                TextButton(
+                    onClick = {
+                        val q = fileQuery.trim()
+                        if (q.isNotEmpty()) m.runDesktopConnector("files.find", buildJsonObject { put("query", q) })
+                    },
+                    enabled = fileQuery.isNotBlank() && !m.desktopConnectorBusy,
+                ) { Text("查找") }
+            }
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                OutlinedTextField(
+                    value = clipDraft,
+                    onValueChange = { clipDraft = it },
+                    label = { Text("发送到电脑剪贴板") },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f),
+                )
+                TextButton(
+                    onClick = {
+                        val txt = clipDraft
+                        if (txt.isNotBlank()) {
+                            m.runDesktopConnector("clipboard.write", buildJsonObject { put("text", txt) })
+                            clipDraft = ""
+                        }
+                    },
+                    enabled = clipDraft.isNotBlank() && !m.desktopConnectorBusy,
+                ) { Text("发送") }
+            }
+            m.desktopConnectorResult?.let { res ->
+                Surface(
+                    color = TodayPalette.CardPure,
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, if (res.ok) TodayPalette.BorderSoft else TodayPalette.Warning.border),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(Modifier.padding(9.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                "${res.action} · ${res.status}",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = if (res.ok) TodayPalette.Primary else TodayPalette.Warning.text,
+                            )
+                            TextButton(onClick = m::dismissDesktopConnectorResult, contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp), modifier = Modifier.defaultMinSize(minHeight = 24.dp)) {
+                                Text("收起", style = MaterialTheme.typography.labelSmall)
+                            }
+                        }
+                        val msg = res.summary.ifBlank { res.error }
+                        if (msg.isNotBlank()) {
+                            Text(msg, style = MaterialTheme.typography.bodySmall, color = TodayPalette.Ink)
+                        }
+                        val clipText = res.data?.str("text").orEmpty()
+                        if (clipText.isNotBlank()) {
+                            Text(clipText.take(260), style = MaterialTheme.typography.bodySmall, color = TodayPalette.InkSecondary)
+                            TextButton(onClick = { m.copyTextToPhoneClipboard(clipText) }, contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)) {
+                                Text("复制到手机剪贴板")
+                            }
+                        }
+                        val fileItems = (res.data?.get("items") as? JsonArray)?.mapNotNull { it as? JsonObject }.orEmpty()
+                        if (fileItems.isNotEmpty()) {
+                            fileItems.take(6).forEach { f ->
+                                val fpath = f.str("path")
+                                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                                    Text(f.str("name").ifBlank { fpath }, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    TextButton(
+                                        onClick = { m.runDesktopConnector("files.send_to_phone", buildJsonObject { put("path", fpath) }) },
+                                        enabled = !m.desktopConnectorBusy,
+                                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                    ) { Text("传手机") }
+                                }
+                            }
+                        }
+                        if (res.status == "waiting_approval" && res.tokenId.isNotBlank()) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                FilledTonalButton(onClick = { m.approveDesktopConnector(true) }, enabled = !m.desktopConnectorBusy) { Text("✓ 允许一次") }
+                                TextButton(onClick = { m.approveDesktopConnector(false) }, enabled = !m.desktopConnectorBusy) { Text("✕ 拒绝") }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
