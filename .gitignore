@@ -34,6 +34,8 @@ coverage/
 .gradle/
 .kotlin/
 build/
+/apps/desktop/src-tauri/target/
+/apps/desktop/src-tauri/gen/
 .idea/
 .vscode/
 __pycache__/

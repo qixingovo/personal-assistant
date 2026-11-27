@@ -70,6 +70,33 @@ def load_session(path: Path = SESSION_FILE) -> dict | None:
     return None
 
 
+def clear_session(path: Path = SESSION_FILE) -> None:
+    try:
+        if path.is_file():
+            path.unlink()
+    except OSError:
+        pass
+
+
+def _read_connectivity_config(path: Path) -> dict:
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding='utf-8'))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _write_connectivity_flag(path: Path, key: str, value: bool) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    cur = _read_connectivity_config(path)
+    cur[key] = bool(value)
+    tmp = path.with_suffix('.tmp')
+    tmp.write_text(json.dumps(cur, ensure_ascii=False, indent=2), encoding='utf-8')
+    os.replace(tmp, path)
+
+
 def login_account(endpoint: str, username: str, password: str, session_path: Path = SESSION_FILE) -> dict:
     clean_user, verifier = derive_auth_verifier(username, password)
     url = endpoint.rstrip('/') + '/auth/login'
@@ -89,44 +116,194 @@ def login_account(endpoint: str, username: str, password: str, session_path: Pat
     return load_session(session_path)  # type: ignore[return-value]
 
 
-def run_relay_loop(session_path: Path = SESSION_FILE, poll_seconds: float = 4.0) -> None:
-    sys.path.insert(0, str(APP_ROOT))
-    import uvicorn
-    from agent_guards import TaskPacket
-    from coding_runner import (
-        detect_dsh_command,
-        get_preferred_runner,
-        run_external_cli_coding_task,
-        run_local_coding_task,
-        run_verified_coding_pipeline,
-    )
-    from server import Workbench, make_app
+class RelayManager:
+    """In-process 5G cloud relay lifecycle manager sharing Workbench with server.py."""
 
-    wb = Workbench()
-    wb.import_existing_dsh_inbox_tasks()
-    desktop_port = int(os.environ.get('PA_WORKBENCH_PORT', '8765'))
+    def __init__(
+        self,
+        workbench,
+        session_path: Path | None = None,
+        poll_seconds: float = 4.0,
+        config_path: Path | None = None,
+    ) -> None:
+        self.wb = workbench
+        self.data_dir = Path(getattr(workbench, 'data', DATA))
+        self.session_path = session_path or (self.data_dir / 'account-session.json')
+        self.config_path = config_path or (self.data_dir / 'connectivity-config.json')
+        self.poll_seconds = max(1.0, float(poll_seconds))
+        self.host = socket.gethostname()
+        self.dsh_workspace = Path(os.environ.get('COWORK_DSH_WORKSPACE') or (self.data_dir / 'dsh-inbox')).resolve()
+        self.dsh_workspace.mkdir(parents=True, exist_ok=True)
 
-    def _serve_desktop() -> None:
+        self._lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._wake_event = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._active_cancel: dict[str, threading.Event] = {}
+
+        cfg = _read_connectivity_config(self.config_path)
+        self._enabled = bool(cfg.get('relay_enabled', True))
+        sess = load_session(self.session_path)
+        self._username = str(sess.get('username') or '') if sess else ''
+        self._endpoint = str(sess.get('endpoint') or DEFAULT_ENDPOINT) if sess else DEFAULT_ENDPOINT
+        self._last_heartbeat_at = ''
+        self._last_error = ''
+        self._status = self._derive_idle_status(sess)
+
+    def _derive_idle_status(self, sess: dict | None) -> str:
+        if not self._enabled:
+            return 'paused'
+        if not sess:
+            return 'unauthenticated'
+        return 'connecting'
+
+    def start(self) -> None:
+        with self._lock:
+            if self._thread and self._thread.is_alive():
+                return
+            self._stop_event.clear()
+            self._wake_event.clear()
+            sess = load_session(self.session_path)
+            self._username = str(sess.get('username') or '') if sess else ''
+            self._endpoint = str(sess.get('endpoint') or DEFAULT_ENDPOINT) if sess else DEFAULT_ENDPOINT
+            self._status = self._derive_idle_status(sess)
+            self._thread = threading.Thread(target=self._loop, name='pa-relay-manager', daemon=True)
+            self._thread.start()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        self._wake_event.set()
+        with self._lock:
+            for ev in self._active_cancel.values():
+                ev.set()
+            th = self._thread
+        if th and th.is_alive():
+            th.join(timeout=3.0)
+        with self._lock:
+            if self._enabled:
+                self._status = 'stopped'
+
+    def status_view(self) -> dict:
+        sess = load_session(self.session_path)
+        with self._lock:
+            username = str((sess or {}).get('username') or self._username or '')
+            endpoint = str((sess or {}).get('endpoint') or self._endpoint or DEFAULT_ENDPOINT)
+            return {
+                'enabled': self._enabled,
+                'status': self._status,
+                'logged_in': bool(sess),
+                'username': username,
+                'endpoint': endpoint,
+                'host': self.host,
+                'last_heartbeat_at': self._last_heartbeat_at,
+                'last_error': self._last_error,
+                'active_tasks': len(self._active_cancel),
+            }
+
+    def set_enabled(self, enabled: bool) -> dict:
+        _write_connectivity_flag(self.config_path, 'relay_enabled', enabled)
+        sess = load_session(self.session_path)
+        with self._lock:
+            self._enabled = bool(enabled)
+            self._last_error = ''
+            self._status = self._derive_idle_status(sess)
+        self._wake_event.set()
+        return self.status_view()
+
+    def login(self, username: str, password: str, endpoint: str = DEFAULT_ENDPOINT) -> dict:
+        clean_ep = (endpoint or DEFAULT_ENDPOINT).strip().rstrip('/') or DEFAULT_ENDPOINT
+        sess = login_account(clean_ep, username, password, self.session_path)
+        _write_connectivity_flag(self.config_path, 'relay_enabled', True)
+        with self._lock:
+            self._enabled = True
+            self._username = str(sess.get('username') or '')
+            self._endpoint = str(sess.get('endpoint') or clean_ep)
+            self._last_error = ''
+            self._status = 'connecting'
+        self._send_heartbeat_once(sess)
+        self._wake_event.set()
+        return self.status_view()
+
+    def logout(self) -> dict:
+        clear_session(self.session_path)
+        with self._lock:
+            self._username = ''
+            self._last_error = ''
+            self._last_heartbeat_at = ''
+            self._status = 'paused' if not self._enabled else 'unauthenticated'
+        self._wake_event.set()
+        return self.status_view()
+
+    def _runner_label(self) -> str:
         try:
-            config = uvicorn.Config(make_app(service=wb), host='127.0.0.1', port=desktop_port, log_level='warning', access_log=False)
-            uvicorn.Server(config).run()
+            return str(self.wb.coding_runner_mode())
         except Exception:
-            pass
+            try:
+                from coding_runner import detect_dsh_command
+            except ImportError:
+                from apps.cowork.coding_runner import detect_dsh_command
+            return 'dsh' if detect_dsh_command() else 'local'
 
-    threading.Thread(target=_serve_desktop, name='pa-desktop-workbench', daemon=True).start()
+    def _send_heartbeat_once(self, sess: dict) -> bool:
+        base = sess['endpoint'].rstrip('/')
+        headers = {'Authorization': f"Bearer {sess['token']}"}
+        try:
+            resp = requests.post(
+                f'{base}/workbench/heartbeat',
+                headers=headers,
+                json={
+                    'host': self.host,
+                    'coding_runner': self._runner_label(),
+                    'workspace': str(self.dsh_workspace),
+                },
+                timeout=12,
+            )
+            if resp.status_code == 401:
+                with self._lock:
+                    self._status = 'unauthenticated'
+                    self._last_error = '云账号登录已过期，请重新登录'
+                return False
+            if resp.ok:
+                with self._lock:
+                    self._status = 'online'
+                    self._last_heartbeat_at = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+                    self._last_error = ''
+                    self._username = str(sess.get('username') or self._username)
+                    self._endpoint = base
+                return True
+            with self._lock:
+                self._status = 'error'
+                self._last_error = f'心跳返回 HTTP {resp.status_code}'
+            return False
+        except Exception as exc:
+            with self._lock:
+                self._status = 'error'
+                self._last_error = f'网络连接异常：{str(exc)[:120]}'
+            return False
 
-    host = socket.gethostname()
-    dsh_workspace = Path(os.environ.get('COWORK_DSH_WORKSPACE') or (DATA / 'dsh-inbox')).resolve()
-    dsh_workspace.mkdir(parents=True, exist_ok=True)
-    active_cancel: dict[str, threading.Event] = {}
-    lock = threading.Lock()
+    def _execute_task(self, sess: dict, task: dict) -> None:
+        try:
+            from agent_guards import TaskPacket
+            from coding_runner import (
+                get_preferred_runner,
+                run_external_cli_coding_task,
+                run_local_coding_task,
+                run_verified_coding_pipeline,
+            )
+        except ImportError:
+            from apps.cowork.agent_guards import TaskPacket
+            from apps.cowork.coding_runner import (
+                get_preferred_runner,
+                run_external_cli_coding_task,
+                run_local_coding_task,
+                run_verified_coding_pipeline,
+            )
 
-    def execute_task(sess: dict, task: dict) -> None:
         tid = task['id']
         cancel_ev = threading.Event()
-        with lock:
-            active_cancel[tid] = cancel_ev
-        worker_dir = DATA / 'workers' / tid
+        with self._lock:
+            self._active_cancel[tid] = cancel_ev
+        worker_dir = self.data_dir / 'workers' / tid
         headers = {'Authorization': f"Bearer {sess['token']}"}
         base = sess['endpoint'].rstrip('/')
         task_role = str(task.get('role') or 'implement')
@@ -134,7 +311,7 @@ def run_relay_loop(session_path: Path = SESSION_FILE, poll_seconds: float = 4.0)
         raw_scopes = task.get('scopePaths') or task.get('scope_paths') or []
         task_scopes = [str(s).strip() for s in raw_scopes if str(s).strip()] if isinstance(raw_scopes, list) else []
 
-        wb.upsert_relay_task(
+        self.wb.upsert_relay_task(
             tid,
             title=task.get('title', '编程任务'),
             prompt=task.get('prompt', ''),
@@ -144,7 +321,7 @@ def run_relay_loop(session_path: Path = SESSION_FILE, poll_seconds: float = 4.0)
         )
 
         def push_remote_event(kind: str, payload: dict) -> None:
-            wb.event(tid, kind, **payload)
+            self.wb.event(tid, kind, **payload)
             try:
                 requests.post(
                     f'{base}/workbench/tasks/{tid}/events',
@@ -178,13 +355,13 @@ def run_relay_loop(session_path: Path = SESSION_FILE, poll_seconds: float = 4.0)
             except Exception:
                 pass
 
-        approval_cb = lambda tname, targs, reason: wb._request_approval(
+        approval_cb = lambda tname, targs, reason: self.wb._request_approval(
             tid, tname, targs, reason, remote_hook=publish_approval
         )
 
         try:
-            active_runner = get_preferred_runner(DATA) if os.environ.get('COWORK_CODING_RUNNER', 'auto').lower() != 'local' else 'local'
-            policies = wb.tool_policies()
+            active_runner = get_preferred_runner(self.data_dir) if os.environ.get('COWORK_CODING_RUNNER', 'auto').lower() != 'local' else 'local'
+            policies = self.wb.tool_policies()
             if active_runner == 'local':
                 if task_pipeline:
                     outcome = run_verified_coding_pipeline(
@@ -195,7 +372,7 @@ def run_relay_loop(session_path: Path = SESSION_FILE, poll_seconds: float = 4.0)
                         on_event=push_remote_event,
                         is_cancelled=cancel_ev.is_set,
                         scope_paths=task_scopes,
-                        steer_queue=lambda: wb._pop_steers(tid),
+                        steer_queue=lambda: self.wb._pop_steers(tid),
                         tool_policies=policies,
                         approval_handler=approval_cb,
                     )
@@ -210,14 +387,14 @@ def run_relay_loop(session_path: Path = SESSION_FILE, poll_seconds: float = 4.0)
                         is_cancelled=cancel_ev.is_set,
                         role=task_role,
                         task_packet=pkt,
-                        steer_queue=lambda: wb._pop_steers(tid),
+                        steer_queue=lambda: self.wb._pop_steers(tid),
                         tool_policies=policies,
                         approval_handler=approval_cb,
                     )
             else:
                 active_prompt = task.get('prompt', '')
                 outcome = None
-                cli_abort_cb = lambda: cancel_ev.is_set() or wb.is_interrupted(tid)
+                cli_abort_cb = lambda: cancel_ev.is_set() or self.wb.is_interrupted(tid)
                 for _cli_pass in range(4):
                     interrupted_only = False
                     try:
@@ -231,13 +408,13 @@ def run_relay_loop(session_path: Path = SESSION_FILE, poll_seconds: float = 4.0)
                             is_cancelled=cli_abort_cb,
                         )
                     except RuntimeError:
-                        if wb.is_interrupted(tid) and not cancel_ev.is_set():
+                        if self.wb.is_interrupted(tid) and not cancel_ev.is_set():
                             interrupted_only = True
                         else:
                             raise
                     if cancel_ev.is_set():
                         break
-                    pending_steers = wb._pop_steers(tid)
+                    pending_steers = self.wb._pop_steers(tid)
                     if not pending_steers:
                         break
                     steer_text = '\n'.join(f'- {s}' for s in pending_steers)
@@ -249,7 +426,7 @@ def run_relay_loop(session_path: Path = SESSION_FILE, poll_seconds: float = 4.0)
             dsh_sid_file = worker_dir / 'outputs' / 'dsh_session.txt'
             dsh_sid = dsh_sid_file.read_text(encoding='utf-8').strip() if dsh_sid_file.is_file() else ''
             final_status = 'cancelled' if cancel_ev.is_set() else 'completed'
-            wb.upsert_relay_task(
+            self.wb.upsert_relay_task(
                 tid,
                 title=task.get('title', '编程任务'),
                 prompt=task.get('prompt', ''),
@@ -267,7 +444,7 @@ def run_relay_loop(session_path: Path = SESSION_FILE, poll_seconds: float = 4.0)
                     'final': outcome.summary,
                     'error': '',
                     'artifacts': {
-                        'workspace': str(dsh_workspace),
+                        'workspace': str(self.dsh_workspace),
                         'runner': active_runner,
                         'role': task_role,
                         'dsh_session_id': dsh_sid,
@@ -281,7 +458,7 @@ def run_relay_loop(session_path: Path = SESSION_FILE, poll_seconds: float = 4.0)
             )
         except Exception as exc:
             status = 'cancelled' if cancel_ev.is_set() else 'failed'
-            wb.upsert_relay_task(
+            self.wb.upsert_relay_task(
                 tid,
                 title=task.get('title', '编程任务'),
                 prompt=task.get('prompt', ''),
@@ -305,61 +482,108 @@ def run_relay_loop(session_path: Path = SESSION_FILE, poll_seconds: float = 4.0)
             except Exception:
                 pass
         finally:
-            with lock:
-                active_cancel.pop(tid, None)
+            with self._lock:
+                self._active_cancel.pop(tid, None)
 
-    last_hb = 0.0
-    while True:
-        sess = load_session(session_path)
-        if not sess:
-            time.sleep(10.0)
-            continue
-        base = sess['endpoint'].rstrip('/')
-        headers = {'Authorization': f"Bearer {sess['token']}"}
-        runner = 'dsh' if detect_dsh_command() else 'local'
+    def _loop(self) -> None:
+        last_hb = 0.0
+        while not self._stop_event.is_set():
+            with self._lock:
+                enabled = self._enabled
+            if not enabled:
+                with self._lock:
+                    self._status = 'paused'
+                self._wake_event.wait(min(self.poll_seconds, 4.0))
+                self._wake_event.clear()
+                continue
+
+            sess = load_session(self.session_path)
+            if not sess:
+                with self._lock:
+                    self._status = 'unauthenticated'
+                self._wake_event.wait(min(self.poll_seconds, 4.0))
+                self._wake_event.clear()
+                continue
+
+            base = sess['endpoint'].rstrip('/')
+            headers = {'Authorization': f"Bearer {sess['token']}"}
+            try:
+                now_t = time.monotonic()
+                if now_t - last_hb >= 15.0:
+                    if self._send_heartbeat_once(sess):
+                        last_hb = now_t
+                    else:
+                        with self._lock:
+                            if self._status == 'unauthenticated':
+                                self._wake_event.wait(self.poll_seconds)
+                                self._wake_event.clear()
+                                continue
+
+                with self._lock:
+                    busy = len(self._active_cancel) >= 2
+                if not busy:
+                    r = requests.post(f'{base}/workbench/claim', headers=headers, json={}, timeout=12)
+                    if r.status_code == 401:
+                        with self._lock:
+                            self._status = 'unauthenticated'
+                            self._last_error = '云账号登录已过期，请重新登录'
+                    elif r.ok:
+                        data = r.json()
+                        for cid in data.get('cancelling_ids') or []:
+                            with self._lock:
+                                ev = self._active_cancel.get(cid)
+                                if ev:
+                                    ev.set()
+                        for ctrl in data.get('active_controls') or []:
+                            ctid = str(ctrl.get('task_id') or '')
+                            if not ctid:
+                                continue
+                            for st in ctrl.get('steers') or []:
+                                try:
+                                    self.wb.steer(ctid, str(st.get('message') or ''), mode=str(st.get('mode') or 'queue'))
+                                except Exception:
+                                    pass
+                            for ap in ctrl.get('approvals') or []:
+                                dec = 'approve' if ap.get('status') == 'approved' else 'deny'
+                                try:
+                                    self.wb.resolve_approval(ctid, str(ap.get('token_id') or ''), dec)
+                                except Exception:
+                                    pass
+                        task = data.get('task')
+                        if task and task.get('id'):
+                            threading.Thread(target=self._execute_task, args=(sess, task), daemon=True).start()
+            except Exception as exc:
+                with self._lock:
+                    self._status = 'error'
+                    self._last_error = f'中继轮询异常：{str(exc)[:120]}'
+            self._wake_event.wait(self.poll_seconds)
+            self._wake_event.clear()
+
+
+def run_relay_loop(session_path: Path = SESSION_FILE, poll_seconds: float = 4.0) -> None:
+    sys.path.insert(0, str(APP_ROOT))
+    import uvicorn
+    from server import Workbench, make_app
+
+    wb = Workbench()
+    wb.import_existing_dsh_inbox_tasks()
+    desktop_port = int(os.environ.get('PA_WORKBENCH_PORT', '8765'))
+
+    def _serve_desktop() -> None:
         try:
-            now_t = time.monotonic()
-            if now_t - last_hb >= 15.0:
-                requests.post(
-                    f'{base}/workbench/heartbeat',
-                    headers=headers,
-                    json={'host': host, 'coding_runner': runner, 'workspace': str(dsh_workspace)},
-                    timeout=12,
-                )
-                last_hb = now_t
-
-            with lock:
-                busy = len(active_cancel) >= 2
-            if not busy:
-                r = requests.post(f'{base}/workbench/claim', headers=headers, json={}, timeout=12)
-                if r.ok:
-                    data = r.json()
-                    for cid in data.get('cancelling_ids') or []:
-                        with lock:
-                            ev = active_cancel.get(cid)
-                            if ev:
-                                ev.set()
-                    for ctrl in data.get('active_controls') or []:
-                        ctid = str(ctrl.get('task_id') or '')
-                        if not ctid:
-                            continue
-                        for st in ctrl.get('steers') or []:
-                            try:
-                                wb.steer(ctid, str(st.get('message') or ''), mode=str(st.get('mode') or 'queue'))
-                            except Exception:
-                                pass
-                        for ap in ctrl.get('approvals') or []:
-                            dec = 'approve' if ap.get('status') == 'approved' else 'deny'
-                            try:
-                                wb.resolve_approval(ctid, str(ap.get('token_id') or ''), dec)
-                            except Exception:
-                                pass
-                    task = data.get('task')
-                    if task and task.get('id'):
-                        threading.Thread(target=execute_task, args=(sess, task), daemon=True).start()
+            config = uvicorn.Config(make_app(service=wb), host='127.0.0.1', port=desktop_port, log_level='warning', access_log=False)
+            uvicorn.Server(config).run()
         except Exception:
             pass
-        time.sleep(poll_seconds)
+
+    threading.Thread(target=_serve_desktop, name='pa-desktop-workbench', daemon=True).start()
+    mgr = RelayManager(wb, session_path=session_path, poll_seconds=poll_seconds)
+    mgr.start()
+    try:
+        while True:
+            time.sleep(60.0)
+    except KeyboardInterrupt:
+        mgr.stop()
 
 
 def main() -> None:

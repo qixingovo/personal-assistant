@@ -1082,10 +1082,185 @@
     } catch (e) { toast(e.message || '解绑失败'); }
   });
 
+  // --- Unified 5G Cloud Relay & LAN 9901 Connectivity ---
+  const relayStatusMeta = {
+    online: { text: '5G 在线', cls: 'weixin-badge', desc: '5G 云中继已上线' },
+    connecting: { text: '连接中', cls: 'weixin-badge warn', desc: '正在连接 5G 云中继…' },
+    paused: { text: '已暂停', cls: 'weixin-badge warn', desc: '5G 云中继已手动暂停' },
+    unauthenticated: { text: '未登录', cls: 'weixin-badge offline', desc: '尚未登录云账号' },
+    error: { text: '异常', cls: 'weixin-badge offline', desc: '5G 云中继连接异常' },
+    stopped: { text: '未启用', cls: 'weixin-badge offline', desc: '5G 中继未运行' },
+  };
+
+  function renderConnectivity(data) {
+    if (!data) return;
+    const relay = data.relay || {};
+    const lan = data.lan || {};
+    const meta = relayStatusMeta[relay.status] || relayStatusMeta.stopped;
+    const badge = $('relay-badge');
+    if (badge) {
+      badge.textContent = meta.text;
+      badge.className = meta.cls;
+    }
+    const rPill = $('conn-relay-pill');
+    if (rPill) {
+      rPill.textContent = meta.text;
+      rPill.className = meta.cls;
+    }
+    const rDetail = $('conn-relay-detail');
+    if (rDetail) {
+      const acct = relay.logged_in ? `账号：${relay.username}` : '未登录云账号';
+      const hb = relay.last_heartbeat_at ? ` · 最近心跳：${shortTime(relay.last_heartbeat_at)}` : '';
+      const active = relay.active_tasks ? ` · 运行中任务：${relay.active_tasks}` : '';
+      rDetail.textContent = `${meta.desc} · ${acct}${hb}${active}`;
+    }
+    const rErr = $('conn-relay-error');
+    if (rErr) {
+      if (relay.last_error) {
+        rErr.textContent = relay.last_error;
+        rErr.hidden = false;
+      } else {
+        rErr.hidden = true;
+      }
+    }
+    const btnToggle = $('btn-relay-toggle');
+    if (btnToggle) {
+      btnToggle.textContent = relay.enabled ? '暂停 5G' : '开启 5G';
+      btnToggle.dataset.enabled = relay.enabled ? '1' : '0';
+    }
+    const btnLogout = $('btn-relay-logout');
+    if (btnLogout) btnLogout.hidden = !relay.logged_in;
+    const epInput = $('relay-endpoint');
+    if (epInput && relay.endpoint && document.activeElement !== epInput && !epInput.dataset.dirty) {
+      epInput.value = relay.endpoint;
+    }
+
+    const lPill = $('conn-lan-pill');
+    if (lPill) {
+      if (lan.running) {
+        lPill.textContent = '运行中';
+        lPill.className = 'weixin-badge';
+      } else if (!lan.enabled) {
+        lPill.textContent = '已关闭';
+        lPill.className = 'weixin-badge offline';
+      } else {
+        lPill.textContent = '未启动';
+        lPill.className = 'weixin-badge warn';
+      }
+    }
+    const lDetail = $('conn-lan-detail');
+    if (lDetail) {
+      const addrs = Array.isArray(lan.addresses) && lan.addresses.length ? lan.addresses.join(' / ') : '未检测到局域网 IP';
+      const errNote = lan.last_error ? `（${lan.last_error}）` : '';
+      lDetail.textContent = `监听端口 ${lan.port || 9901} · 局域网地址：${addrs}${errNote}`;
+    }
+    const btnLan = $('btn-lan-toggle');
+    if (btnLan) {
+      btnLan.textContent = lan.enabled ? '关闭局域网' : '开启局域网';
+      btnLan.dataset.enabled = lan.enabled ? '1' : '0';
+    }
+  }
+
+  async function loadConnectivity() {
+    try {
+      const data = await api('/api/connectivity');
+      renderConnectivity(data);
+      return data;
+    } catch {
+      return null;
+    }
+  }
+
+  $('btn-connectivity').addEventListener('click', async () => {
+    $('connectivity-dialog').showModal();
+    await loadConnectivity();
+  });
+
+  $('relay-endpoint').addEventListener('input', () => {
+    $('relay-endpoint').dataset.dirty = '1';
+  });
+
+  $('relay-login-form').addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const username = $('relay-username').value.trim();
+    const password = $('relay-password').value;
+    const endpoint = $('relay-endpoint').value.trim();
+    if (!username || !password) { toast('请填写云账号用户名和密码'); return; }
+    const btn = $('btn-relay-login');
+    btn.disabled = true;
+    btn.textContent = '登录中…';
+    try {
+      const data = await api('/api/relay/login', {
+        method: 'POST',
+        body: { username, password, endpoint },
+      });
+      $('relay-password').value = '';
+      renderConnectivity(data);
+      await loadWeixinStatus();
+      toast('5G 云中继登录成功');
+    } catch (e) {
+      toast(e.message || '登录失败');
+    } finally {
+      btn.disabled = false;
+      btn.textContent = '登录并上线 5G';
+    }
+  });
+
+  $('btn-relay-toggle').addEventListener('click', async () => {
+    const nextEnabled = $('btn-relay-toggle').dataset.enabled !== '1';
+    try {
+      const data = await api('/api/relay/toggle', { method: 'POST', body: { enabled: nextEnabled } });
+      renderConnectivity(data);
+      toast(nextEnabled ? '已开启 5G 云中继' : '已暂停 5G 云中继');
+    } catch (e) { toast(e.message || '切换失败'); }
+  });
+
+  $('btn-relay-logout').addEventListener('click', async () => {
+    try {
+      const data = await api('/api/relay/logout', { method: 'POST', body: {} });
+      renderConnectivity(data);
+      await loadWeixinStatus();
+      toast('已退出云账号');
+    } catch (e) { toast(e.message || '退出失败'); }
+  });
+
+  $('btn-lan-toggle').addEventListener('click', async () => {
+    const nextEnabled = $('btn-lan-toggle').dataset.enabled !== '1';
+    try {
+      const data = await api('/api/lan/toggle', { method: 'POST', body: { enabled: nextEnabled } });
+      renderConnectivity(data);
+      toast(nextEnabled ? '已开启局域网 9901 网关' : '已关闭局域网 9901 网关');
+    } catch (e) { toast(e.message || '切换失败'); }
+  });
+
+  $('btn-lan-pair').addEventListener('click', async () => {
+    try {
+      const res = await api('/api/pair/start', { method: 'POST', body: {} });
+      const box = $('conn-pair-box');
+      const addrs = Array.isArray(res.addresses) && res.addresses.length ? res.addresses.join(' / ') : '当前无局域网地址';
+      box.innerHTML = '';
+      const codeEl = document.createElement('span');
+      codeEl.className = 'pair-code';
+      codeEl.textContent = res.code || '';
+      const txt = document.createElement('span');
+      txt.textContent = `5 分钟内一次有效 · 手机电脑地址：${addrs}`;
+      box.append(codeEl, txt);
+      box.hidden = false;
+    } catch (e) { toast(e.message || '生成配对码失败'); }
+  });
+
+  window.__paSelectTask = (taskId) => {
+    if (!taskId) return;
+    switchView('tasks');
+    selectTask(taskId);
+  };
+
   loadHealthAndRunners();
   loadTasks();
   loadPhoneFiles();
   loadWeixinStatus();
   loadToolsPolicies();
+  loadConnectivity();
   setInterval(loadTasks, 4000);
+  setInterval(loadConnectivity, 10000);
 })();

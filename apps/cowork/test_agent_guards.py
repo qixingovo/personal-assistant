@@ -324,3 +324,99 @@ def test_firecrawl_client_and_approval_gate(tmp_path: Path):
     assert len(approvals_asked) == 2
     assert (worker / 'workspace' / 'ok.txt').is_file()
     assert not (worker / 'workspace' / 'deny.txt').exists()
+
+
+def test_unified_relay_manager_and_desktop_summary(tmp_path: Path, monkeypatch):
+    import relay_worker
+
+    class FakeHttpResp:
+        ok = True
+        status_code = 200
+        content = b'1'
+
+        def __init__(self, payload):
+            self._payload = payload
+
+        def json(self):
+            return self._payload
+
+    def fake_post(url, json=None, headers=None, timeout=15):
+        if url.endswith('/auth/login'):
+            return FakeHttpResp({'token': 'tok-secret-value', 'user': {'username': 'alice'}})
+        if url.endswith('/workbench/heartbeat'):
+            return FakeHttpResp({'ok': True})
+        return FakeHttpResp({'ok': True})
+
+    monkeypatch.setattr(relay_worker.requests, 'post', fake_post)
+    monkeypatch.setenv('COWORK_DATA_DIR', str(tmp_path))
+    monkeypatch.setenv('COWORK_EMBEDDED_SERVICES', '0')
+
+    svc = Workbench(data=tmp_path / 'data', library=tmp_path / 'lib')
+    app = make_app(service=svc, enable_embedded_services=False)
+    with TestClient(app, base_url='http://127.0.0.1') as client:
+        # 5G 中继登录与脱敏状态验证
+        res_login = client.post('/api/relay/login', json={'username': 'alice', 'password': 'password123'})
+        assert res_login.status_code == 200
+        body = res_login.json()
+        assert body['relay']['logged_in'] is True
+        assert body['relay']['username'] == 'alice'
+        assert body['relay']['status'] == 'online'
+        assert 'tok-secret-value' not in json.dumps(body)
+
+        # 暂停与恢复
+        res_pause = client.post('/api/relay/toggle', json={'enabled': False})
+        assert res_pause.status_code == 200
+        assert res_pause.json()['relay']['status'] == 'paused'
+
+        # 任务列表与待审批摘要供桌面托盘/通知轮询
+        created = client.post(
+            '/api/tasks',
+            json={'title': 'Desktop summary check', 'prompt': 'ping', 'kind': 'coding', 'autorun': False},
+        ).json()
+        tid = created['id']
+        svc.upsert_relay_task(tid, 'Desktop summary check', 'ping', 'completed', final='ok')
+        summary = client.get('/api/desktop/summary')
+        assert summary.status_code == 200
+        s_json = summary.json()
+        assert s_json['status'] == 'ok'
+        assert any(t['id'] == tid and t['status'] == 'completed' for t in s_json['recent_finished'])
+
+        # 退出登录清理会话
+        res_out = client.post('/api/relay/logout', json={})
+        assert res_out.status_code == 200
+        assert res_out.json()['relay']['logged_in'] is False
+
+
+def test_server_web_search_endpoint(tmp_path: Path, monkeypatch):
+    import server as srv_mod
+
+    class FakeSearchResp:
+        ok = True
+        status_code = 200
+        content = b'1'
+
+        def json(self):
+            return {
+                'success': True,
+                'data': {
+                    'web': [
+                        {'url': 'https://example.org/a', 'title': 'Result A', 'description': 'Desc A'}
+                    ]
+                },
+            }
+
+    save_firecrawl_config(tmp_path / 'data', base_url='https://api.firecrawl.dev', api_key='fc-demo')
+    monkeypatch.setattr(
+        srv_mod,
+        'firecrawl_search',
+        lambda q, **kw: firecrawl_search(q, http_post=lambda *a, **k: FakeSearchResp(), **kw),
+    )
+    svc = Workbench(data=tmp_path / 'data', library=tmp_path / 'lib')
+    app = make_app(service=svc, enable_embedded_services=False)
+    with TestClient(app, base_url='http://127.0.0.1') as client:
+        res = client.post('/api/web/search', json={'query': 'tauri v2', 'limit': 3})
+        assert res.status_code == 200
+        body = res.json()
+        assert body['query'] == 'tauri v2'
+        assert len(body['results']) == 1
+        assert body['results'][0]['title'] == 'Result A'

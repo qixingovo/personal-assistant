@@ -31,9 +31,19 @@ except ImportError:
     from apps.cowork.agent_guards import ApprovalTokenRegistry, BranchLockCollision, BranchLockManager, TaskPacket, VALID_ROLES
 
 try:
-    from firecrawl_client import save_firecrawl_config, view_firecrawl_config
+    from firecrawl_client import firecrawl_search, save_firecrawl_config, view_firecrawl_config
 except ImportError:
-    from apps.cowork.firecrawl_client import save_firecrawl_config, view_firecrawl_config
+    from apps.cowork.firecrawl_client import firecrawl_search, save_firecrawl_config, view_firecrawl_config
+
+try:
+    from relay_worker import DEFAULT_ENDPOINT as RELAY_DEFAULT_ENDPOINT, RelayManager
+except ImportError:
+    from apps.cowork.relay_worker import DEFAULT_ENDPOINT as RELAY_DEFAULT_ENDPOINT, RelayManager
+
+try:
+    from mobile_gateway import LanGatewayManager
+except ImportError:
+    from apps.cowork.mobile_gateway import LanGatewayManager
 
 DEFAULT_TOOL_POLICIES: dict[str, str] = {
     'run_command': 'auto',
@@ -1021,13 +1031,65 @@ class PairClaim(BaseModel):
     code: str = Field(min_length=6, max_length=12)
 
 
-def make_app(service=None, lan=False, token=None):
+class RelayLoginBody(BaseModel):
+    username: str = Field(min_length=3, max_length=64)
+    password: str = Field(min_length=6, max_length=256)
+    endpoint: str | None = Field(default=None, max_length=512)
+
+
+class ToggleBody(BaseModel):
+    enabled: bool
+
+
+class WebSearchBody(BaseModel):
+    query: str = Field(min_length=1, max_length=256)
+    limit: int = Field(default=5, ge=1, le=8)
+
+
+_SINGLE_INSTANCE_LOCK_FH = None
+
+
+def _acquire_single_instance_lock(data_dir: Path) -> bool:
+    global _SINGLE_INSTANCE_LOCK_FH
+    data_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = data_dir / 'workbench.lock'
+    fh = lock_path.open('a+', encoding='utf-8')
+    try:
+        if os.name == 'nt':
+            import msvcrt
+            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        fh.close()
+        return False
+    _SINGLE_INSTANCE_LOCK_FH = fh
+    return True
+
+
+def make_app(service=None, lan=False, token=None, enable_embedded_services=None):
     @asynccontextmanager
     async def lifespan(app):
         app.state.service = service or Workbench()
         app.state.service.start()
-        yield
-        app.state.service.stop()
+        embed = (
+            bool(enable_embedded_services)
+            if enable_embedded_services is not None
+            else (os.environ.get('COWORK_EMBEDDED_SERVICES') == '1')
+        )
+        app.state.embedded_services = bool(embed and not lan)
+        app.state.relay = RelayManager(app.state.service)
+        app.state.lan_gateway = LanGatewayManager(app.state.service.data)
+        if app.state.embedded_services:
+            app.state.relay.start()
+            app.state.lan_gateway.start()
+        try:
+            yield
+        finally:
+            app.state.lan_gateway.stop()
+            app.state.relay.stop()
+            app.state.service.stop()
 
     app = FastAPI(lifespan=lifespan)
 
@@ -1181,13 +1243,148 @@ def make_app(service=None, lan=False, token=None):
     def health(request: Request):
         import socket
         mode = svc(request).coding_runner_mode()
+        relay_st = request.app.state.relay.status_view()
+        lan_st = request.app.state.lan_gateway.status_view()
         return {
             'status': 'ok',
             'host': socket.gethostname(),
             'execution': f'{mode}+cowagent',
             'coding_runner': mode,
             'isolation': 'dsh workspace-write + per-task git workspace' if mode == 'dsh' else 'per-task git workspace; not OS sandbox',
+            'unified': True,
+            'relay_status': relay_st['status'],
+            'lan_running': lan_st['running'],
         }
+
+    def _connectivity_payload(request: Request) -> dict:
+        import socket
+        return {
+            'relay': request.app.state.relay.status_view(),
+            'lan': request.app.state.lan_gateway.status_view(lan_addresses()),
+            'host': socket.gethostname(),
+            'embedded': bool(getattr(request.app.state, 'embedded_services', False)),
+        }
+
+    @app.get('/api/connectivity')
+    def connectivity_get(request: Request):
+        if lan:
+            raise HTTPException(403, '仅限本机桌面端访问')
+        return _connectivity_payload(request)
+
+    @app.post('/api/relay/login')
+    def relay_login(body: RelayLoginBody, request: Request):
+        if lan:
+            raise HTTPException(403, '仅限本机桌面端操作')
+        try:
+            request.app.state.relay.login(
+                body.username,
+                body.password,
+                endpoint=(body.endpoint or RELAY_DEFAULT_ENDPOINT),
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+        except RuntimeError as exc:
+            raise HTTPException(401, str(exc))
+        except Exception as exc:
+            raise HTTPException(502, f'云账号登录失败：{str(exc)[:140]}')
+        if getattr(request.app.state, 'embedded_services', False):
+            request.app.state.relay.start()
+        return _connectivity_payload(request)
+
+    @app.post('/api/relay/logout')
+    def relay_logout(request: Request):
+        if lan:
+            raise HTTPException(403, '仅限本机桌面端操作')
+        request.app.state.relay.logout()
+        return _connectivity_payload(request)
+
+    @app.post('/api/relay/toggle')
+    def relay_toggle(body: ToggleBody, request: Request):
+        if lan:
+            raise HTTPException(403, '仅限本机桌面端操作')
+        request.app.state.relay.set_enabled(body.enabled)
+        if body.enabled and getattr(request.app.state, 'embedded_services', False):
+            request.app.state.relay.start()
+        return _connectivity_payload(request)
+
+    @app.post('/api/lan/toggle')
+    def lan_toggle(body: ToggleBody, request: Request):
+        if lan:
+            raise HTTPException(403, '仅限本机桌面端操作')
+        request.app.state.lan_gateway.set_enabled(body.enabled)
+        return _connectivity_payload(request)
+
+    @app.get('/api/desktop/summary')
+    def desktop_summary(request: Request):
+        if lan:
+            raise HTTPException(403, '仅限本机桌面端访问')
+        service = svc(request)
+        tasks = [t for t in service.tasks() if t.get('kind') != 'chat']
+        by_id = {t['id']: t for t in tasks}
+        ongoing = [
+            {'id': t['id'], 'title': t['title'], 'status': t['status']}
+            for t in tasks
+            if t.get('status') in ('running', 'queued', 'cancelling')
+        ][:10]
+        finished = sorted(
+            [t for t in tasks if t.get('status') in ('completed', 'failed')],
+            key=lambda x: str(x.get('updated_at') or ''),
+            reverse=True,
+        )[:20]
+        recent_finished = [
+            {'id': t['id'], 'title': t['title'], 'status': t['status'], 'updated_at': t.get('updated_at') or ''}
+            for t in finished
+        ]
+        pending_approvals = []
+        with service.lock:
+            for tid, bucket in service.pending_approvals.items():
+                tmeta = by_id.get(tid) or {}
+                ttitle = str(tmeta.get('title') or tid)
+                for item in bucket.values():
+                    if item.get('status') == 'pending':
+                        pending_approvals.append({
+                            'task_id': tid,
+                            'task_title': ttitle,
+                            'token_id': item['token_id'],
+                            'tool': item['tool'],
+                            'args_summary': item['args_summary'],
+                            'reason': item['reason'],
+                        })
+        relay_st = request.app.state.relay.status_view()
+        lan_st = request.app.state.lan_gateway.status_view()
+        return {
+            'status': 'ok',
+            'relay': {
+                'status': relay_st['status'],
+                'username': relay_st['username'],
+                'enabled': relay_st['enabled'],
+                'active_tasks': relay_st['active_tasks'],
+            },
+            'lan': {
+                'running': lan_st['running'],
+                'enabled': lan_st['enabled'],
+                'port': lan_st['port'],
+            },
+            'ongoing_tasks': ongoing,
+            'recent_finished': recent_finished,
+            'pending_approvals': pending_approvals,
+        }
+
+    @app.post('/api/web/search')
+    def web_search(body: WebSearchBody, request: Request):
+        if lan:
+            raise HTTPException(403, '仅限本机桌面端调用')
+        try:
+            return firecrawl_search(
+                body.query,
+                limit=body.limit,
+                scrape_markdown=False,
+                data_dir=svc(request).data,
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+        except Exception as exc:
+            raise HTTPException(502, str(exc)[:300] or 'Firecrawl 网页检索失败')
 
     @app.get('/api/chat')
     def chat(request: Request):
@@ -1488,5 +1685,11 @@ def make_app(service=None, lan=False, token=None):
 app = make_app()
 
 if __name__ == '__main__':
+    import sys
     import uvicorn
-    uvicorn.run(app, host='127.0.0.1', port=9900, log_level='info')
+
+    if os.environ.get('COWORK_ALLOW_MULTI') != '1' and not _acquire_single_instance_lock(DATA):
+        print('Personal Assistant 统一后端已在运行中，跳过重复启动。')
+        sys.exit(0)
+    os.environ.setdefault('COWORK_EMBEDDED_SERVICES', '1')
+    uvicorn.run(make_app(enable_embedded_services=True), host='127.0.0.1', port=9900, log_level='info')

@@ -1,0 +1,13 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Default capabilities for Personal Assistant Desktop",
+  "windows": ["main", "quickbar", "capsule"],
+  "permissions": [
+    "core:default",
+    "notification:default",
+    "autostart:default",
+    "window-state:default",
+    "global-shortcut:default"
+  ]
+}

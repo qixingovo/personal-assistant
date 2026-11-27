@@ -1,0 +1,14 @@
+{
+  "name": "personal-assistant-desktop",
+  "version": "0.15.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "tauri": "tauri",
+    "dev": "node scripts/tauri-run.mjs dev",
+    "build": "node scripts/tauri-run.mjs build"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2"
+  }
+}

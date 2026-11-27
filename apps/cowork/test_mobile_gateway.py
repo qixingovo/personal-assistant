@@ -30,3 +30,7 @@ def test_gateway_token_and_path_allowlist(monkeypatch):
         assert c.post('/api/tasks/task-1/steer', headers=headers, json={'message': 'hi'}).status_code == 200
         assert c.get('/api/tasks/task-1/approvals', headers=headers).status_code == 200
         assert c.post('/api/tasks/task-1/approvals/apr_123', headers=headers, json={'decision': 'approve'}).status_code == 200
+        assert c.get('/api/connectivity', headers=headers).status_code == 403
+        assert c.post('/api/relay/login', headers=headers, json={'username': 'u', 'password': 'secret'}).status_code == 403
+        assert c.get('/api/desktop/summary', headers=headers).status_code == 403
+        assert c.post('/api/web/search', headers=headers, json={'query': 'test'}).status_code == 403

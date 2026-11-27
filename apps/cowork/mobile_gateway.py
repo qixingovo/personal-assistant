@@ -7,6 +7,8 @@ import ipaddress
 import json
 import os
 import secrets
+import threading
+import time
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -73,6 +75,118 @@ async def proxy(path: str, request: Request):
                         media_type='application/json', headers={'Cache-Control': 'no-store'})
     except requests.RequestException:
         return JSONResponse({'error': '电脑工作台未连接，请先启动 9900 后端'}, status_code=502)
+
+
+class LanGatewayManager:
+    """In-process lifecycle manager for the LAN-only mobile gateway (port 9901)."""
+
+    def __init__(self, data_dir: Path | None = None, port: int = 9901) -> None:
+        self.data_dir = Path(data_dir) if data_dir is not None else (ROOT / 'cowork-data')
+        self.config_path = self.data_dir / 'connectivity-config.json'
+        self.port = int(port)
+        self._lock = threading.Lock()
+        self._thread: threading.Thread | None = None
+        self._server = None
+        self._running = False
+        self._last_error = ''
+        self._enabled = bool(self._read_cfg().get('lan_enabled', True))
+
+    def _read_cfg(self) -> dict:
+        if not self.config_path.is_file():
+            return {}
+        try:
+            data = json.loads(self.config_path.read_text(encoding='utf-8'))
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    def _write_enabled(self, enabled: bool) -> None:
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        cur = self._read_cfg()
+        cur['lan_enabled'] = bool(enabled)
+        tmp = self.config_path.with_suffix('.tmp')
+        tmp.write_text(json.dumps(cur, ensure_ascii=False, indent=2), encoding='utf-8')
+        os.replace(tmp, self.config_path)
+
+    def start(self) -> None:
+        with self._lock:
+            if not self._enabled:
+                return
+            if self._thread and self._thread.is_alive():
+                return
+            mobile_token()
+            import uvicorn
+
+            cfg = uvicorn.Config(app, host='0.0.0.0', port=self.port, log_level='warning', access_log=False)
+            srv = uvicorn.Server(cfg)
+            self._server = srv
+            self._last_error = ''
+
+            def _serve() -> None:
+                try:
+                    srv.run()
+                except BaseException as exc:
+                    with self._lock:
+                        self._last_error = f'局域网网关启动失败：{str(exc)[:140]}'
+                        self._running = False
+                finally:
+                    with self._lock:
+                        if self._server is srv:
+                            self._running = False
+
+            th = threading.Thread(target=_serve, name='pa-lan-gateway', daemon=True)
+            self._thread = th
+            th.start()
+
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline:
+            if getattr(srv, 'started', False):
+                with self._lock:
+                    self._running = True
+                    self._last_error = ''
+                return
+            if not th.is_alive():
+                with self._lock:
+                    if not self._last_error:
+                        self._last_error = f'端口 {self.port} 已被占用或无法监听'
+                return
+            time.sleep(0.05)
+
+    def stop(self) -> None:
+        with self._lock:
+            srv = self._server
+            th = self._thread
+        if srv is not None:
+            srv.should_exit = True
+        if th is not None and th.is_alive():
+            th.join(timeout=2.5)
+        with self._lock:
+            self._server = None
+            self._thread = None
+            self._running = False
+
+    def set_enabled(self, enabled: bool) -> dict:
+        self._write_enabled(enabled)
+        with self._lock:
+            self._enabled = bool(enabled)
+            self._last_error = ''
+        if enabled:
+            self.start()
+        else:
+            self.stop()
+        return self.status_view()
+
+    def status_view(self, addresses: list[str] | None = None) -> dict:
+        with self._lock:
+            alive = bool(self._thread and self._thread.is_alive() and getattr(self._server, 'started', False))
+            self._running = alive
+            return {
+                'enabled': self._enabled,
+                'running': alive,
+                'port': self.port,
+                'addresses': list(addresses or []),
+                'last_error': self._last_error,
+            }
 
 
 if __name__ == '__main__':

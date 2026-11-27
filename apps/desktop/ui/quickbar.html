@@ -1,0 +1,336 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>快速输入</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --bg: #ffffff;
+      --soft: #f3f7fb;
+      --border: #d7e2ee;
+      --ink: #1b2735;
+      --muted: #5f7184;
+      --primary: #2b5d88;
+      --primary-soft: #e8f1fa;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: transparent;
+      font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      color: var(--ink);
+    }
+    .shell {
+      height: 100%;
+      display: flex;
+      flex-direction: column;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 12px 14px;
+    }
+    .input-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      background: var(--soft);
+      border: 1px solid var(--border);
+      border-radius: 11px;
+      padding: 8px 10px;
+    }
+    .input-row:focus-within {
+      background: #ffffff;
+      border-color: var(--primary);
+    }
+    .brand-dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 99px;
+      background: #4caf6a;
+      flex-shrink: 0;
+    }
+    #q-input {
+      flex: 1;
+      border: 0;
+      outline: none;
+      background: transparent;
+      font: 14.5px inherit;
+      color: var(--ink);
+    }
+    .btn-send {
+      border: 0;
+      border-radius: 8px;
+      padding: 6px 12px;
+      background: var(--primary);
+      color: #ffffff;
+      font: 12.5px inherit;
+      font-weight: 600;
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+    .btn-send:disabled { opacity: 0.55; cursor: default; }
+    .toolbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-top: 9px;
+    }
+    .chips { display: flex; flex-wrap: wrap; gap: 6px; }
+    .chip {
+      border: 1px solid var(--border);
+      background: var(--soft);
+      color: var(--muted);
+      border-radius: 99px;
+      padding: 3px 10px;
+      font: 12px inherit;
+      cursor: pointer;
+    }
+    .chip.active {
+      background: var(--primary-soft);
+      border-color: var(--primary);
+      color: var(--primary);
+      font-weight: 600;
+    }
+    .hint { font-size: 11.5px; color: var(--muted); white-space: nowrap; }
+    #status-line {
+      margin-top: 6px;
+      font-size: 12px;
+      color: var(--muted);
+      min-height: 18px;
+    }
+    #status-line.err { color: #b42318; }
+    #results {
+      margin-top: 8px;
+      flex: 1;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .res-item {
+      border: 1px solid var(--border);
+      background: var(--soft);
+      border-radius: 10px;
+      padding: 8px 10px;
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .res-main { flex: 1; min-width: 0; cursor: pointer; }
+    .res-title {
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--primary);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .res-url {
+      font-size: 11px;
+      color: var(--muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .res-snippet {
+      margin-top: 2px;
+      font-size: 12px;
+      color: var(--ink);
+      display: -webkit-box;
+      -webkit-line-clamp: 2;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+    }
+    .btn-mini {
+      border: 1px solid var(--border);
+      background: #ffffff;
+      color: var(--ink);
+      border-radius: 7px;
+      padding: 4px 8px;
+      font: 11.5px inherit;
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+    .btn-mini:hover { border-color: var(--primary); color: var(--primary); }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <form id="q-form" class="input-row">
+      <span class="brand-dot" aria-hidden="true"></span>
+      <input id="q-input" type="text" placeholder="输入任务直接派发，或输入 /s 关键词 用 Firecrawl 秒查…" autocomplete="off">
+      <button id="btn-submit" class="btn-send" type="submit">执行</button>
+    </form>
+    <div class="toolbar">
+      <div class="chips" id="mode-chips">
+        <button class="chip active" data-mode="implement" type="button">开发</button>
+        <button class="chip" data-mode="pipeline" type="button">三阶段流水线</button>
+        <button class="chip" data-mode="explore" type="button">只读探索</button>
+        <button class="chip" data-mode="search" type="button">🔍 Firecrawl 秒查</button>
+      </div>
+      <span class="hint">Enter 提交 · Esc 收起</span>
+    </div>
+    <div id="status-line">按下 Enter 直接在桌面工作台创建并运行任务</div>
+    <div id="results" hidden></div>
+  </div>
+  <script>
+    (() => {
+      const invoke = (cmd, args = {}) => window.__TAURI__.core.invoke(cmd, args);
+      const listen = (ev, cb) => window.__TAURI__.event.listen(ev, cb);
+
+      let mode = 'implement';
+      const input = document.getElementById('q-input');
+      const btnSubmit = document.getElementById('btn-submit');
+      const statusLine = document.getElementById('status-line');
+      const resultsBox = document.getElementById('results');
+      const chips = Array.from(document.querySelectorAll('#mode-chips .chip'));
+
+      function setMode(next) {
+        mode = next;
+        chips.forEach((c) => c.classList.toggle('active', c.dataset.mode === next));
+        btnSubmit.textContent = next === 'search' ? '检索' : '执行';
+        if (next === 'search') {
+          statusLine.className = '';
+          statusLine.textContent = '使用本机 Firecrawl 配置实时检索公开网页';
+        } else {
+          statusLine.className = '';
+          statusLine.textContent = '按下 Enter 直接在桌面工作台创建并运行任务';
+        }
+      }
+
+      chips.forEach((c) => c.addEventListener('click', () => {
+        setMode(c.dataset.mode);
+        input.focus();
+      }));
+
+      input.addEventListener('input', () => {
+        const val = input.value.trimStart();
+        if (/^\/(?:s|search)\s+/i.test(val) && mode !== 'search') {
+          setMode('search');
+        }
+      });
+
+      document.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Escape') {
+          ev.preventDefault();
+          invoke('quickbar_hide');
+        }
+      });
+
+      function resetQuickbar() {
+        resultsBox.hidden = true;
+        resultsBox.innerHTML = '';
+        statusLine.className = '';
+        if (mode === 'search') {
+          statusLine.textContent = '使用本机 Firecrawl 配置实时检索公开网页';
+        } else {
+          statusLine.textContent = '按下 Enter 直接在桌面工作台创建并运行任务';
+        }
+        invoke('quickbar_set_height', { height: 152 });
+      }
+
+      listen('quickbar-focus', () => {
+        if (!resultsBox.children.length) {
+          invoke('quickbar_set_height', { height: 152 });
+        }
+        setTimeout(() => {
+          input.focus();
+          input.select();
+        }, 20);
+      });
+
+      async function createTaskFromPrompt(promptText, titleText) {
+        const role = mode === 'pipeline' ? 'implement' : (mode === 'explore' ? 'explore' : 'implement');
+        const pipeline = mode === 'pipeline';
+        await invoke('quickbar_create_task', {
+          title: titleText.slice(0, 60),
+          prompt: promptText,
+          role,
+          pipeline,
+          autorun: true,
+        });
+        input.value = '';
+        resetQuickbar();
+      }
+
+      document.getElementById('q-form').addEventListener('submit', async (ev) => {
+        ev.preventDefault();
+        const raw = input.value.trim();
+        if (!raw) return;
+
+        const isSlashSearch = /^\/(?:s|search)\s+(.+)$/i.exec(raw);
+        const searchQuery = isSlashSearch ? isSlashSearch[1].trim() : (mode === 'search' ? raw : '');
+
+        btnSubmit.disabled = true;
+        statusLine.className = '';
+
+        try {
+          if (searchQuery) {
+            statusLine.textContent = `正在用 Firecrawl 检索「${searchQuery}」…`;
+            const res = await invoke('quickbar_web_search', { query: searchQuery });
+            const items = Array.isArray(res && res.results) ? res.results : [];
+            resultsBox.innerHTML = '';
+            if (!items.length) {
+              resultsBox.hidden = true;
+              statusLine.textContent = '未检索到公开网页结果';
+              await invoke('quickbar_set_height', { height: 152 });
+              return;
+            }
+            items.slice(0, 5).forEach((item) => {
+              const row = document.createElement('div');
+              row.className = 'res-item';
+              const main = document.createElement('div');
+              main.className = 'res-main';
+              main.addEventListener('click', () => {
+                if (item.url) invoke('open_external_url', { url: item.url });
+              });
+              const t = document.createElement('div');
+              t.className = 'res-title';
+              t.textContent = item.title || item.url || '无标题网页';
+              const u = document.createElement('div');
+              u.className = 'res-url';
+              u.textContent = item.url || '';
+              const s = document.createElement('div');
+              s.className = 'res-snippet';
+              const h = Array.isArray(item.highlights) && item.highlights.length ? item.highlights[0] : '';
+              s.textContent = h || item.snippet || '';
+              main.append(t, u, s);
+
+              const act = document.createElement('button');
+              act.type = 'button';
+              act.className = 'btn-mini';
+              act.textContent = '转成任务';
+              act.addEventListener('click', async (e) => {
+                e.stopPropagation();
+                await createTaskFromPrompt(
+                  `请参考该资料继续处理并汇总要点：\n标题：${item.title || ''}\n链接：${item.url || ''}\n摘要：${s.textContent}`,
+                  `调研：${item.title || searchQuery}`
+                );
+              });
+              row.append(main, act);
+              resultsBox.appendChild(row);
+            });
+            resultsBox.hidden = false;
+            statusLine.textContent = `命中 ${items.length} 条结果 · 点击标题在浏览器打开`;
+            await invoke('quickbar_set_height', { height: 420 });
+          } else {
+            statusLine.textContent = '正在创建并启动任务…';
+            await createTaskFromPrompt(raw, raw.split(/\r?\n/)[0] || '快捷任务');
+          }
+        } catch (err) {
+          statusLine.className = 'err';
+          statusLine.textContent = String(err || '操作失败');
+        } finally {
+          btnSubmit.disabled = false;
+        }
+      });
+    })();
+  </script>
+</body>
+</html>

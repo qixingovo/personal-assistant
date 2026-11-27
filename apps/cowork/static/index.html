@@ -7,8 +7,8 @@
   <meta name="theme-color" content="#f6f9fd">
   <title>个人助理 · 桌面端</title>
   <link rel="icon" href="/static/app.ico">
-  <link rel="stylesheet" href="/static/style.css?v=20261127-1">
-  <script src="/static/app.js?v=20261127-1" defer></script>
+  <link rel="stylesheet" href="/static/style.css?v=20261127-2">
+  <script src="/static/app.js?v=20261127-2" defer></script>
 </head>
 <body>
   <div class="app">
@@ -64,6 +64,10 @@
       </div>
 
       <div class="sb-footer">
+        <button id="btn-connectivity" class="weixin-btn" type="button" title="管理 5G 云中继同账号在线与局域网 9901 直连">
+          <span>☁ 5G 与手机连接</span>
+          <span id="relay-badge" class="weixin-badge offline">检测中</span>
+        </button>
         <button id="btn-weixin" class="weixin-btn" type="button" title="绑定腾讯官方 OpenClaw 微信 ClawBot（扫码即可 24×7 对话、远程派电脑任务）">
           <span>💬 微信 ClawBot</span>
           <span id="weixin-badge" class="weixin-badge">未绑定</span>
@@ -302,6 +306,55 @@
         <button id="btn-weixin-start" class="btn primary sm" type="button">生成绑定二维码</button>
         <button id="btn-weixin-disconnect" class="btn danger sm" type="button" hidden>解绑微信</button>
         <button type="button" class="btn ghost" data-close="weixin-dialog">关闭</button>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="connectivity-dialog">
+    <div class="dialog-form">
+      <h2>☁ 5G 云中继与手机连接</h2>
+      <p class="dialog-hint">5G 云中继与局域网直连（端口 9901）已集成在当前桌面端统一进程内，出门切 5G 也能实时派单、查看进度、运行中纠偏与工具审批。</p>
+      <div class="connectivity-card">
+        <div class="connectivity-head">
+          <strong>5G 云中继（外网远程）</strong>
+          <span id="conn-relay-pill" class="weixin-badge offline">检测中</span>
+        </div>
+        <div id="conn-relay-detail" class="connectivity-meta">正在获取 5G 中继状态…</div>
+        <div id="conn-relay-error" class="connectivity-err" hidden></div>
+        <div class="dialog-ops" style="justify-content:flex-start;margin-top:6px;">
+          <button id="btn-relay-toggle" class="btn ghost sm" type="button">暂停 5G</button>
+          <button id="btn-relay-logout" class="btn danger sm" type="button" hidden>退出云账号</button>
+        </div>
+        <form id="relay-login-form" class="connectivity-login">
+          <div class="connectivity-subtitle">登录与手机端相同的个人助理账号（仅本地加密派生鉴权，不存明文密码）</div>
+          <label>云中继地址
+            <input id="relay-endpoint" type="url" value="https://photo.qixingovo.cn/pa-backup/v1" placeholder="https://photo.qixingovo.cn/pa-backup/v1" autocomplete="off">
+          </label>
+          <div class="dialog-row">
+            <label>账号用户名
+              <input id="relay-username" placeholder="与手机端一致的用户名" autocomplete="username">
+            </label>
+            <label>密码
+              <input id="relay-password" type="password" placeholder="至少 6 位" autocomplete="current-password">
+            </label>
+          </div>
+          <button id="btn-relay-login" class="btn primary sm" type="submit">登录并上线 5G</button>
+        </form>
+      </div>
+      <div class="connectivity-card">
+        <div class="connectivity-head">
+          <strong>局域网直连（Wi-Fi 端口 9901）</strong>
+          <span id="conn-lan-pill" class="weixin-badge offline">检测中</span>
+        </div>
+        <div id="conn-lan-detail" class="connectivity-meta">正在检查局域网地址…</div>
+        <div id="conn-pair-box" class="pair-box" hidden></div>
+        <div class="dialog-ops" style="justify-content:flex-start;margin-top:6px;">
+          <button id="btn-lan-toggle" class="btn ghost sm" type="button">关闭局域网</button>
+          <button id="btn-lan-pair" class="btn primary sm" type="button">生成 6 位配对码</button>
+        </div>
+      </div>
+      <div class="dialog-ops">
+        <button type="button" class="btn ghost" data-close="connectivity-dialog">关闭</button>
       </div>
     </div>
   </dialog>

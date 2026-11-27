@@ -1,0 +1,258 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>任务状态</title>
+  <style>
+    :root { color-scheme: light; }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: transparent;
+      font: 13px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    }
+    .card {
+      height: 100%;
+      border-radius: 13px;
+      padding: 11px 13px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      border: 1px solid #d5e2ef;
+      background: #ffffff;
+      color: #1f2d3d;
+    }
+    .card.approval {
+      background: #fff9ec;
+      border-color: #f3c874;
+      color: #6b3f00;
+    }
+    .head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-weight: 600;
+    }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12.5px;
+    }
+    .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 99px;
+      background: #2b5d88;
+      animation: pulse 1.4s infinite ease-in-out;
+    }
+    .card.approval .dot { background: #d97706; }
+    @keyframes pulse {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.45; transform: scale(0.85); }
+    }
+    .title {
+      font-size: 13px;
+      font-weight: 600;
+      color: #1b2735;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      margin-top: 3px;
+    }
+    .args {
+      margin-top: 5px;
+      padding: 5px 8px;
+      border-radius: 8px;
+      background: rgba(255, 255, 255, 0.85);
+      border: 1px solid rgba(217, 119, 6, 0.25);
+      font: 11.5px/1.35 ui-monospace, Consolas, monospace;
+      color: #2f3b48;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .reason {
+      font-size: 11.5px;
+      color: #7c4a03;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      margin-top: 3px;
+    }
+    .actions {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      margin-top: 8px;
+    }
+    .btn {
+      border: 1px solid #d5e2ef;
+      background: #ffffff;
+      color: #1f2d3d;
+      border-radius: 8px;
+      padding: 4px 10px;
+      font: 12px inherit;
+      font-weight: 500;
+      cursor: pointer;
+    }
+    .btn.primary {
+      background: #2b5d88;
+      border-color: #2b5d88;
+      color: #ffffff;
+    }
+    .btn.approve {
+      background: #15803d;
+      border-color: #15803d;
+      color: #ffffff;
+    }
+    .btn.deny {
+      background: #fdecec;
+      border-color: #f3b5b5;
+      color: #b42318;
+    }
+    .btn-close {
+      border: 0;
+      background: transparent;
+      color: #6b7c8f;
+      font-size: 15px;
+      cursor: pointer;
+      line-height: 1;
+      padding: 2px 4px;
+    }
+    .btn:disabled { opacity: 0.55; cursor: default; }
+  </style>
+</head>
+<body>
+  <div id="card" class="card">
+    <div id="content"></div>
+  </div>
+  <script>
+    (() => {
+      const invoke = (cmd, args = {}) => window.__TAURI__.core.invoke(cmd, args);
+      const listen = (ev, cb) => window.__TAURI__.event.listen(ev, cb);
+
+      const card = document.getElementById('card');
+      const content = document.getElementById('content');
+
+      function render(snap) {
+        const approvals = Array.isArray(snap && snap.approvals) ? snap.approvals : [];
+        const ongoing = Array.isArray(snap && snap.ongoing) ? snap.ongoing : [];
+        content.innerHTML = '';
+
+        if (approvals.length > 0) {
+          const ap = approvals[0];
+          card.className = 'card approval';
+
+          const head = document.createElement('div');
+          head.className = 'head';
+          const badge = document.createElement('span');
+          badge.className = 'badge';
+          badge.innerHTML = '<i class="dot"></i><span>需要工具审批</span>';
+          const count = document.createElement('span');
+          count.style.fontSize = '11.5px';
+          count.textContent = approvals.length > 1 ? `待处理 ${approvals.length} 项` : ap.tool;
+          head.append(badge, count);
+
+          const title = document.createElement('div');
+          title.className = 'title';
+          title.textContent = `${ap.task_title || '电脑任务'} · ${ap.tool}`;
+
+          const args = document.createElement('div');
+          args.className = 'args';
+          args.textContent = ap.args_summary || '(无参数摘要)';
+
+          const reason = document.createElement('div');
+          reason.className = 'reason';
+          reason.textContent = ap.reason || '按当前安全策略需确认后执行';
+
+          const actions = document.createElement('div');
+          actions.className = 'actions';
+
+          const btnApprove = document.createElement('button');
+          btnApprove.type = 'button';
+          btnApprove.className = 'btn approve';
+          btnApprove.textContent = '仅批准这一次';
+
+          const btnDeny = document.createElement('button');
+          btnDeny.type = 'button';
+          btnDeny.className = 'btn deny';
+          btnDeny.textContent = '拒绝';
+
+          const btnFocus = document.createElement('button');
+          btnFocus.type = 'button';
+          btnFocus.className = 'btn';
+          btnFocus.textContent = '打开详情';
+
+          const resolve = async (decision) => {
+            btnApprove.disabled = true;
+            btnDeny.disabled = true;
+            try {
+              await invoke('capsule_resolve_approval', {
+                taskId: ap.task_id,
+                tokenId: ap.token_id,
+                decision,
+              });
+            } catch {
+              btnApprove.disabled = false;
+              btnDeny.disabled = false;
+            }
+          };
+          btnApprove.addEventListener('click', () => resolve('approve'));
+          btnDeny.addEventListener('click', () => resolve('deny'));
+          btnFocus.addEventListener('click', () => invoke('capsule_focus_task', { taskId: ap.task_id }));
+
+          actions.append(btnApprove, btnDeny, btnFocus);
+          content.append(head, title, args, reason, actions);
+          return;
+        }
+
+        if (ongoing.length > 0) {
+          const cur = ongoing[0];
+          card.className = 'card';
+
+          const head = document.createElement('div');
+          head.className = 'head';
+          const badge = document.createElement('span');
+          badge.className = 'badge';
+          badge.innerHTML = `<i class="dot"></i><span>进行中${ongoing.length > 1 ? ` · 共 ${ongoing.length} 个` : ''}</span>`;
+          const closeBtn = document.createElement('button');
+          closeBtn.type = 'button';
+          closeBtn.className = 'btn-close';
+          closeBtn.title = '暂时收起';
+          closeBtn.textContent = '×';
+          closeBtn.addEventListener('click', () => invoke('capsule_dismiss'));
+          head.append(badge, closeBtn);
+
+          const row = document.createElement('div');
+          row.className = 'actions';
+          row.style.justifyContent = 'space-between';
+          row.style.marginTop = '8px';
+
+          const title = document.createElement('div');
+          title.className = 'title';
+          title.style.flex = '1';
+          title.style.marginTop = '0';
+          title.textContent = cur.title || cur.id;
+
+          const btnView = document.createElement('button');
+          btnView.type = 'button';
+          btnView.className = 'btn primary';
+          btnView.textContent = '查看';
+          btnView.addEventListener('click', () => invoke('capsule_focus_task', { taskId: cur.id }));
+
+          row.append(title, btnView);
+          content.append(head, row);
+        }
+      }
+
+      listen('capsule-update', (ev) => render(ev.payload));
+      invoke('capsule_get_state').then(render).catch(() => {});
+    })();
+  </script>
+</body>
+</html>
