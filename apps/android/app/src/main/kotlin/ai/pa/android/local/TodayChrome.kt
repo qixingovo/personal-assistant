@@ -39,8 +39,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.selection.SelectionContainer
-import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusRequester
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Add
@@ -275,9 +273,6 @@ internal fun TodayDock(
     onComposerModeChange: (ComposerMode) -> Unit = {},
     replyQuote: String = "",
     onClearReplyQuote: () -> Unit = {},
-    onVoiceInput: (() -> Unit)? = null,
-    inputFocusRequester: FocusRequester? = null,
-    voiceListening: Boolean = false,
 ) {
     val imeOpen = WindowInsets.ime.getBottom(LocalDensity.current) > 0
     val compactTabs = imeOpen && showComposer
@@ -356,27 +351,10 @@ internal fun TodayDock(
                             ) {
                                 Icon(Icons.Filled.Add, contentDescription = "添加图片或文件", tint = TodayPalette.Primary)
                             }
-                            if (onVoiceInput != null) {
-                                IconButton(
-                                    onClick = onVoiceInput,
-                                    enabled = actionsEnabled,
-                                    modifier = Modifier
-                                        .size(36.dp)
-                                        .then(
-                                            if (voiceListening) {
-                                                Modifier.clip(CircleShape).background(TodayPalette.PrimaryContainer)
-                                            } else Modifier
-                                        )
-                                        .semantics { contentDescription = if (voiceListening) "停止语音输入" else "语音转文字" },
-                                ) {
-                                    Text(if (voiceListening) "⏹" else "🎤", fontSize = 15.sp)
-                                }
-                            }
                             BasicTextField(
                                 value = input,
                                 onValueChange = onInput,
                                 modifier = Modifier.weight(1f).heightIn(min = 40.dp)
-                                    .then(if (inputFocusRequester != null) Modifier.focusRequester(inputFocusRequester) else Modifier)
                                     .pointerInput(actionsEnabled) {
                                         if(actionsEnabled) {
                                             var distance = 0f

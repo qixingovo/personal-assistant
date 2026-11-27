@@ -1,9 +1,7 @@
 package ai.pa.android.local
 
 import android.Manifest
-import android.content.pm.PackageManager
 import android.os.Build
-import androidx.core.content.ContextCompat
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
@@ -32,13 +30,11 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextDecoration
@@ -302,74 +298,6 @@ internal fun LocalApp(
     val importXiaomiHealthLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) m.importXiaomiHealthUri(uri)
     }
-    val inputFocusRequester = remember { FocusRequester() }
-    val keyboardController = LocalSoftwareKeyboardController.current
-    var voiceHint by remember { mutableStateOf<String?>(null) }
-    var voiceListening by remember { mutableStateOf(false) }
-    val inlineVoice = remember(context) {
-        InlineVoiceRecognizer(
-            context = context,
-            onTranscript = { text ->
-                m.input = if (m.input.isBlank()) text else "${m.input} $text"
-                voiceHint = null
-            },
-            onStatusHint = { hint -> voiceHint = hint },
-            onListeningChanged = { activeVoice -> voiceListening = activeVoice },
-        )
-    }
-    DisposableEffect(inlineVoice) {
-        onDispose { inlineVoice.destroy() }
-    }
-    LaunchedEffect(voiceHint) {
-        if (voiceHint != null && !voiceListening) {
-            delay(3500L)
-            voiceHint = null
-        }
-    }
-    val recordAudioPermissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        if (granted) {
-            inlineVoice.start()
-        } else {
-            runCatching { inputFocusRequester.requestFocus() }
-            keyboardController?.show()
-            voiceHint = "未开启麦克风权限，已唤起输入法，可直接点击键盘语音键说话"
-        }
-    }
-    val voiceSpeechLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
-        val transcript = VoiceSpeechHelper.extractTranscript(result.data)
-        if (transcript.isNotBlank()) {
-            m.input = if (m.input.isBlank()) transcript else "${m.input} $transcript"
-            voiceHint = null
-        }
-    }
-    val launchVoiceInput: () -> Unit = {
-        when {
-            voiceListening -> inlineVoice.stop()
-            VoiceSpeechHelper.isAvailable(context) -> {
-                val started = runCatching {
-                    voiceSpeechLauncher.launch(VoiceSpeechHelper.buildIntent())
-                    true
-                }.getOrDefault(false)
-                if (!started) {
-                    runCatching { inputFocusRequester.requestFocus() }
-                    keyboardController?.show()
-                    voiceHint = "已唤起输入法，可直接点击键盘语音键说话"
-                }
-            }
-            VoiceSpeechHelper.isInlineServiceAvailable(context) -> {
-                if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
-                    inlineVoice.start()
-                } else {
-                    recordAudioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                }
-            }
-            else -> {
-                runCatching { inputFocusRequester.requestFocus() }
-                keyboardController?.show()
-                voiceHint = "已唤起输入法，可直接点击键盘语音键说话"
-            }
-        }
-    }
     LaunchedEffect(m.tab) {
         if (m.tab == 1 || m.tab == 3) m.refreshConnectors()
     }
@@ -406,7 +334,7 @@ internal fun LocalApp(
             } }, bottomBar = { TodayDock(
                 tab = m.tab,
                 onTab = { i -> val move = { clearSubScreens(); if(i == 3 && m.tab == 3) { m.openMemoryHub = false; m.openAssistantFilesHub = false }; m.tab = i }; if(m.dirty) discard = move else move() },
-                input = m.input, onInput = { m.input = it; voiceHint = null }, onSend = { voiceHint = null; m.send() },
+                input = m.input, onInput = { m.input = it }, onSend = m::send,
                 composerMode = m.composerMode, onComposerModeChange = m::changeComposerMode,
                 sendEnabled = !m.busy && !m.diagnosing && (m.input.isNotBlank() || m.pendingAttachments.isNotEmpty()) && m.data.str("chatStatus", "idle") !in active,
                 showComposer = !settingsHome && !anySubScreen && m.tab == 0,
@@ -417,9 +345,6 @@ internal fun LocalApp(
                 actionsEnabled = !m.busy && !m.diagnosing && m.data.str("chatStatus", "idle") !in active,
                 replyQuote = m.replyQuote,
                 onClearReplyQuote = { m.replyQuote = "" },
-                onVoiceInput = launchVoiceInput,
-                inputFocusRequester = inputFocusRequester,
-                voiceListening = voiceListening,
             ) }) { inset -> Column(Modifier.fillMaxSize().padding(inset)) {
                 m.error?.let { error ->
                     Surface(
@@ -434,24 +359,6 @@ internal fun LocalApp(
                         ) {
                             Text(error, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, color = TodayPalette.Danger.text)
                             TextButton(onClick = { m.error = null }) { Text("收起") }
-                        }
-                    }
-                }
-                voiceHint?.let { hint ->
-                    Surface(
-                        color = TodayPalette.PrimaryContainer,
-                        shape = RoundedCornerShape(12.dp),
-                        border = BorderStroke(1.dp, TodayPalette.Primary.copy(alpha = 0.25f)),
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 3.dp),
-                    ) {
-                        Row(
-                            Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 5.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(hint, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, color = TodayPalette.Primary)
-                            TextButton(onClick = { voiceHint = null }, contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp), modifier = Modifier.defaultMinSize(minHeight = 28.dp)) {
-                                Text("知道了")
-                            }
                         }
                     }
                 }
