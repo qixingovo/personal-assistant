@@ -116,7 +116,14 @@ internal data class StructuredScreenDump(
     fun toPromptText(): String {
         if (nodes.isEmpty()) return "当前应用：$appName ($packageName)\n（当前界面未检测到可读控件）"
         val body = nodes.joinToString("\n") { it.toPromptLine() }
-        return "当前应用：$appName ($packageName)\n界面元素（共 ${nodes.size} 项，坐标为 0..1000 归一化位置）：\n$body"
+        val hasDupButtons = nodes.filter { it.clickable && it.text.isNotBlank() }
+            .groupingBy { it.text }
+            .eachCount()
+            .any { it.value >= 2 }
+        val dupHint = if (hasDupButtons) {
+            "\n（提示：多个同名按钮如「分享」请按 y 坐标与左侧好友同行配对，用精确 node_id 执行 click_node，切勿对已变成「捎句话/已分享」的行重复点击）"
+        } else ""
+        return "当前应用：$appName ($packageName)\n界面元素（共 ${nodes.size} 项，坐标为 0..1000 归一化位置）：\n$body$dupHint"
     }
 }
 
@@ -307,10 +314,27 @@ internal object PhoneAgentBus {
 }
 
 private val CONTINUATION_CMD_RE = Regex("^(继续|接着|下一步|下一个|继续执行|继续转发|继续吧|再试|重试|再试一次|好的|好)[。！!~～]*$")
+private val MID_FLIGHT_CORRECTION_RE = Regex("^(?:你)?(?:不要|别|不能|错了|点错了|全乱了|乱了|跳过|换个|别再|停止重复)")
+private val SHARE_TASK_GOAL_RE = Regex("转发|分享|续火花|火花")
+private val EXPLICIT_NOTE_INTENT_RE = Regex("(?:点击|发个|填|用)捎句话|带句话|留言")
+private val ALREADY_SHARED_LABEL_RE = Regex("^(捎句话|已分享|已发送|去聊天|已转发)$")
 
 internal fun isContinuationCommand(text: String): Boolean {
     val clean = text.trim()
     return clean.isNotEmpty() && clean.length <= 14 && CONTINUATION_CMD_RE.matches(clean)
+}
+
+internal fun isMidFlightCorrection(text: String): Boolean {
+    val clean = text.trim()
+    return clean.isNotEmpty() && clean.length <= 80 && MID_FLIGHT_CORRECTION_RE.containsMatchIn(clean)
+}
+
+internal fun shouldBlockAlreadySharedClick(goal: String, action: String, targetLabel: String): Boolean {
+    val canon = PhoneAgentSafety.canonicalAction(action)
+    if (canon !in setOf("click_node", "click_text", "click_id")) return false
+    if (!SHARE_TASK_GOAL_RE.containsMatchIn(goal)) return false
+    if (EXPLICIT_NOTE_INTENT_RE.containsMatchIn(goal)) return false
+    return ALREADY_SHARED_LABEL_RE.matches(targetLabel.trim())
 }
 
 internal object PhoneAgentEngine {
@@ -351,7 +375,8 @@ internal object PhoneAgentEngine {
 【核心操控策略】
 1. 积极执行、绝不无故拒答：打开应用、点「消息」、识别列表、长按消息、点「转发」、选好友、向输入框填草稿均属安全前置动作，应立即执行，严禁因后续可能发送消息而拒绝任务或让用户自己手动点！
 2. 必须完整达成全部目标才准 done：在返回 action="done" 前，务必逐项对照【原定完整任务目标】（例如若还要求“长按刚发出的火花消息 → 选择转发 → 依此转发给其余有火花标识的好友”，给第1位发完绝不能提前 done，必须继续 long_press 刚才发出的🔥消息气泡并推进转发！）。
-3. 仅高风险终末动作需确认：只有在真正点击「发送」「确认转账」「支付」「提交订单」「删除」等终末高风险按钮这一步才设 needs_confirm=true，引擎会自动弹出确认条。
+3. 批量转发/分享状态识别（极其重要）：在抖音等转发面板中，某位好友右侧按钮只要从「分享」变成「捎句话 / 已分享 / 已发送 / 去聊天」，就代表该好友已经转发成功！绝对禁止再点「捎句话」或重复点同一行（点「捎句话」会直接关闭转发面板跳回聊天页！）。列表出现多个「分享」按钮时，严禁用模糊 click_text("分享")，必须对照好友姓名与右侧「分享」的 y 坐标（差值 <= 45）使用该行精确的 node_id 执行 click_node！刚发过🔥的第1位好友无需重复转发；逐个点完当前屏剩余带火花且右侧仍为「分享」的好友后，如需继续则 swipe(direction="down") 翻页。
+4. 仅高风险终末动作需确认：只有在真正点击「发送」「确认转账」「支付」「提交订单」「删除」等终末高风险按钮这一步才设 needs_confirm=true，引擎会自动弹出确认条。
 4. 直接输入文字/表情，勿空点输入框：要向聊天或搜索输入框（如 msg_et、「发消息或按住说话...」）发送消息或火花（如 🔥），必须直接用 action="input_text"（填入 node_id 与 text="🔥"），不要先单独 click_id 或 click_node 空点输入框！输入完成后，下一步点击界面上的发送图标/按钮（click_node / tap_xy，若无“发送”文字可点对应 node_id 图标并设 needs_confirm=true）。
 5. 严禁盲点混淆 ID 与避坑：绝不点击无明确文字或描述的陌生短 ID；若【避坑黑名单】列出了刚导致误入弹窗/活动面板并被退回的控件或坐标，严禁再次点击该控件！
 6. 滑动方向约定：swipe(direction="down") 表示手指从下往上滑（页面向下翻、桌面底部上拉）；swipe(direction="up") 表示手指从上往下滑（顶部下拉）。
@@ -458,11 +483,15 @@ internal object PhoneAgentEngine {
         if (clean.isBlank()) return
         val presetStore = PhoneAgentPresetStore(context)
         val effectiveMode = modeOverride ?: presetStore.getMode()
-        val effectiveGoal = if (isContinuationCommand(clean) && lastSubstantiveGoal.isNotBlank()) {
-            "【原定完整任务目标（必须逐项完成全部要求后才可返回 done）】\n$lastSubstantiveGoal\n\n【用户本轮跟进指令】$clean"
-        } else {
-            lastSubstantiveGoal = clean
-            clean
+        val effectiveGoal = when {
+            isContinuationCommand(clean) && lastSubstantiveGoal.isNotBlank() ->
+                "【原定完整任务目标（必须逐项完成全部要求后才可返回 done）】\n$lastSubstantiveGoal\n\n【用户本轮跟进指令】$clean"
+            isMidFlightCorrection(clean) && lastSubstantiveGoal.isNotBlank() ->
+                "【原定完整任务目标（必须逐项完成全部要求后才可返回 done）】\n$lastSubstantiveGoal\n\n【用户中途纠正要求（必须严格遵守）】$clean"
+            else -> {
+                lastSubstantiveGoal = clean
+                clean
+            }
         }
         startExecution(
             context = context,
@@ -1188,7 +1217,7 @@ internal object PhoneAgentEngine {
             val plan: PhoneAgentActionPlan = if (step == 1 && initialAction != null) {
                 initialAction
             } else {
-                val historyText = if (trace.isEmpty()) "无" else trace.takeLast(8).joinToString("\n")
+                val historyText = if (trace.isEmpty()) "无" else trace.takeLast(14).joinToString("\n")
                 val turnPrompt = buildString {
                     append("用户指令：").append(goal).append("\n\n")
                     if (recentContext.isNotBlank()) {
@@ -1262,6 +1291,20 @@ internal object PhoneAgentEngine {
                 return stopMsg
             }
 
+            val resolvedTargetLabel = targetNode?.text?.trim().orEmpty()
+                .ifBlank { targetNode?.desc?.trim().orEmpty() }
+                .ifBlank { plan.targetText.trim() }
+            if (shouldBlockAlreadySharedClick(goal, canon, resolvedTargetLabel)) {
+                val skipCoord = targetNode?.let { "(${it.normX},${it.normY})" } ?: "(${plan.x},${plan.y})"
+                val skipMsg = "已拦截误点「$resolvedTargetLabel」$skipCoord（该好友已转发完成，跳过此行，请改点下一位右侧仍显示「分享」的按钮或向下滑动列表）"
+                avoidTargets.add("$canon:$resolvedTargetLabel$skipCoord")
+                trace += "步骤$step: 已拦截重复点击「$resolvedTargetLabel」$skipCoord"
+                PhoneAgentBus.appendMessage("step", "⚡ $skipMsg")
+                PhoneAgentBus.appendDebug("STEP_INTERCEPT", "第$step/${maxSteps}步 $skipMsg")
+                delay(300L)
+                continue
+            }
+
             if (isHighRisk(plan, targetNode)) {
                 val riskDesc = buildString {
                     append("即将执行高风险操作：")
@@ -1282,9 +1325,12 @@ internal object PhoneAgentEngine {
 
             PhoneAgentBus.update { it.copy(statusText = "执行操作 ($step/$maxSteps)…") }
             val (ok, outcome) = executeSingleStepPrimitive(svc, plan.toScriptStep(), dump)
-            trace += "步骤$step: $canon -> $outcome"
+            val loc = targetNode?.let { " @(${it.normX},${it.normY})" }
+                ?: if (plan.x in 0..1000 && plan.y in 0..1000) " @(${plan.x},${plan.y})" else ""
+            val hint = sanitizeUtf16(plan.say, 36)
+            trace += "步骤$step: $canon$loc [$hint] -> $outcome"
             PhoneAgentBus.appendMessage("step", "⚡ $outcome")
-            PhoneAgentBus.appendDebug("STEP_EXEC", "第$step/${maxSteps}步 $canon -> $outcome")
+            PhoneAgentBus.appendDebug("STEP_EXEC", "第$step/${maxSteps}步 $canon$loc -> $outcome")
             if (ok && canon == "back" && lastClickTag != null) {
                 avoidTargets.add(lastClickTag!!)
                 lastClickTag = null

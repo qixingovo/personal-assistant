@@ -353,5 +353,14 @@ class ExecutionPolicyTest : InstrumentationTestCase() {
         assertTrue(isContinuationCommand("下一步。"))
         assertTrue(isContinuationCommand("继续转发"))
         assertFalse(isContinuationCommand("打开抖音给张三发火花"))
+
+        // 0.19.6: Share-completion intercept & mid-flight correction goal preservation
+        assertTrue(shouldBlockAlreadySharedClick("转发火花给其余好友", "click_node", "捎句话"))
+        assertTrue(shouldBlockAlreadySharedClick("转发火花给其余好友", "click_text", "已分享"))
+        assertTrue(shouldBlockAlreadySharedClick("你不要重复点啊，点了一次分享，就变成捎句话了", "click_node", "捎句话"))
+        assertFalse(shouldBlockAlreadySharedClick("转发火花给其余好友", "click_node", "分享"))
+        assertFalse(shouldBlockAlreadySharedClick("点击捎句话并留言你好", "click_node", "捎句话"))
+        assertTrue(isMidFlightCorrection("你不要重复点啊，点了一次分享，就变成捎句话了，就全乱了"))
+        assertFalse(isMidFlightCorrection("打开抖音给张三发火花"))
     }
 }
