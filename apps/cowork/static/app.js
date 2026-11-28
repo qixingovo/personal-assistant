@@ -22,6 +22,10 @@
     ragDocs: [],
     debugCategory: 'all',
     debugKeyword: '',
+    cards: [],
+    selectedCardId: null,
+    cardEvents: [],
+    renderedTaskCardsKey: '',
   };
 
   const roleLabels = {
@@ -337,6 +341,7 @@
     $('detail-prompt').textContent = t.prompt || '';
 
     renderMarkdownInto($('detail-final'), t.final || (active ? '正在由本机引擎执行中…' : '尚无执行结果。'));
+    renderTaskInlineCards(t);
 
     $('events-wrap').hidden = !events.length;
     $('events-count').textContent = String(events.length);
@@ -480,12 +485,15 @@
     $('sb-tasks').hidden = nextView !== 'tasks';
     $('sb-library').hidden = nextView !== 'library';
     $('sb-rag').hidden = nextView !== 'rag';
+    $('sb-cards').hidden = nextView !== 'cards';
     $('stage-tasks').hidden = nextView !== 'tasks';
     $('stage-library').hidden = nextView !== 'library';
     $('stage-rag').hidden = nextView !== 'rag';
+    $('stage-cards').hidden = nextView !== 'cards';
     $('btn-primary-add').title = nextView === 'library' ? '新建资料' : '新建任务';
     if (nextView === 'library') loadLibrary();
     if (nextView === 'rag') loadRagDocs();
+    if (nextView === 'cards') loadCards();
   }
 
   document.querySelectorAll('.mode-btn').forEach((btn) => {
@@ -1935,6 +1943,230 @@
     renderDebugConsole(lastDebugPayload);
   });
 
+  // --- Unified Interactive Card Sandbox workspace ---
+  async function pinCardToStore(card, source = 'task', sourceRef = '') {
+    const res = await api('/api/cards', {
+      method: 'POST',
+      body: {
+        id: card.id,
+        title: card.title,
+        kind: card.kind,
+        spec: card.spec || {},
+        html: card.html || '',
+        state: card.state || {},
+        source,
+        source_ref: sourceRef,
+        pinned: true,
+        sync_cloud: true,
+      },
+    });
+    return res.card;
+  }
+
+  async function handleCardBridgeEvent(type, payload, card, taskId = '') {
+    if (type === 'copy_text') {
+      const txt = String((payload && payload.text) || '');
+      if (txt) {
+        try { await navigator.clipboard.writeText(txt); } catch {}
+        try { await api('/api/connectors/invoke', { method: 'POST', body: { action: 'clipboard.write', args: { text: txt }, source: 'desktop_self_test' } }); } catch {}
+        toast('已复制卡片内容到剪贴板');
+      }
+      return;
+    }
+    if (type === 'toast') {
+      toast((payload && payload.message) || '来自交互卡片');
+      return;
+    }
+    try {
+      let cardId = String(card.id || '');
+      const existsInStore = state.cards.some((c) => c.id === cardId);
+      if (!existsInStore) {
+        const pinned = await pinCardToStore(card, taskId ? 'task' : 'desktop', taskId);
+        cardId = pinned.id;
+        card.id = cardId;
+        state.cards.unshift(pinned);
+        renderCardsSidebar();
+      }
+      const res = await api(`/api/cards/${encodeURIComponent(cardId)}/event`, {
+        method: 'POST',
+        body: {
+          type,
+          payload: payload || {},
+          source: 'desktop',
+          task_id: taskId || null,
+        },
+      });
+      if (res.card) {
+        card.state = res.card.state || card.state;
+        state.cards = [res.card, ...state.cards.filter((c) => c.id !== res.card.id)];
+        renderCardsSidebar();
+        if (state.selectedCardId === res.card.id) renderCardStage(res.card);
+      }
+      if (res.receipt && type !== 'save_state') {
+        toast(res.receipt);
+      }
+      if (res.created_task_id) {
+        await loadTasks();
+      }
+      await loadCards(true);
+    } catch (e) {
+      toast(e.message || '卡片桥接操作失败');
+    }
+  }
+
+  function renderTaskInlineCards(t) {
+    const wrap = $('task-cards-wrap');
+    if (!wrap || !window.PACardSandbox) return;
+    const text = String(t.final || '');
+    const key = `${t.id}:${text.length}:${text.slice(0, 80)}`;
+    if (state.renderedTaskCardsKey === key) return;
+    state.renderedTaskCardsKey = key;
+
+    const extracted = window.PACardSandbox.extractFromMarkdown(text);
+    wrap.innerHTML = '';
+    wrap.hidden = !extracted.length;
+    extracted.forEach((rawCard, idx) => {
+      const card = { ...rawCard, id: `task_${t.id}_${idx + 1}` };
+      const box = document.createElement('div');
+      box.className = 'inline-card-box';
+      const head = document.createElement('div');
+      head.className = 'inline-card-head';
+      const title = document.createElement('span');
+      title.textContent = `🧩 ${card.title}`;
+      const pinBtn = document.createElement('button');
+      pinBtn.type = 'button';
+      pinBtn.className = 'btn ghost sm';
+      pinBtn.textContent = '📌 固定到卡片库';
+      pinBtn.addEventListener('click', async () => {
+        try {
+          const saved = await pinCardToStore(card, 'task', t.id);
+          toast(`已固定交互卡片「${saved.title}」`);
+          await loadCards();
+        } catch (e) { toast(e.message || '固定失败'); }
+      });
+      head.append(title, pinBtn);
+      const mountEl = document.createElement('div');
+      box.append(head, mountEl);
+      wrap.appendChild(box);
+      window.PACardSandbox.mount(mountEl, card, {
+        onEvent: (evType, payload, curCard) => handleCardBridgeEvent(evType, payload, curCard, t.id),
+      });
+    });
+  }
+
+  function renderCardsSidebar() {
+    const countEl = $('nav-cards-count');
+    if (countEl) countEl.textContent = String(state.cards.length);
+    const list = $('cards-sb-list');
+    if (!list) return;
+    list.innerHTML = '';
+    if (!state.cards.length) {
+      list.innerHTML = '<div class="empty-inline">点击上方模板新建卡片，或点「☁ 同步手机/5G」</div>';
+      return;
+    }
+    state.cards.forEach((c) => {
+      const row = document.createElement('div');
+      row.className = `task-row ${c.id === state.selectedCardId ? 'active' : ''}`;
+      row.innerHTML = `<span class="task-dot completed"></span><div class="task-row-body"><div class="task-row-title"></div><div class="task-row-meta"></div></div>`;
+      row.querySelector('.task-row-title').textContent = c.title || c.id;
+      row.querySelector('.task-row-meta').textContent = `${c.kind === 'a2ui' ? 'A2UI' : 'HTML'} · ${shortTime(c.updated_at)}`;
+      row.addEventListener('click', () => selectCard(c.id));
+      list.appendChild(row);
+    });
+  }
+
+  function renderCardStage(card) {
+    if (!card) {
+      $('cards-empty').hidden = false;
+      $('cards-body').hidden = true;
+      return;
+    }
+    $('cards-empty').hidden = true;
+    $('cards-body').hidden = false;
+    $('card-kind-pill').textContent = card.kind === 'a2ui' ? 'A2UI 沙盒' : 'HTML 沙盒';
+    $('card-stage-meta').textContent = `来源：${card.source || 'desktop'} · 更新：${shortTime(card.updated_at)}`;
+    $('card-stage-title').textContent = card.title || card.id;
+    const mountEl = $('card-stage-mount');
+    if (window.PACardSandbox) {
+      window.PACardSandbox.mount(mountEl, card, {
+        onEvent: (evType, payload, curCard) => handleCardBridgeEvent(evType, payload, curCard, ''),
+      });
+    }
+    const evList = $('card-events-list');
+    if (evList) {
+      evList.innerHTML = '';
+      const rel = (state.cardEvents || []).filter((e) => e.card_id === card.id).slice(0, 10);
+      if (!rel.length) {
+        evList.innerHTML = '<div class="empty-inline">暂无回传事件；在上方卡片打卡或点击操作按钮即可双向联动。</div>';
+      } else {
+        rel.forEach((ev) => {
+          const r = document.createElement('div');
+          r.className = 'phone-file-row';
+          r.innerHTML = `<div class="phone-file-info"><div class="phone-file-name"></div><div class="phone-file-meta"></div></div>`;
+          r.querySelector('.phone-file-name').textContent = `[${ev.type}] ${ev.summary || ''}`;
+          r.querySelector('.phone-file-meta').textContent = `${ev.source || 'desktop'} · ${shortTime(ev.at)}`;
+          evList.appendChild(r);
+        });
+      }
+    }
+  }
+
+  function selectCard(cardId) {
+    state.selectedCardId = cardId;
+    renderCardsSidebar();
+    const card = state.cards.find((c) => c.id === cardId);
+    renderCardStage(card || null);
+  }
+
+  async function loadCards(silent = false) {
+    try {
+      const res = await api('/api/cards');
+      state.cards = res.cards || [];
+      state.cardEvents = res.recent_events || [];
+      renderCardsSidebar();
+      if (state.selectedCardId) {
+        const cur = state.cards.find((c) => c.id === state.selectedCardId);
+        if (!silent) renderCardStage(cur || null);
+      } else if (state.cards.length && state.view === 'cards') {
+        selectCard(state.cards[0].id);
+      }
+    } catch {}
+  }
+
+  async function createCardFromTemplate(tplId) {
+    try {
+      const res = await api('/api/cards', { method: 'POST', body: { template_id: tplId, sync_cloud: true } });
+      await loadCards();
+      if (res.card) selectCard(res.card.id);
+      toast(`已创建卡片：${res.card.title}`);
+    } catch (e) { toast(e.message || '创建卡片失败'); }
+  }
+
+  $('btn-card-tpl-habit').addEventListener('click', () => createCardFromTemplate('habit_board'));
+  $('btn-card-tpl-chart').addEventListener('click', () => createCardFromTemplate('weekly_chart'));
+  $('btn-card-tpl-kanban').addEventListener('click', () => createCardFromTemplate('project_kanban'));
+
+  $('btn-cards-sync').addEventListener('click', async () => {
+    try {
+      const res = await api('/api/cards/sync', { method: 'POST', body: {} });
+      state.cards = res.cards || [];
+      renderCardsSidebar();
+      if (state.selectedCardId) renderCardStage(state.cards.find((c) => c.id === state.selectedCardId) || null);
+      toast(`已同步：拉取 ${res.pulled || 0} · 推送 ${res.pushed || 0}`);
+    } catch (e) { toast(e.message || '同步卡片失败'); }
+  });
+
+  $('btn-card-delete').addEventListener('click', async () => {
+    if (!state.selectedCardId) return;
+    try {
+      await api(`/api/cards/${encodeURIComponent(state.selectedCardId)}/delete`, { method: 'POST', body: {} });
+      state.selectedCardId = null;
+      await loadCards();
+      renderCardStage(null);
+      toast('已删除交互卡片');
+    } catch (e) { toast(e.message || '删除卡片失败'); }
+  });
+
   loadHealthAndRunners();
   loadTasks();
   loadPhoneFiles();
@@ -1943,6 +2175,7 @@
   loadConnectivity();
   loadConnectors();
   loadRagDocs();
+  loadCards();
   loadDebugStream();
   setInterval(loadTasks, 4000);
   setInterval(loadConnectivity, 10000);

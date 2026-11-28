@@ -587,6 +587,89 @@ internal class ComputerBridge(context: Context) {
         )
     }
 
+    suspend fun listCloudCards(): List<InteractiveCard> {
+        val cloud = activeCloudAccount()
+        val res = if (cloud != null) {
+            relayRequest(cloud, "GET", "workbench/cards")
+        } else {
+            client().get("api", "cards")
+        }
+        val arr = res["cards"] as? JsonArray ?: return emptyList()
+        return arr.mapNotNull { el ->
+            val o = el as? JsonObject ?: return@mapNotNull null
+            val id = o.str("id")
+            val title = o.str("title")
+            if (id.isBlank() || title.isBlank()) null
+            else InteractiveCard(
+                id = id,
+                title = title,
+                kind = o.str("kind").ifBlank { "a2ui" },
+                specJson = (o["spec"] as? JsonObject)?.toString() ?: "{}",
+                html = o.str("html"),
+                stateJson = (o["state"] as? JsonObject)?.toString() ?: "{}",
+                source = o.str("source").ifBlank { "cloud" },
+                pinned = (o["pinned"] as? JsonPrimitive)?.booleanOrNull ?: true,
+                updatedAt = o.str("updatedAt").ifBlank { o.str("updated_at") },
+            )
+        }
+    }
+
+    suspend fun upsertCloudCard(card: InteractiveCard) {
+        val specObj = runCatching { json.parseToJsonElement(card.specJson) as? JsonObject }.getOrNull() ?: JsonObject(emptyMap())
+        val stateObj = runCatching { json.parseToJsonElement(card.stateJson) as? JsonObject }.getOrNull() ?: JsonObject(emptyMap())
+        val body = buildJsonObject {
+            put("id", card.id)
+            put("title", card.title)
+            put("kind", card.kind)
+            put("spec", specObj)
+            put("html", card.html)
+            put("state", stateObj)
+            put("source", card.source.ifBlank { "android" })
+            put("pinned", card.pinned)
+            if (card.updatedAt.isNotBlank()) put("updatedAt", card.updatedAt)
+        }
+        val cloud = activeCloudAccount()
+        if (cloud != null) {
+            relayRequest(cloud, "POST", "workbench/cards", body)
+        } else {
+            client().post("api", "cards", body = body)
+        }
+    }
+
+    suspend fun pushCardEvent(cardId: String, stateJson: String, eventName: String, payloadJson: String = "{}") {
+        val stateObj = runCatching { json.parseToJsonElement(stateJson) as? JsonObject }.getOrNull()
+        val payloadObj = runCatching { json.parseToJsonElement(payloadJson) as? JsonObject }.getOrNull() ?: JsonObject(emptyMap())
+        val cloud = activeCloudAccount()
+        if (cloud != null) {
+            relayRequest(cloud, "POST", "workbench/cards/$cardId/event", buildJsonObject {
+                put("eventName", eventName)
+                put("payload", payloadObj)
+                if (stateObj != null) put("state", stateObj)
+                put("source", "android")
+            })
+        } else {
+            client().post("api", "cards", cardId, "event", body = buildJsonObject {
+                put("type", if (stateObj != null && eventName == "save_state") "save_state" else "emit")
+                put("payload", buildJsonObject {
+                    put("event_name", eventName)
+                    if (stateObj != null) put("state", stateObj)
+                })
+                put("source", "android")
+            })
+        }
+    }
+
+    suspend fun deleteCloudCard(cardId: String) {
+        val cloud = activeCloudAccount()
+        runCatching {
+            if (cloud != null) {
+                relayRequest(cloud, "POST", "workbench/cards/$cardId/delete", buildJsonObject {})
+            } else {
+                client().post("api", "cards", cardId, "delete", body = buildJsonObject {})
+            }
+        }
+    }
+
     private fun client(): CoworkApi {
         require(address.isNotBlank()) { "请先在「设置 → 账号云备份」登录账号，或在底部配置电脑局域网地址" }
         return CoworkApi(address, prefs.getString("token", "").orEmpty())

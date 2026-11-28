@@ -716,22 +716,22 @@ internal fun TodayMessage(
                                     }
                                 }
                             }
-                            val htmlBlock = remember(content) { if (!isError) HtmlBlockExtractor.extractHtml(content) else null }
-                            val showActionRow = !isError && (htmlBlock != null || (onQuoteReply != null && content.length >= 8))
+                            val inlineCard = remember(content) { if (!isError) InteractiveCardExtractor.extractPrimaryCard(content) else null }
+                            val showActionRow = !isError && (inlineCard != null || (onQuoteReply != null && content.length >= 8))
                             if (showActionRow) {
                                 Row(
                                     modifier = Modifier.fillMaxWidth().padding(top = 2.dp),
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
-                                    if (htmlBlock != null && onPreviewHtml != null) {
+                                    if (inlineCard != null && onPreviewHtml != null) {
                                         Surface(
                                             color = TodayPalette.PrimaryContainer,
                                             shape = RoundedCornerShape(8.dp),
-                                            modifier = Modifier.clip(RoundedCornerShape(8.dp)).clickable { onPreviewHtml(htmlBlock) },
+                                            modifier = Modifier.clip(RoundedCornerShape(8.dp)).clickable { onPreviewHtml(content) },
                                         ) {
                                             Text(
-                                                "🌐 预览交互页面",
+                                                if (inlineCard.kind == "a2ui") "🧩 打开交互卡片" else "🌐 预览交互页面",
                                                 color = TodayPalette.Primary,
                                                 fontSize = 11.sp,
                                                 fontWeight = FontWeight.Medium,

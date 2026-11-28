@@ -123,5 +123,24 @@ class ExecutionPolicyTest : InstrumentationTestCase() {
         assertNotNull(ragPlan.pcAction)
         assertEquals("rag.search", ragPlan.pcAction!!.action)
         assertEquals(6, (ragPlan.pcAction!!.args["top_k"] as? kotlinx.serialization.json.JsonPrimitive)?.content?.toInt())
+
+        // 0.17.0: Unified A2UI & HTML interactive card extractor + CSP sandbox renderer
+        val extracted = InteractiveCardExtractor.extractCards(
+            """
+            ```a2ui
+            {"type":"checklist","title":"学习打卡","items":[{"id":"x","label":"复习算法"}]}
+            ```
+            ```html
+            <!doctype html><html><head><title>计时</title></head><body><button onclick="window.PA_CARD.toast('ok')">Go</button></body></html>
+            ```
+            """.trimIndent(),
+        )
+        assertEquals(2, extracted.size)
+        assertEquals("a2ui", extracted[0].kind)
+        assertEquals("学习打卡", extracted[0].title)
+        assertEquals("html", extracted[1].kind)
+        val builtHtml = CardSandboxRenderer.buildHtml(extracted[0])
+        assertTrue(builtHtml.contains("default-src 'none'"))
+        assertTrue(builtHtml.contains("window.PA_CARD"))
     }
 }

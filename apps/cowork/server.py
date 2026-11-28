@@ -55,6 +55,11 @@ try:
 except ImportError:
     from apps.cowork.rag_index import LocalRagIndex
 
+try:
+    from cards import InteractiveCardStore
+except ImportError:
+    from apps.cowork.cards import InteractiveCardStore
+
 DEFAULT_TOOL_POLICIES: dict[str, str] = {
     'run_command': 'auto',
     'write_file': 'auto',
@@ -1089,6 +1094,27 @@ class RagConfigUpdate(BaseModel):
     clear_embedding_key: bool = False
 
 
+class CardUpsertBody(BaseModel):
+    id: str | None = Field(default=None, max_length=80)
+    template_id: str | None = Field(default=None, max_length=64)
+    title: str = Field(default='', max_length=160)
+    kind: str = Field(default='a2ui', max_length=16)
+    spec: dict = Field(default_factory=dict)
+    html: str = Field(default='', max_length=131072)
+    state: dict | None = None
+    source: str = Field(default='desktop', max_length=32)
+    source_ref: str = Field(default='', max_length=160)
+    pinned: bool = True
+    sync_cloud: bool = False
+
+
+class CardEventBody(BaseModel):
+    type: str = Field(min_length=1, max_length=32)
+    payload: dict = Field(default_factory=dict)
+    source: str = Field(default='desktop', max_length=32)
+    task_id: str | None = Field(default=None, max_length=80)
+
+
 _SINGLE_INSTANCE_LOCK_FH = None
 
 
@@ -1165,6 +1191,9 @@ def make_app(service=None, lan=False, token=None, enable_embedded_services=None)
         )
         app.state.service.rag = app.state.rag
         app.state.connectors.set_rag_index(app.state.rag)
+        app.state.cards = getattr(app.state.service, 'cards', None) or InteractiveCardStore(app.state.service.data)
+        app.state.service.cards = app.state.cards
+        app.state.connectors.set_card_store(app.state.cards)
         embed = (
             bool(enable_embedded_services)
             if enable_embedded_services is not None
@@ -1219,7 +1248,7 @@ def make_app(service=None, lan=False, token=None, enable_embedded_services=None)
         if request.url.path == '/' or request.url.path.startswith('/static/'):
             response.headers['Cache-Control'] = 'no-store'
         response.headers['X-Content-Type-Options'] = 'nosniff'
-        response.headers['Content-Security-Policy'] = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'self' http://127.0.0.1:49571"
+        response.headers['Content-Security-Policy'] = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-src 'self'; child-src 'self'; frame-ancestors 'self' http://127.0.0.1:49571"
         return response
 
     @app.exception_handler(HTTPException)
@@ -1624,6 +1653,21 @@ def make_app(service=None, lan=False, token=None, enable_embedded_services=None)
                 'at': str(rq.get('at') or ''),
             })
 
+        for cev in request.app.state.cards.recent_events(limit=20):
+            traces.append({
+                'id': str(cev.get('id') or ''),
+                'category': 'card',
+                'source': str(cev.get('source') or 'desktop'),
+                'task_id': str(cev.get('card_id') or '__cards__'),
+                'task_title': f"卡片 · {cev.get('card_title') or '交互卡片'}",
+                'type': str(cev.get('type') or 'emit'),
+                'tool': f"PA_CARD.{cev.get('type') or 'emit'}",
+                'status': 'completed',
+                'arguments': '',
+                'summary': str(cev.get('summary') or '')[:240],
+                'at': str(cev.get('at') or ''),
+            })
+
         traces.sort(key=lambda x: str(x.get('at') or ''), reverse=True)
         ongoing_tasks = [
             {
@@ -1989,6 +2033,233 @@ def make_app(service=None, lan=False, token=None, enable_embedded_services=None)
             if not caption:
                 caption = f'电脑任务产物：{target.name}'
         return _weixin_proxy(service, 'POST', '/weixin/send-file', {'fileId': file_id, 'caption': caption})
+
+    @app.get('/api/cards')
+    def cards_list(request: Request):
+        cstore = request.app.state.cards
+        return {
+            'cards': cstore.list_cards(),
+            'templates': cstore.templates(),
+            'recent_events': cstore.recent_events(limit=30),
+        }
+
+    @app.post('/api/cards')
+    def cards_upsert(body: CardUpsertBody, request: Request):
+        cstore = request.app.state.cards
+        try:
+            if body.template_id:
+                card = cstore.create_from_template(body.template_id)
+            else:
+                card = cstore.upsert_card(
+                    card_id=body.id,
+                    title=body.title,
+                    kind=body.kind,
+                    spec=body.spec,
+                    html=body.html,
+                    state=body.state,
+                    source=('lan' if lan else body.source),
+                    source_ref=body.source_ref,
+                    pinned=body.pinned,
+                )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+        cloud_synced = False
+        if body.sync_cloud and not lan:
+            try:
+                from relay_worker import load_session
+                sess = load_session(svc(request).data / 'account-session.json')
+                if sess:
+                    r = requests.post(
+                        sess['endpoint'].rstrip('/') + '/workbench/cards',
+                        headers={'Authorization': f"Bearer {sess['token']}"},
+                        json={
+                            'id': card['id'],
+                            'title': card['title'],
+                            'kind': card['kind'],
+                            'spec': card.get('spec') or {},
+                            'html': card.get('html') or '',
+                            'state': card.get('state') or {},
+                            'source': card.get('source') or 'desktop',
+                            'pinned': bool(card.get('pinned', True)),
+                            'updatedAt': card.get('updated_at') or now(),
+                        },
+                        timeout=12,
+                    )
+                    cloud_synced = r.ok
+            except Exception:
+                pass
+        return {'ok': True, 'card': card, 'cloud_synced': cloud_synced}
+
+    @app.post('/api/cards/sync')
+    def cards_sync(request: Request):
+        if lan:
+            raise HTTPException(403, '仅限本机桌面端主动触发云同步')
+        from relay_worker import load_session
+        sess = load_session(svc(request).data / 'account-session.json')
+        if not sess:
+            raise HTTPException(400, '尚未登录云账号，无法双向同步交互卡片')
+        cstore = request.app.state.cards
+        base = sess['endpoint'].rstrip('/')
+        headers = {'Authorization': f"Bearer {sess['token']}"}
+        try:
+            r = requests.get(f'{base}/workbench/cards', headers=headers, timeout=15)
+            data = r.json() if r.content else {}
+            if not r.ok:
+                raise HTTPException(r.status_code, data.get('message') or '拉取云端卡片失败')
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(502, f'云端卡片同步失败：{exc}')
+
+        remote_cards = data.get('cards') or []
+        local_by_id = {c['id']: c for c in cstore.list_cards()}
+        pulled = 0
+        pushed = 0
+        for rc in remote_cards:
+            if not isinstance(rc, dict) or not rc.get('id'):
+                continue
+            rid = str(rc['id'])
+            loc = local_by_id.get(rid)
+            r_ts = str(rc.get('updatedAt') or rc.get('updated_at') or '')
+            l_ts = str((loc or {}).get('updated_at') or '')
+            if loc is None or r_ts > l_ts:
+                try:
+                    cstore.upsert_card(
+                        card_id=rid,
+                        title=str(rc.get('title') or rid),
+                        kind=str(rc.get('kind') or 'a2ui'),
+                        spec=rc.get('spec') if isinstance(rc.get('spec'), dict) else {},
+                        html=str(rc.get('html') or ''),
+                        state=rc.get('state') if isinstance(rc.get('state'), dict) else {},
+                        source=str(rc.get('source') or 'cloud'),
+                        pinned=bool(rc.get('pinned', True)),
+                        updated_at=r_ts or None,
+                    )
+                    pulled += 1
+                except Exception:
+                    pass
+        remote_by_id = {str(rc.get('id') or ''): rc for rc in remote_cards if isinstance(rc, dict)}
+        for lc in cstore.list_cards():
+            if not lc.get('pinned', True):
+                continue
+            rc = remote_by_id.get(lc['id'])
+            r_ts = str((rc or {}).get('updatedAt') or (rc or {}).get('updated_at') or '')
+            l_ts = str(lc.get('updated_at') or '')
+            if rc is None or l_ts > r_ts:
+                try:
+                    pr = requests.post(
+                        f'{base}/workbench/cards',
+                        headers=headers,
+                        json={
+                            'id': lc['id'],
+                            'title': lc['title'],
+                            'kind': lc['kind'],
+                            'spec': lc.get('spec') or {},
+                            'html': lc.get('html') or '',
+                            'state': lc.get('state') or {},
+                            'source': lc.get('source') or 'desktop',
+                            'pinned': True,
+                            'updatedAt': l_ts or now(),
+                        },
+                        timeout=10,
+                    )
+                    if pr.ok:
+                        pushed += 1
+                except Exception:
+                    pass
+        return {'ok': True, 'pulled': pulled, 'pushed': pushed, 'cards': cstore.list_cards()}
+
+    @app.post('/api/cards/{card_id}/delete')
+    def cards_delete(card_id: str, request: Request):
+        cstore = request.app.state.cards
+        deleted = cstore.delete_card(card_id)
+        if not deleted:
+            raise HTTPException(404, '未找到该交互卡片')
+        return {'ok': True, 'id': card_id}
+
+    @app.post('/api/cards/{card_id}/event')
+    def cards_event(card_id: str, body: CardEventBody, request: Request):
+        cstore = request.app.state.cards
+        service = svc(request)
+        etype = body.type.strip().lower()
+        payload = dict(body.payload or {})
+        receipt = ''
+        created_task_id = ''
+        target_task_id = str(body.task_id or payload.get('task_id') or '').strip()
+
+        card = cstore.get_card(card_id)
+        if not card:
+            raise HTTPException(404, '卡片不存在或尚未保存到卡片库')
+
+        if etype == 'save_state':
+            receipt = '卡片状态已保存'
+        elif etype == 'add_todo':
+            todo_title = str(payload.get('todo_title') or payload.get('title') or '').strip()[:240]
+            todo_due = str(payload.get('todo_due') or payload.get('due') or '').strip()[:100]
+            if not todo_title:
+                raise HTTPException(400, '缺少待办事项名称')
+            todo_path = service.library / 'todo' / 'active' / 'card-todos.md'
+            todo_path.parent.mkdir(parents=True, exist_ok=True)
+            prev = todo_path.read_text(encoding='utf-8') if todo_path.is_file() else '# 卡片待办收集\n\n'
+            line = f"- [ ] {todo_title}" + (f"（时间：{todo_due}）" if todo_due else '') + f" · 来自卡片「{card['title']}」\n"
+            atomic_text(todo_path, prev + line)
+            receipt = f'已记入待办列表：{todo_title}'
+        elif etype == 'send_to_assistant':
+            prompt = str(payload.get('prompt') or payload.get('message') or '').strip()[:6000]
+            if not prompt:
+                raise HTTPException(400, '缺少发送给助理的指令内容')
+            card_ctx = json.dumps(card.get('state') or {}, ensure_ascii=False)[:1500]
+            full_prompt = f"{prompt}\n\n[来自交互卡片「{card['title']}」当前状态]\n{card_ctx}"
+            if target_task_id:
+                try:
+                    tmeta = service.get(target_task_id)
+                    if tmeta.get('status') in ('running', 'queued'):
+                        service.steer(target_task_id, full_prompt, mode='queue')
+                        receipt = f'已将卡片指令排队注入任务「{tmeta.get("title")}」'
+                    else:
+                        service.queue(target_task_id, full_prompt, uuid.uuid4().hex)
+                        created_task_id = target_task_id
+                        receipt = f'已基于卡片反馈续跑任务「{tmeta.get("title")}」'
+                except HTTPException:
+                    target_task_id = ''
+            if not target_task_id:
+                created = service.create(
+                    f"卡片回传：{card['title']}"[:120],
+                    full_prompt,
+                    'coding',
+                    'projects',
+                    uuid.uuid4().hex,
+                )
+                created_task_id = str(created['id'])
+                if bool(payload.get('autorun', False)):
+                    service.queue(created_task_id, '', uuid.uuid4().hex)
+                receipt = f"已创建桌面任务「{created['title']}」"
+        elif etype == 'copy_text':
+            receipt = '已复制卡片内容'
+        elif etype == 'toast':
+            receipt = str(payload.get('message') or '')[:160]
+        else:
+            receipt = str(payload.get('event_name') or '已记录卡片交互事件')[:160]
+
+        try:
+            res = cstore.record_event(
+                card_id,
+                etype,
+                payload,
+                source=('lan' if lan else (body.source or 'desktop')),
+                receipt=receipt,
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+        except KeyError as exc:
+            raise HTTPException(404, str(exc))
+        return {
+            'ok': True,
+            'card': res['card'],
+            'event': res['event'],
+            'receipt': receipt,
+            'created_task_id': created_task_id,
+        }
 
     app.mount('/static', StaticFiles(directory=APP_ROOT / 'static', check_dir=False), name='static')
     return app

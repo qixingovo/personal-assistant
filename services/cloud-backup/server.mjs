@@ -418,6 +418,24 @@ function saveWorkbenchTaskAtomic(userId, task) {
   writeJsonAtomic(path.join(tasks, `${task.id}.json`), task);
 }
 
+function workbenchCardsFile(userId) {
+  const { wb } = userWorkbenchDir(userId);
+  return path.join(wb, 'cards.json');
+}
+
+function loadWorkbenchCards(userId) {
+  const arr = readJsonOrDefault(workbenchCardsFile(userId), []);
+  return Array.isArray(arr) ? arr.filter((c) => c && typeof c === 'object' && c.id) : [];
+}
+
+function saveWorkbenchCardsAtomic(userId, cards) {
+  const sorted = (Array.isArray(cards) ? cards : [])
+    .slice()
+    .sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')))
+    .slice(0, 40);
+  writeJsonAtomic(workbenchCardsFile(userId), sorted);
+}
+
 function makeBackupId() {
   const stamp = new Date().toISOString().replace(/[-:T.Z]/g, '').slice(0, 14);
   const rand = crypto.randomBytes(6).toString('hex');
@@ -1308,6 +1326,94 @@ const server = http.createServer(async (req, res) => {
         weixinManager.onTaskCompleted(principal.userId, task).catch(() => {});
         return sendJson(res, 200, { ok: true, task });
       }
+    }
+
+    // --- Cross-Device Unified Interactive Cards (A2UI / PA Card Bridge) ---
+    if (method === 'GET' && pathname === '/v1/workbench/cards') {
+      const cards = await withLock(async () => loadWorkbenchCards(principal.userId));
+      return sendJson(res, 200, { ok: true, cards });
+    }
+
+    if (method === 'POST' && pathname === '/v1/workbench/cards') {
+      let body;
+      try {
+        body = await readJsonBody(req, 128 * 1024);
+      } catch {
+        return sendJson(res, 400, { error: 'INVALID_JSON', message: '卡片内容格式错误或超过 128 KB' });
+      }
+      const id = sanitizeHeader(body.id || '', 80) || `card_${crypto.randomBytes(6).toString('hex')}`;
+      const title = String(body.title || '').trim().slice(0, 120);
+      const kind = String(body.kind || 'a2ui').trim().toLowerCase();
+      if (!title || !['a2ui', 'html'].includes(kind)) {
+        return sendJson(res, 400, { error: 'INVALID_CARD', message: '缺少卡片标题或类型不合法' });
+      }
+      const card = await withLock(async () => {
+        const cards = loadWorkbenchCards(principal.userId);
+        const existing = cards.find((c) => c.id === id);
+        const nowIso = body.updatedAt ? String(body.updatedAt) : new Date().toISOString();
+        const nextCard = {
+          id,
+          title,
+          kind,
+          spec: body.spec && typeof body.spec === 'object' ? body.spec : (existing?.spec || {}),
+          html: typeof body.html === 'string' ? body.html.slice(0, 100_000) : (existing?.html || ''),
+          state: body.state && typeof body.state === 'object' ? body.state : (existing?.state || {}),
+          source: sanitizeHeader(body.source || 'cloud', 32) || 'cloud',
+          pinned: body.pinned !== undefined ? Boolean(body.pinned) : true,
+          events: Array.isArray(existing?.events) ? existing.events : [],
+          updatedAt: nowIso,
+        };
+        const rest = cards.filter((c) => c.id !== id);
+        rest.unshift(nextCard);
+        saveWorkbenchCardsAtomic(principal.userId, rest);
+        return nextCard;
+      });
+      return sendJson(res, 200, { ok: true, card });
+    }
+
+    const wbCardMatch = pathname.match(/^\/v1\/workbench\/cards\/([a-zA-Z0-9_-]{3,80})\/(event|delete)$/);
+    if (wbCardMatch && method === 'POST') {
+      const cardId = wbCardMatch[1];
+      const cardAct = wbCardMatch[2];
+      if (cardAct === 'delete') {
+        const removed = await withLock(async () => {
+          const cards = loadWorkbenchCards(principal.userId);
+          const next = cards.filter((c) => c.id !== cardId);
+          if (next.length === cards.length) return false;
+          saveWorkbenchCardsAtomic(principal.userId, next);
+          return true;
+        });
+        if (!removed) return sendJson(res, 404, { error: 'NOT_FOUND', message: '未找到该交互卡片' });
+        return sendJson(res, 200, { ok: true, id: cardId });
+      }
+      let body;
+      try {
+        body = await readJsonBody(req, 32 * 1024);
+      } catch {
+        return sendJson(res, 400, { error: 'INVALID_JSON', message: '卡片事件数据过大或格式错误' });
+      }
+      const updated = await withLock(async () => {
+        const cards = loadWorkbenchCards(principal.userId);
+        const target = cards.find((c) => c.id === cardId);
+        if (!target) return null;
+        const nowIso = new Date().toISOString();
+        if (body.state && typeof body.state === 'object') {
+          target.state = { ...(target.state || {}), ...body.state };
+        }
+        target.events = Array.isArray(target.events) ? target.events : [];
+        target.events.unshift({
+          eventName: sanitizeHeader(body.eventName || body.type || 'emit', 64),
+          payload: body.payload && typeof body.payload === 'object' ? body.payload : {},
+          source: sanitizeHeader(body.source || 'android', 32),
+          at: nowIso,
+        });
+        if (target.events.length > 20) target.events = target.events.slice(0, 20);
+        target.updatedAt = nowIso;
+        saveWorkbenchCardsAtomic(principal.userId, cards);
+        return target;
+      });
+      if (!updated) return sendJson(res, 404, { error: 'NOT_FOUND', message: '未找到该交互卡片' });
+      return sendJson(res, 200, { ok: true, card: updated });
     }
 
     // --- Same-Account PC-to-Phone Assistant Folder File Relay (R7.2) ---

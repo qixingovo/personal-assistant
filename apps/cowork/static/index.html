@@ -7,8 +7,9 @@
   <meta name="theme-color" content="#f6f9fd">
   <title>个人助理 · 桌面端</title>
   <link rel="icon" href="/static/app.ico">
-  <link rel="stylesheet" href="/static/style.css?v=20261127-4">
-  <script src="/static/app.js?v=20261127-4" defer></script>
+  <link rel="stylesheet" href="/static/style.css?v=20261128-1">
+  <script src="/static/card-sandbox.js?v=20261128-1" defer></script>
+  <script src="/static/app.js?v=20261128-1" defer></script>
 </head>
 <body>
   <div class="app">
@@ -38,6 +39,7 @@
         <button class="mode-btn active" data-view="tasks" type="button">任务 <span class="mode-count" id="nav-task-count">0</span></button>
         <button class="mode-btn" data-view="library" type="button">资料</button>
         <button class="mode-btn" data-view="rag" type="button">知识库 <span class="mode-count" id="nav-rag-count">0</span></button>
+        <button class="mode-btn" data-view="cards" type="button">卡片 <span class="mode-count" id="nav-cards-count">0</span></button>
       </div>
 
       <!-- Tasks sidebar list -->
@@ -73,6 +75,16 @@
           </div>
         </div>
         <div id="rag-doc-list" class="sb-list"></div>
+      </div>
+
+      <!-- Cards sidebar list -->
+      <div id="sb-cards" class="sb-pane" hidden>
+        <div class="sb-tools" style="flex-wrap:wrap;gap:6px;">
+          <button id="btn-card-tpl-habit" class="filter-chip" type="button">+ 打卡板</button>
+          <button id="btn-card-tpl-chart" class="filter-chip" type="button">+ 分布图</button>
+          <button id="btn-card-tpl-kanban" class="filter-chip" type="button">+ 看板</button>
+        </div>
+        <div id="cards-sb-list" class="sb-list"></div>
       </div>
 
       <div class="sb-footer">
@@ -151,6 +163,7 @@
                   <div id="detail-prompt" class="prompt-text"></div>
                 </details>
                 <article id="detail-final" class="prose"></article>
+                <div id="task-cards-wrap" class="task-cards-wrap" hidden></div>
                 <details id="events-wrap" class="events-fold" hidden>
                   <summary>执行过程记录（<span id="events-count">0</span>）</summary>
                   <div id="event-list" class="event-list"></div>
@@ -251,6 +264,37 @@
                   <button id="btn-rag-close-preview" class="btn ghost sm" type="button">收起</button>
                 </div>
                 <pre id="rag-preview-content" class="rag-preview-pre"></pre>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Interactive Card Sandbox Stage -->
+      <section id="stage-cards" class="stage-pane" hidden>
+        <div id="cards-empty" class="empty-stage">
+          <div class="empty-glyph">◫</div>
+          <div class="empty-title">选择或新建一张交互卡片</div>
+          <div class="empty-sub">支持 A2UI 声明式打卡板 / 图表 / 看板，以及双向通信 HTML 沙盒，并可 5G 同步手机端</div>
+        </div>
+        <div id="cards-body" class="detail-shell" hidden>
+          <header class="stage-bar">
+            <div class="bar-left">
+              <span id="card-kind-pill" class="status-pill running">A2UI</span>
+              <span id="card-stage-meta" class="bar-meta"></span>
+            </div>
+            <div class="bar-right">
+              <button id="btn-cards-sync" class="btn ghost sm" type="button">☁ 同步手机/5G</button>
+              <button id="btn-card-delete" class="btn danger sm" type="button">删除卡片</button>
+            </div>
+          </header>
+          <div class="stage-scroll">
+            <div class="content-col">
+              <h1 id="card-stage-title" class="doc-title"></h1>
+              <div id="card-stage-mount" class="card-sandbox-mount"></div>
+              <div class="card-events-panel">
+                <div class="conn-section-title" style="margin-bottom:6px;">双向桥接回传日志</div>
+                <div id="card-events-list" class="dbg-card-list"></div>
               </div>
             </div>
           </div>
@@ -516,6 +560,7 @@
           <button class="filter-chip" data-cat="agent_tool" type="button">Agent 工具</button>
           <button class="filter-chip" data-cat="connector" type="button">个人连接器</button>
           <button class="filter-chip" data-cat="rag" type="button">知识库检索</button>
+          <button class="filter-chip" data-cat="card" type="button">交互卡片</button>
           <button class="filter-chip" data-cat="approval" type="button">审批与拦截</button>
           <button class="filter-chip" data-cat="steer" type="button">实时纠偏</button>
         </div>

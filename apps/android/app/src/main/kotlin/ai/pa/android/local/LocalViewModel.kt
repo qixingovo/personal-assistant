@@ -374,11 +374,15 @@ internal class LocalViewModel @JvmOverloads constructor(app: Application, val ru
     var weixinBusy by mutableStateOf(false); private set
     private var weixinPollJob: Job? = null
 
-    // 0.13.0 Today feature pack states
+    // 0.13.0 Today feature pack & 0.17.0 Interactive Card Sandbox states
     private val liveWidgetStore = LiveWidgetStore(app)
+    private val interactiveCardStore = InteractiveCardStore(app)
     private val healthNotesStore = HealthNotesStore(app)
     var replyQuote by mutableStateOf("")
     var liveWidgets by mutableStateOf<List<LiveWidgetItem>>(emptyList()); private set
+    var interactiveCards by mutableStateOf<List<InteractiveCard>>(emptyList()); private set
+    var cardBridgeNotice by mutableStateOf("")
+    var cardsSyncBusy by mutableStateOf(false); private set
     var skills by mutableStateOf<List<AssistantSkill>>(emptyList()); private set
     var skillsBusy by mutableStateOf(false); private set
     var skillsMessage by mutableStateOf<String?>(null)
@@ -446,6 +450,126 @@ internal class LocalViewModel @JvmOverloads constructor(app: Application, val ru
     fun recordPomodoroWidget(id: String) {
         viewModelScope.launch {
             liveWidgets = withContext(Dispatchers.IO) { liveWidgetStore.recordPomodoroDone(id) }
+        }
+    }
+
+    fun addInteractiveCardFromTemplate(templateId: String) {
+        viewModelScope.launch {
+            val card = InteractiveCardStore.createFromTemplate(templateId)
+            interactiveCards = withContext(Dispatchers.IO) { interactiveCardStore.upsert(card) }
+            cardBridgeNotice = "已添加卡片：${card.title}"
+            if (computer.isReady) {
+                runCatching { withContext(Dispatchers.IO) { computer.upsertCloudCard(card) } }
+            }
+        }
+    }
+
+    fun pinInteractiveCard(card: InteractiveCard) {
+        viewModelScope.launch {
+            interactiveCards = withContext(Dispatchers.IO) { interactiveCardStore.upsert(card.copy(pinned = true)) }
+            cardBridgeNotice = "已固定「${card.title}」到今日"
+            if (computer.isReady) {
+                runCatching { withContext(Dispatchers.IO) { computer.upsertCloudCard(card.copy(pinned = true)) } }
+            }
+        }
+    }
+
+    fun removeInteractiveCard(cardId: String) {
+        viewModelScope.launch {
+            interactiveCards = withContext(Dispatchers.IO) { interactiveCardStore.remove(cardId) }
+            if (computer.isReady) {
+                withContext(Dispatchers.IO) { computer.deleteCloudCard(cardId) }
+            }
+        }
+    }
+
+    fun syncInteractiveCards() {
+        if (cardsSyncBusy || !computer.isReady) return
+        viewModelScope.launch {
+            cardsSyncBusy = true
+            try {
+                val merged = withContext(Dispatchers.IO) {
+                    val remote = computer.listCloudCards()
+                    val localMap = interactiveCardStore.load().associateBy { it.id }.toMutableMap()
+                    remote.forEach { rc ->
+                        val loc = localMap[rc.id]
+                        if (loc == null || rc.updatedAt > loc.updatedAt) {
+                            localMap[rc.id] = rc.copy(pinned = true)
+                        }
+                    }
+                    val remoteMap = remote.associateBy { it.id }
+                    localMap.values.forEach { lc ->
+                        val rc = remoteMap[lc.id]
+                        if (rc == null || lc.updatedAt > rc.updatedAt) {
+                            runCatching { computer.upsertCloudCard(lc) }
+                        }
+                    }
+                    interactiveCardStore.save(localMap.values.toList())
+                    interactiveCardStore.load()
+                }
+                interactiveCards = merged
+                cardBridgeNotice = "已同步 ${merged.size} 张交互卡片"
+            } catch (e: Exception) {
+                cardBridgeNotice = e.message ?: "同步交互卡片失败"
+            } finally {
+                cardsSyncBusy = false
+            }
+        }
+    }
+
+    fun handleCardBridgeEvent(card: InteractiveCard, ev: CardBridgeEvent) {
+        viewModelScope.launch {
+            when (ev.type) {
+                "save_state" -> {
+                    val nextList = withContext(Dispatchers.IO) {
+                        if (interactiveCardStore.load().none { it.id == card.id }) {
+                            interactiveCardStore.upsert(card)
+                        }
+                        interactiveCardStore.updateState(card.id, ev.stateJson, "已更新状态")
+                    }
+                    interactiveCards = nextList
+                    if (computer.isReady && ev.stateJson.isNotBlank()) {
+                        runCatching { withContext(Dispatchers.IO) { computer.pushCardEvent(card.id, ev.stateJson, "save_state", ev.payloadJson) } }
+                    }
+                }
+                "add_todo" -> {
+                    val title = ev.todoTitle.trim().take(200)
+                    if (title.isNotEmpty()) {
+                        withContext(Dispatchers.IO) {
+                            val due = ev.todoDue.trim()
+                            val dueAt = TodoTimeResolver.resolve(due)
+                            store.addTodo(title, due, "card: ${card.title}", "card-${java.util.UUID.randomUUID()}", if (due.isBlank()) "pending_time" else "not_scheduled", "", dueAt)
+                            LocalReminderScheduler.syncAll(getApplication(), store)
+                        }
+                        cardBridgeNotice = "已从卡片添加待办：$title"
+                        refresh()
+                    }
+                }
+                "send_to_assistant" -> {
+                    val prompt = ev.prompt.trim()
+                    if (prompt.isNotEmpty()) {
+                        val latestCard = interactiveCards.firstOrNull { it.id == card.id } ?: card
+                        val combined = "$prompt\n\n[来自交互卡片「${latestCard.title}」当前状态]\n${latestCard.stateJson.take(1500)}"
+                        input = combined
+                        tab = 0
+                        cardBridgeNotice = "已将卡片状态发到对话"
+                        send()
+                    }
+                }
+                "copy_text" -> {
+                    copyTextToPhoneClipboard(ev.text)
+                    cardBridgeNotice = "已复制到手机剪贴板"
+                }
+                "toast" -> {
+                    cardBridgeNotice = ev.message.ifBlank { "收到卡片消息" }
+                }
+                else -> {
+                    cardBridgeNotice = "卡片事件：${ev.eventName.ifBlank { ev.type }}"
+                    if (computer.isReady) {
+                        runCatching { withContext(Dispatchers.IO) { computer.pushCardEvent(card.id, card.stateJson, ev.eventName, ev.payloadJson) } }
+                    }
+                }
+            }
         }
     }
 
@@ -1638,6 +1762,7 @@ internal class LocalViewModel @JvmOverloads constructor(app: Application, val ru
                 @Suppress("UNCHECKED_CAST")
                 healthNotes = extras[3] as List<HealthManualNote>
                 agentProfile = extras[4] as AgentProfileConfig
+                interactiveCards = withContext(Dispatchers.IO) { interactiveCardStore.load() }
             } catch(e: Exception) { error = e.message ?: "读取本地数据失败" }
             finally { refreshing = false }
         }

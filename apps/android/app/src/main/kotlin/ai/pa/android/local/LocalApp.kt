@@ -79,7 +79,7 @@ internal fun LocalApp(
     var todayMenu by remember { mutableStateOf(false) }
     var widgetManager by rememberSaveable { mutableStateOf(false) }
     var routineTemplates by rememberSaveable { mutableStateOf(false) }
-    var previewHtml by remember { mutableStateOf<String?>(null) }
+    var activeCard by remember { mutableStateOf<InteractiveCard?>(null) }
     var newItem by rememberSaveable { mutableStateOf("") }
     var discard by remember { mutableStateOf<(() -> Unit)?>(null) }
     var searching by rememberSaveable { mutableStateOf(false) }
@@ -484,8 +484,8 @@ internal fun LocalApp(
                     4 -> DiaryPage(m.store) { m.error = it }
                     0 -> Chat(m, { settings = true }, { m.selectedTask = null; workTab = 1; m.tab = 2 }, chatItems, chatList, chatPositioned || chatItems.isEmpty(),
                         onOpenAttachment = { viewingAttachment = it }, onViewportHeight = { chatViewportHeight = it },
-                        onPreviewHtml = { previewHtml = it }, onQuoteReply = { m.replyQuote = it }) { revealBottomToken++ }
-                    1 -> Today(m, { newItem = "todo" }, { briefingEditor = true }, briefingVersion, requestNotificationPermission, { connectorsHub = true }, { widgetManager = true })
+                        onPreviewHtml = { raw -> m.cardBridgeNotice = ""; activeCard = InteractiveCardExtractor.extractPrimaryCard(raw) }, onQuoteReply = { m.replyQuote = it }) { revealBottomToken++ }
+                    1 -> Today(m, { newItem = "todo" }, { briefingEditor = true }, briefingVersion, requestNotificationPermission, { connectorsHub = true }, { widgetManager = true }, { card -> m.cardBridgeNotice = ""; activeCard = card })
                     2 -> Work(m, workTab, { workTab = it }, requestNotificationPermission, { routineTemplates = true })
                     else -> Library(m, { newItem = "file" }, { export.launch("personal-assistant-backup.zip") }, { if(m.dirty) discard = { m.closeFile() } else m.closeFile() }, { move -> if(m.dirty) discard = move else move() }, { searching = true }, { reviewingPersonalDraft = it }, { m.tab = 0 }, { connectorsHub = true })
                 }
@@ -547,7 +547,7 @@ internal fun LocalApp(
                         if(m.dirty) { searching = false; discard = move } else move()
                     },
                     onOpenAttachment = { asset -> viewingAttachment = asset },
-                    onPreviewHtml = { html -> previewHtml = html },
+                    onPreviewHtml = { raw -> m.cardBridgeNotice = ""; activeCard = InteractiveCardExtractor.extractPrimaryCard(raw) },
                 )
             }
         }
@@ -608,11 +608,21 @@ internal fun LocalApp(
         }
         if(settings) Settings(m) { settings = false }
         if(newItem.isNotBlank()) NewItem(m, newItem) { newItem = "" }
-        previewHtml?.let { html ->
-            HtmlPreviewDialog(
-                html = html,
-                onSaveToAssistantFolder = { m.saveHtmlToAssistantFolder(it); previewHtml = null },
-                onDismiss = { previewHtml = null },
+        activeCard?.let { card ->
+            val currentCard = m.interactiveCards.firstOrNull { it.id == card.id } ?: card
+            InteractiveCardDialog(
+                card = currentCard,
+                bridgeNotice = m.cardBridgeNotice,
+                canSyncCloud = m.computer.isReady,
+                syncBusy = m.cardsSyncBusy,
+                onEvent = { target, ev -> m.handleCardBridgeEvent(target, ev) },
+                onPin = { c ->
+                    m.pinInteractiveCard(c)
+                    activeCard = c.copy(pinned = true)
+                },
+                onSyncCloud = m::syncInteractiveCards,
+                onSaveHtml = if (currentCard.kind == "html") { html -> m.saveHtmlToAssistantFolder(html); activeCard = null } else null,
+                onDismiss = { activeCard = null; m.cardBridgeNotice = "" },
             )
         }
         if(widgetManager) LiveWidgetManagerDialog(
@@ -918,6 +928,7 @@ private fun Today(
     onRequestNotificationPermission: () -> Unit = {},
     onOpenConnectors: () -> Unit = {},
     onOpenWidgetManager: () -> Unit = {},
+    onOpenInteractiveCard: (InteractiveCard) -> Unit = {},
 ) {
     val allTodos = m.data.rows("todos")
     val orderedTodos = TodoDates.currentTodos(allTodos)
@@ -1031,6 +1042,20 @@ private fun Today(
                         onManage = onOpenWidgetManager,
                     )
                 }
+            }
+            item(key = "today_interactive_cards") {
+                var cardsExpanded by rememberSaveable { mutableStateOf(true) }
+                TodayInteractiveCardsSection(
+                    cards = m.interactiveCards,
+                    expanded = cardsExpanded,
+                    canSyncCloud = m.computer.isReady,
+                    syncBusy = m.cardsSyncBusy,
+                    onToggleExpanded = { cardsExpanded = !cardsExpanded },
+                    onOpenCard = onOpenInteractiveCard,
+                    onAddTemplate = { tplId -> m.addInteractiveCardFromTemplate(tplId) },
+                    onSyncCloud = m::syncInteractiveCards,
+                    onRemoveCard = { cid -> m.removeInteractiveCard(cid) },
+                )
             }
             if (!reminderSummary.systemStatus.notificationsEnabled && reminderSummary.blockedCount > 0) {
                 item(key = "notif_warning") {

@@ -182,6 +182,40 @@ test('cloud-backup workbench supports role, scopePaths, incremental events, stee
     assert.equal(invokeRes.ok, true);
     assert.equal(invokeRes.call.status, 'completed');
     assert.equal(invokeRes.call.data.host, 'TEST-PC');
+
+    // 7. Cross-device Interactive Card sync -> event -> list -> delete
+    const cardUpResp = await (await fetch(`${baseUrl}/v1/workbench/cards`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        id: 'card_sync_1',
+        title: '每周习惯打卡',
+        kind: 'a2ui',
+        spec: { type: 'checklist', title: '每周习惯打卡', items: [{ id: 'w', label: '喝水' }] },
+        state: { checked: { w: false } },
+      }),
+    })).json();
+    assert.equal(cardUpResp.ok, true);
+    assert.equal(cardUpResp.card.id, 'card_sync_1');
+
+    const cardEvResp = await (await fetch(`${baseUrl}/v1/workbench/cards/card_sync_1/event`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ eventName: 'save_state', state: { checked: { w: true } }, source: 'android' }),
+    })).json();
+    assert.equal(cardEvResp.ok, true);
+    assert.equal(cardEvResp.card.state.checked.w, true);
+
+    const cardListResp = await (await fetch(`${baseUrl}/v1/workbench/cards`, { headers: authHeaders })).json();
+    assert.equal(cardListResp.cards.length, 1);
+    assert.equal(cardListResp.cards[0].events.length, 1);
+
+    const cardDelResp = await (await fetch(`${baseUrl}/v1/workbench/cards/card_sync_1/delete`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: '{}',
+    })).json();
+    assert.equal(cardDelResp.ok, true);
   } finally {
     proc.kill();
     fs.rmSync(tmpDir, { recursive: true, force: true });

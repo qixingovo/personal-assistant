@@ -45,6 +45,8 @@ ACTION_TO_GROUP: dict[str, str] = {
     'system.info': 'system',
     'rag.search': 'files',
     'rag.status': 'system',
+    'cards.list': 'system',
+    'cards.push': 'files',
 }
 
 ACTION_LABELS: dict[str, str] = {
@@ -62,6 +64,8 @@ ACTION_LABELS: dict[str, str] = {
     'system.info': '读取电脑电量、内存与磁盘状态',
     'rag.search': '语义检索电脑本地知识库',
     'rag.status': '查看电脑知识库索引状态',
+    'cards.list': '查看桌面端动态交互卡片列表',
+    'cards.push': '推送交互卡片到桌面端卡片库',
 }
 
 BLOCKED_SEGMENTS = frozenset({
@@ -515,6 +519,7 @@ class DesktopConnectorManager:
         workspace: Path | None = None,
         upload_callback: Callable[[str, bytes, str, str], dict] | None = None,
         rag_index: Any = None,
+        card_store: Any = None,
     ) -> None:
         self.data_dir = Path(data_dir)
         self.workspace = Path(workspace).resolve() if workspace else self.data_dir.parent.resolve()
@@ -523,6 +528,7 @@ class DesktopConnectorManager:
         self.captures_dir = self.data_dir / 'connector-captures'
         self.upload_callback = upload_callback
         self.rag_index = rag_index
+        self.card_store = card_store
 
         self._lock = threading.Lock()
         self._stopping = threading.Event()
@@ -536,6 +542,10 @@ class DesktopConnectorManager:
     def set_rag_index(self, rag: Any) -> None:
         with self._lock:
             self.rag_index = rag
+
+    def set_card_store(self, card_store: Any) -> None:
+        with self._lock:
+            self.card_store = card_store
 
     def stop(self) -> None:
         self._stopping.set()
@@ -833,6 +843,9 @@ class DesktopConnectorManager:
         elif action == 'rag.search':
             if not str(args.get('query') or '').strip():
                 raise ValueError('请提供知识库检索问题或关键词 query')
+        elif action == 'cards.push':
+            if not str(args.get('title') or '').strip():
+                raise ValueError('推送交互卡片缺少标题 title')
 
     def _execute_action(self, action: str, args: dict[str, Any]) -> tuple[str, dict[str, Any]]:
         if action == 'files.roots':
@@ -1126,6 +1139,32 @@ class DesktopConnectorManager:
             hits = res.get('hits') or []
             msg = f"在电脑知识库命中 {len(hits)} 条相关片段" if hits else '电脑知识库中暂无与该问题高度匹配的内容'
             return msg, res
+
+        if action == 'cards.list':
+            with self._lock:
+                cs = self.card_store
+            if cs is None:
+                raise RuntimeError('交互卡片模块未初始化')
+            cards = cs.list_cards()
+            return f'桌面卡片库当前共有 {len(cards)} 张交互卡片', {'cards': cards[:25]}
+
+        if action == 'cards.push':
+            with self._lock:
+                cs = self.card_store
+            if cs is None:
+                raise RuntimeError('交互卡片模块未初始化')
+            saved = cs.upsert_card(
+                card_id=args.get('id'),
+                title=str(args.get('title') or ''),
+                kind=str(args.get('kind') or 'a2ui'),
+                spec=args.get('spec') if isinstance(args.get('spec'), dict) else {},
+                html=str(args.get('html') or ''),
+                state=args.get('state') if isinstance(args.get('state'), dict) else {},
+                source=str(args.get('source') or 'connector'),
+                source_ref=str(args.get('source_ref') or ''),
+                pinned=True,
+            )
+            return f"已保存交互卡片「{saved['title']}」", {'card': saved}
 
         raise ValueError(f'未知连接器动作：{action}')
 
