@@ -6,6 +6,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
@@ -23,6 +24,10 @@ import androidx.compose.foundation.gestures.Orientation
 import androidx.compose.foundation.gestures.draggable
 import androidx.compose.foundation.gestures.rememberDraggableState
 import androidx.compose.foundation.gestures.scrollBy
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -1009,6 +1014,14 @@ private fun Today(
     val reminderSummary = m.reminderSummary
     val todayCtx = LocalContext.current
     val foldPrefs = remember(todayCtx) { TodayFoldPrefs(todayCtx) }
+    val todayListState = rememberLazyListState()
+    var openedSwipeTodoId by remember { mutableStateOf<String?>(null) }
+    var activeLongPressTodo by remember { mutableStateOf<LongPressTodoTarget?>(null) }
+    LaunchedEffect(todayListState.isScrollInProgress) {
+        if (todayListState.isScrollInProgress && openedSwipeTodoId != null) {
+            openedSwipeTodoId = null
+        }
+    }
     var expressExpanded by remember(foldPrefs) { mutableStateOf(foldPrefs.isExpanded(TodayFoldPrefs.KEY_EXPRESS, defaultExpanded = false)) }
     var alarmsExpanded by remember(foldPrefs) { mutableStateOf(foldPrefs.isExpanded(TodayFoldPrefs.KEY_ALARMS, defaultExpanded = false)) }
     var widgetsExpanded by remember(foldPrefs) { mutableStateOf(foldPrefs.isExpanded(TodayFoldPrefs.KEY_WIDGETS, defaultExpanded = false)) }
@@ -1088,8 +1101,39 @@ private fun Today(
         },
         dismissButton = { TextButton(onClick = { editDueId = null }) { Text("返回") } },
     )
+    activeLongPressTodo?.let { target ->
+        TodoFloatingContextOverlay(
+            target = target,
+            onDismiss = { activeLongPressTodo = null },
+            onEditTitle = {
+                activeLongPressTodo = null
+                editTitleId = target.id
+                editTitleText = target.title
+            },
+            onEditDue = {
+                activeLongPressTodo = null
+                editDueId = target.id
+                editDueRaw = target.due
+                editDueAt = target.dueAt
+            },
+            onSetReminder = {
+                activeLongPressTodo = null
+                reminderId = target.id
+                reminderText = target.reminderText
+            },
+            onSnooze = {
+                activeLongPressTodo = null
+                m.snoozeTodo(target.id, 15)
+            },
+        )
+    }
     Column(Modifier.fillMaxSize()) {
-        LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        LazyColumn(
+            state = todayListState,
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
             if (m.connectorsSnapshot.alarmClock.savedAlarms.isNotEmpty()) {
                 item(key = "today_alarms") {
                     TodayAlarmsCard(
@@ -1246,23 +1290,36 @@ private fun Today(
                         else -> TodayPalette.Muted
                     },
                     checked = false,
-                    canSnooze = scheduledPlan != null || candidatePlan != null,
-                    onToggleDone = { m.todoDone(todoId, it) },
-                    onEditTitle = {
-                        editTitleId = todoId
-                        editTitleText = todo.str("title")
+                    isSwipeOpen = openedSwipeTodoId == todoId,
+                    onSwipeOpenChange = { open ->
+                        openedSwipeTodoId = if (open) todoId else if (openedSwipeTodoId == todoId) null else openedSwipeTodoId
                     },
-                    onEditDue = {
-                        editDueId = todoId
-                        editDueRaw = todo.str("due")
-                        editDueAt = todo.str("due_at")
+                    onToggleDone = {
+                        openedSwipeTodoId = null
+                        m.todoDone(todoId, it)
                     },
-                    onSetReminder = {
-                        reminderId = todoId
-                        reminderText = todo.str("reminder_text")
+                    onLongPressOpen = {
+                        openedSwipeTodoId = null
+                        activeLongPressTodo = LongPressTodoTarget(
+                            id = todoId,
+                            title = todo.str("title"),
+                            subtitle = dueClean + remindTag,
+                            subtitleColor = when {
+                                scheduledPlan != null -> TodayPalette.Success.text
+                                dueClean != "未设时间" -> TodayPalette.Primary
+                                else -> TodayPalette.Muted
+                            },
+                            checked = false,
+                            canSnooze = scheduledPlan != null || candidatePlan != null,
+                            due = todo.str("due"),
+                            dueAt = todo.str("due_at"),
+                            reminderText = todo.str("reminder_text"),
+                        )
                     },
-                    onSnooze = { m.snoozeTodo(todoId, 15) },
-                    onDelete = { m.deleteTodoWithUndo(todoId) },
+                    onDelete = {
+                        openedSwipeTodoId = null
+                        m.deleteTodoWithUndo(todoId)
+                    },
                 )
             }
             if (todosExpanded && doneTodos.isNotEmpty()) {
@@ -1306,23 +1363,32 @@ private fun Today(
                             subtitle = "已完成",
                             subtitleColor = TodayPalette.Muted,
                             checked = true,
-                            canSnooze = false,
-                            onToggleDone = { m.todoDone(todoId, it) },
-                            onEditTitle = {
-                                editTitleId = todoId
-                                editTitleText = todo.str("title")
+                            isSwipeOpen = openedSwipeTodoId == todoId,
+                            onSwipeOpenChange = { open ->
+                                openedSwipeTodoId = if (open) todoId else if (openedSwipeTodoId == todoId) null else openedSwipeTodoId
                             },
-                            onEditDue = {
-                                editDueId = todoId
-                                editDueRaw = todo.str("due")
-                                editDueAt = todo.str("due_at")
+                            onToggleDone = {
+                                openedSwipeTodoId = null
+                                m.todoDone(todoId, it)
                             },
-                            onSetReminder = {
-                                reminderId = todoId
-                                reminderText = todo.str("reminder_text")
+                            onLongPressOpen = {
+                                openedSwipeTodoId = null
+                                activeLongPressTodo = LongPressTodoTarget(
+                                    id = todoId,
+                                    title = todo.str("title"),
+                                    subtitle = "已完成",
+                                    subtitleColor = TodayPalette.Muted,
+                                    checked = true,
+                                    canSnooze = false,
+                                    due = todo.str("due"),
+                                    dueAt = todo.str("due_at"),
+                                    reminderText = todo.str("reminder_text"),
+                                )
                             },
-                            onSnooze = {},
-                            onDelete = { m.deleteTodoWithUndo(todoId) },
+                            onDelete = {
+                                openedSwipeTodoId = null
+                                m.deleteTodoWithUndo(todoId)
+                            },
                         )
                     }
                 }
@@ -1445,6 +1511,18 @@ private fun Today(
     }
 }
 
+private data class LongPressTodoTarget(
+    val id: String,
+    val title: String,
+    val subtitle: String,
+    val subtitleColor: Color,
+    val checked: Boolean,
+    val canSnooze: Boolean,
+    val due: String,
+    val dueAt: String,
+    val reminderText: String,
+)
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun TactileTodoCard(
@@ -1452,106 +1530,122 @@ private fun TactileTodoCard(
     subtitle: String,
     subtitleColor: Color,
     checked: Boolean,
-    canSnooze: Boolean,
+    isSwipeOpen: Boolean,
+    onSwipeOpenChange: (Boolean) -> Unit,
     onToggleDone: (Boolean) -> Unit,
-    onEditTitle: () -> Unit,
-    onEditDue: () -> Unit,
-    onSetReminder: () -> Unit,
-    onSnooze: () -> Unit,
+    onLongPressOpen: () -> Unit,
     onDelete: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val haptics = LocalHapticFeedback.current
     val density = LocalDensity.current
-    val revealWidthPx = with(density) { 82.dp.toPx() }
-    val fullSwipePx = with(density) { 156.dp.toPx() }
-    var targetOffsetPx by remember { mutableFloatStateOf(0f) }
-    val animOffsetPx by animateFloatAsState(
-        targetValue = targetOffsetPx,
-        animationSpec = spring(dampingRatio = 0.85f, stiffness = 500f),
-        label = "todoSwipeOffset",
-    )
-    var menuOpen by remember { mutableStateOf(false) }
-    val pressScale by animateFloatAsState(
-        targetValue = if (menuOpen) 1.03f else 1f,
-        animationSpec = spring(dampingRatio = 0.52f, stiffness = 420f),
-        label = "todoPressScale",
-    )
-    val pressElevation by animateDpAsState(
-        targetValue = if (menuOpen) 8.dp else 0.dp,
-        label = "todoPressElevation",
-    )
-    val borderColor by animateColorAsState(
-        targetValue = when {
-            menuOpen -> TodayPalette.Primary
-            checked -> TodayPalette.BorderSoft
-            else -> TodayPalette.BorderSubtle
-        },
-        label = "todoBorderColor",
-    )
+    val scope = rememberCoroutineScope()
+    val revealWidthPx = with(density) { 84.dp.toPx() }
+    val fullSwipePx = with(density) { 172.dp.toPx() }
+    val offsetX = remember { Animatable(0f) }
+    var isDragging by remember { mutableStateOf(false) }
 
-    Box(
-        modifier = modifier.fillMaxWidth(),
-    ) {
-        if (animOffsetPx < -2f) {
+    LaunchedEffect(isSwipeOpen, isDragging) {
+        if (!isDragging) {
+            val target = if (isSwipeOpen) -revealWidthPx else 0f
+            if (kotlin.math.abs(offsetX.value - target) > 0.5f) {
+                offsetX.animateTo(target, spring(dampingRatio = 0.82f, stiffness = 520f))
+            }
+        }
+    }
+
+    val interactionSource = remember { MutableInteractionSource() }
+    val pressed by interactionSource.collectIsPressedAsState()
+    val pressScale by animateFloatAsState(
+        targetValue = if (pressed) 0.985f else 1f,
+        animationSpec = spring(dampingRatio = 0.6f, stiffness = 520f),
+        label = "todoTouchScale",
+    )
+    val swipeProgress = (-offsetX.value / revealWidthPx).coerceIn(0f, 1f)
+
+    Box(modifier = modifier.fillMaxWidth()) {
+        if (offsetX.value < -1f) {
             Box(
                 modifier = Modifier
                     .matchParentSize()
                     .clip(RoundedCornerShape(16.dp))
-                    .background(Color(0xFFDC2626))
+                    .background(Color(0xFFDC2626).copy(alpha = 0.25f + 0.75f * swipeProgress))
                     .clickable {
-                        targetOffsetPx = 0f
+                        onSwipeOpenChange(false)
                         onDelete()
                     }
                     .padding(end = 22.dp),
                 contentAlignment = Alignment.CenterEnd,
             ) {
                 Text(
-                    text = if (targetOffsetPx <= -fullSwipePx) "松手删除" else "删除",
+                    text = if (offsetX.value <= -fullSwipePx) "松手删除" else "删除",
                     color = Color.White,
                     style = MaterialTheme.typography.labelLarge,
                     fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.graphicsLayer {
+                        val s = 0.82f + 0.18f * swipeProgress
+                        scaleX = s
+                        scaleY = s
+                        alpha = swipeProgress
+                    },
                 )
             }
         }
         Surface(
             color = if (checked) TodayPalette.CardSoft else TodayPalette.CardPure,
             shape = RoundedCornerShape(16.dp),
-            shadowElevation = pressElevation,
-            border = BorderStroke(if (menuOpen) 1.5.dp else 1.dp, borderColor),
+            border = BorderStroke(1.dp, if (checked) TodayPalette.BorderSoft else TodayPalette.BorderSubtle),
             modifier = Modifier
                 .fillMaxWidth()
-                .offset { IntOffset(animOffsetPx.roundToInt(), 0) }
+                .offset { IntOffset(offsetX.value.roundToInt(), 0) }
                 .graphicsLayer { scaleX = pressScale; scaleY = pressScale }
                 .draggable(
                     orientation = Orientation.Horizontal,
+                    onDragStarted = {
+                        isDragging = true
+                        if (!isSwipeOpen) onSwipeOpenChange(true)
+                    },
                     state = rememberDraggableState { delta ->
-                        targetOffsetPx = (targetOffsetPx + delta).coerceIn(-fullSwipePx * 1.15f, 0f)
+                        scope.launch {
+                            offsetX.snapTo((offsetX.value + delta).coerceIn(-fullSwipePx * 1.12f, 0f))
+                        }
                     },
                     onDragStopped = {
+                        isDragging = false
                         when {
-                            targetOffsetPx <= -fullSwipePx -> {
+                            offsetX.value <= -fullSwipePx -> {
                                 haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                targetOffsetPx = 0f
+                                scope.launch {
+                                    offsetX.animateTo(0f, spring(dampingRatio = 0.85f, stiffness = 560f))
+                                }
+                                onSwipeOpenChange(false)
                                 onDelete()
                             }
-                            targetOffsetPx <= -revealWidthPx * 0.45f -> {
-                                targetOffsetPx = -revealWidthPx
+                            offsetX.value <= -revealWidthPx * 0.42f -> {
+                                onSwipeOpenChange(true)
+                                scope.launch {
+                                    offsetX.animateTo(-revealWidthPx, spring(dampingRatio = 0.82f, stiffness = 520f))
+                                }
                             }
                             else -> {
-                                targetOffsetPx = 0f
+                                onSwipeOpenChange(false)
+                                scope.launch {
+                                    offsetX.animateTo(0f, spring(dampingRatio = 0.82f, stiffness = 520f))
+                                }
                             }
                         }
                     },
                 )
                 .combinedClickable(
+                    interactionSource = interactionSource,
+                    indication = null,
                     onClick = {
-                        if (targetOffsetPx < 0f) targetOffsetPx = 0f
+                        if (isSwipeOpen || offsetX.value < -2f) onSwipeOpenChange(false)
                     },
                     onLongClick = {
-                        targetOffsetPx = 0f
+                        onSwipeOpenChange(false)
                         haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                        menuOpen = true
+                        onLongPressOpen()
                     },
                 ),
         ) {
@@ -1561,7 +1655,10 @@ private fun TactileTodoCard(
                     .padding(horizontal = 10.dp, vertical = if (checked) 8.dp else 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Checkbox(checked, onToggleDone)
+                Checkbox(checked, {
+                    onSwipeOpenChange(false)
+                    onToggleDone(it)
+                })
                 Column(
                     Modifier
                         .weight(1f)
@@ -1585,31 +1682,138 @@ private fun TactileTodoCard(
                     )
                 }
             }
-            DropdownMenu(
-                expanded = menuOpen,
-                onDismissRequest = { menuOpen = false },
+        }
+    }
+}
+
+@Composable
+private fun TodoFloatingContextOverlay(
+    target: LongPressTodoTarget,
+    onDismiss: () -> Unit,
+    onEditTitle: () -> Unit,
+    onEditDue: () -> Unit,
+    onSetReminder: () -> Unit,
+    onSnooze: () -> Unit,
+) {
+    var entered by remember(target.id) { mutableStateOf(false) }
+    LaunchedEffect(target.id) { entered = true }
+    val cardScale by animateFloatAsState(
+        targetValue = if (entered) 1.035f else 0.96f,
+        animationSpec = spring(dampingRatio = 0.56f, stiffness = 420f),
+        label = "floatingTodoScale",
+    )
+    val backdropAlpha by animateFloatAsState(
+        targetValue = if (entered) 0.34f else 0f,
+        label = "floatingTodoDim",
+    )
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black.copy(alpha = backdropAlpha))
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = onDismiss,
+                )
+                .padding(horizontal = 20.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        onClick = {},
+                    ),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
-                DropdownMenuItem(
-                    text = { Text("编辑标题") },
-                    onClick = { menuOpen = false; onEditTitle() },
-                )
-                DropdownMenuItem(
-                    text = { Text("修改时间") },
-                    onClick = { menuOpen = false; onEditDue() },
-                )
-                DropdownMenuItem(
-                    text = { Text("设置提醒") },
-                    onClick = { menuOpen = false; onSetReminder() },
-                )
-                if (canSnooze && !checked) {
-                    DropdownMenuItem(
-                        text = { Text("延后 15 分钟") },
-                        onClick = { menuOpen = false; onSnooze() },
-                    )
+                Surface(
+                    color = TodayPalette.CardPure,
+                    shape = RoundedCornerShape(18.dp),
+                    shadowElevation = 16.dp,
+                    border = BorderStroke(1.5.dp, TodayPalette.Primary.copy(alpha = 0.5f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .graphicsLayer { scaleX = cardScale; scaleY = cardScale },
+                ) {
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Checkbox(checked = target.checked, onCheckedChange = null)
+                        Column(
+                            Modifier
+                                .weight(1f)
+                                .padding(start = 8.dp, end = 6.dp),
+                            verticalArrangement = Arrangement.spacedBy(3.dp),
+                        ) {
+                            Text(
+                                text = target.title,
+                                style = MaterialTheme.typography.titleMedium,
+                                color = TodayPalette.Ink,
+                                textDecoration = if (target.checked) TextDecoration.LineThrough else TextDecoration.None,
+                            )
+                            Text(
+                                text = target.subtitle,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = target.subtitleColor,
+                            )
+                        }
+                    }
+                }
+                Surface(
+                    color = Color(0xFF1F242D),
+                    contentColor = Color.White,
+                    shape = RoundedCornerShape(14.dp),
+                    shadowElevation = 10.dp,
+                ) {
+                    Row(
+                        modifier = Modifier.height(IntrinsicSize.Min).padding(horizontal = 4.dp, vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        CapsuleMenuAction("编辑标题", onEditTitle)
+                        CapsuleDivider()
+                        CapsuleMenuAction("改时间", onEditDue)
+                        CapsuleDivider()
+                        CapsuleMenuAction("设提醒", onSetReminder)
+                        if (target.canSnooze && !target.checked) {
+                            CapsuleDivider()
+                            CapsuleMenuAction("延后15分", onSnooze)
+                        }
+                    }
                 }
             }
         }
     }
+}
+
+@Composable
+private fun CapsuleMenuAction(label: String, onClick: () -> Unit) {
+    TextButton(
+        onClick = onClick,
+        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+        modifier = Modifier.defaultMinSize(minHeight = 38.dp),
+    ) {
+        Text(label, color = Color.White, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Medium)
+    }
+}
+
+@Composable
+private fun CapsuleDivider() {
+    Box(
+        modifier = Modifier
+            .width(1.dp)
+            .height(16.dp)
+            .background(Color.White.copy(alpha = 0.16f)),
+    )
 }
 
 @OptIn(ExperimentalLayoutApi::class, ExperimentalFoundationApi::class)

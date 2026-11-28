@@ -18,6 +18,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -43,13 +45,14 @@ import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -71,9 +74,8 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
-import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
@@ -627,7 +629,8 @@ internal fun TodayMessage(
 ) {
     val isUser = type == "user"
     val isProgress = type == "state" || type == "tool_start" || type == "tool_end"
-    val clipboard = LocalClipboardManager.current
+    val msgCtx = LocalContext.current
+    val density = LocalDensity.current
     val haptics = LocalHapticFeedback.current
     Row(
         modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = if (isProgress) 3.dp else 5.dp),
@@ -646,10 +649,16 @@ internal fun TodayMessage(
             val localExpanded = remember { mutableStateMapOf<String, Boolean>() }
             val hasAttachments = !isUser && !isError && attachedGroups.isNotEmpty()
             var bubbleMenuOpen by remember { mutableStateOf(false) }
+            var freeSelectOpen by remember { mutableStateOf(false) }
+            val copyBody = remember(content, isUser) {
+                if (isUser) content else DeepSeekWebTools.splitSourcesFooter(content).body
+            }
+            val interactionSource = remember { MutableInteractionSource() }
+            val pressed by interactionSource.collectIsPressedAsState()
             val bubbleScale by animateFloatAsState(
-                targetValue = if (bubbleMenuOpen) 1.02f else 1f,
-                animationSpec = spring(dampingRatio = 0.6f, stiffness = 450f),
-                label = "bubbleScale",
+                targetValue = if (pressed) 0.985f else 1f,
+                animationSpec = spring(dampingRatio = 0.65f, stiffness = 500f),
+                label = "bubblePressScale",
             )
             Column(
                 modifier = Modifier.fillMaxWidth(if (isUser) 0.84f else 0.92f).widthIn(max = 560.dp),
@@ -665,6 +674,8 @@ internal fun TodayMessage(
                                 else RoundedCornerShape(topStart = 6.dp, topEnd = 18.dp, bottomStart = 18.dp, bottomEnd = 18.dp)
                             )
                             .combinedClickable(
+                                interactionSource = interactionSource,
+                                indication = null,
                                 onClick = {},
                                 onLongClick = {
                                     haptics.performHapticFeedback(HapticFeedbackType.LongPress)
@@ -829,24 +840,101 @@ internal fun TodayMessage(
                             }
                         }
                     }
-                    DropdownMenu(expanded = bubbleMenuOpen, onDismissRequest = { bubbleMenuOpen = false }) {
-                        DropdownMenuItem(
-                            text = { Text("复制内容") },
-                            onClick = {
-                                val copyBody = if (isUser) content else DeepSeekWebTools.splitSourcesFooter(content).body
-                                clipboard.setText(AnnotatedString(copyBody))
-                                bubbleMenuOpen = false
+                    if (bubbleMenuOpen) {
+                        val yOff = with(density) { -48.dp.roundToPx() }
+                        Popup(
+                            alignment = Alignment.TopCenter,
+                            offset = IntOffset(0, yOff),
+                            onDismissRequest = { bubbleMenuOpen = false },
+                            properties = PopupProperties(focusable = true),
+                        ) {
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                Surface(
+                                    color = Color(0xFF1F242D),
+                                    contentColor = Color.White,
+                                    shape = RoundedCornerShape(12.dp),
+                                    shadowElevation = 8.dp,
+                                ) {
+                                    Row(
+                                        modifier = Modifier.height(IntrinsicSize.Min).padding(horizontal = 4.dp, vertical = 2.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        TextButton(
+                                            onClick = {
+                                                val cm = msgCtx.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                                                cm?.setPrimaryClip(android.content.ClipData.newPlainText("PersonalAssistant", copyBody))
+                                                bubbleMenuOpen = false
+                                            },
+                                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                            modifier = Modifier.defaultMinSize(minHeight = 36.dp),
+                                        ) {
+                                            Text("复制", color = Color.White, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Medium)
+                                        }
+                                        if (onQuoteReply != null && content.length >= 2) {
+                                            Box(Modifier.width(1.dp).height(15.dp).background(Color.White.copy(alpha = 0.16f)))
+                                            TextButton(
+                                                onClick = {
+                                                    onQuoteReply(content.take(120))
+                                                    bubbleMenuOpen = false
+                                                },
+                                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                                modifier = Modifier.defaultMinSize(minHeight = 36.dp),
+                                            ) {
+                                                Text("引用", color = Color.White, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Medium)
+                                            }
+                                        }
+                                        Box(Modifier.width(1.dp).height(15.dp).background(Color.White.copy(alpha = 0.16f)))
+                                        TextButton(
+                                            onClick = {
+                                                bubbleMenuOpen = false
+                                                freeSelectOpen = true
+                                            },
+                                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                            modifier = Modifier.defaultMinSize(minHeight = 36.dp),
+                                        ) {
+                                            Text("自由选词", color = Color.White, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Medium)
+                                        }
+                                    }
+                                }
+                                Canvas(Modifier.size(width = 10.dp, height = 5.dp)) {
+                                    val tri = Path().apply {
+                                        moveTo(0f, 0f)
+                                        lineTo(size.width, 0f)
+                                        lineTo(size.width / 2f, size.height)
+                                        close()
+                                    }
+                                    drawPath(tri, Color(0xFF1F242D))
+                                }
+                            }
+                        }
+                    }
+                    if (freeSelectOpen) {
+                        AlertDialog(
+                            onDismissRequest = { freeSelectOpen = false },
+                            title = { Text("自由选择文字") },
+                            text = {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(max = 360.dp)
+                                        .verticalScroll(rememberScrollState()),
+                                ) {
+                                    SelectionContainer {
+                                        Text(copyBody, style = MaterialTheme.typography.bodyMedium, color = TodayPalette.Ink)
+                                    }
+                                }
+                            },
+                            confirmButton = {
+                                TextButton(onClick = {
+                                    val cm = msgCtx.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                                    cm?.setPrimaryClip(android.content.ClipData.newPlainText("PersonalAssistant", copyBody))
+                                    freeSelectOpen = false
+                                }) { Text("复制全部") }
+                            },
+                            dismissButton = {
+                                TextButton(onClick = { freeSelectOpen = false }) { Text("关闭") }
                             },
                         )
-                        if (onQuoteReply != null && content.length >= 2) {
-                            DropdownMenuItem(
-                                text = { Text("引用回复") },
-                                onClick = {
-                                    onQuoteReply(content.take(120))
-                                    bubbleMenuOpen = false
-                                },
-                            )
-                        }
                     }
                 }
                 if (hasAttachments) {
