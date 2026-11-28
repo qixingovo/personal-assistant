@@ -363,4 +363,42 @@ class ExecutionPolicyTest : InstrumentationTestCase() {
         assertTrue(isMidFlightCorrection("你不要重复点啊，点了一次分享，就变成捎句话了，就全乱了"))
         assertFalse(isMidFlightCorrection("打开抖音给张三发火花"))
     }
+
+    fun testClipboardExportLengthCaps() {
+        PhoneAgentBus.clearMessages()
+        try {
+            repeat(40) { idx ->
+                PhoneAgentBus.appendMessage(
+                    role = if (idx % 2 == 0) "user" else "assistant",
+                    text = "Msg#$idx " + "x".repeat(220),
+                )
+            }
+            repeat(30) { idx ->
+                PhoneAgentBus.appendDebug(
+                    phase = "DECISION",
+                    summary = "Step#$idx click_node",
+                    detail = "{\"raw_json_dump\":\"${"y".repeat(1200)}\"}",
+                )
+            }
+            val fullReport = PhoneAgentBus.exportDebugReport(instrumentation.targetContext)
+            assertTrue(fullReport.length > 10000)
+
+            val clipMsgs = PhoneAgentBus.exportMessagesForClipboard(3600)
+            assertTrue(clipMsgs.isNotEmpty())
+            assertTrue(clipMsgs.length <= 3600)
+            assertTrue(clipMsgs.contains("Msg#39"))
+
+            val clipMsgsSmall = PhoneAgentBus.exportMessagesForClipboard(600)
+            assertTrue(clipMsgsSmall.length <= 600)
+            assertTrue(clipMsgsSmall.contains("Msg#39"))
+
+            val clipDebug = PhoneAgentBus.exportCompactDebugForClipboard(instrumentation.targetContext, 3600)
+            assertTrue(clipDebug.isNotEmpty())
+            assertTrue(clipDebug.length <= 3600)
+            assertFalse(clipDebug.contains("raw_json_dump"))
+            assertTrue(clipDebug.contains("Step#29"))
+        } finally {
+            PhoneAgentBus.clearMessages()
+        }
+    }
 }

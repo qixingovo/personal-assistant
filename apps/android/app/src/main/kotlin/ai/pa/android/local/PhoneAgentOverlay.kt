@@ -7,6 +7,8 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import androidx.core.content.FileProvider
+import java.io.File
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Path
@@ -293,6 +295,147 @@ internal object PhoneAgentBus {
                 }
             }
         }
+    }
+
+    private fun safeClipText(raw: String, maxChars: Int): String {
+        if (maxChars <= 0) return ""
+        if (raw.length <= maxChars) return raw
+        var end = maxChars
+        if (end > 0 && Character.isHighSurrogate(raw[end - 1])) {
+            end--
+        }
+        return raw.substring(0, end.coerceAtLeast(0))
+    }
+
+    fun exportMessagesForClipboard(maxChars: Int = 3600): String {
+        val msgs = _state.value.messages
+        if (msgs.isEmpty() || maxChars <= 0) return ""
+        val lines = msgs.map { m ->
+            val roleTag = when (m.role) {
+                "user" -> "你"
+                "step" -> "执行"
+                "error" -> "错误"
+                else -> "助理"
+            }
+            "[${m.time}] $roleTag: ${m.text}"
+        }
+        val full = lines.joinToString("\n")
+        if (full.length <= maxChars) return full
+
+        // Keep newest lines so clipboard paste stays fast and never crashes WeChat.
+        val kept = ArrayDeque<String>()
+        var used = 0
+        for (i in lines.indices.reversed()) {
+            val line = lines[i]
+            val addLen = if (kept.isEmpty()) line.length else line.length + 1
+            if (used + addLen <= maxChars) {
+                kept.addFirst(line)
+                used += addLen
+            } else {
+                break
+            }
+        }
+        if (kept.isEmpty()) {
+            val latest = lines.last()
+            val tailNote = "\n…(已截断，完整记录请用「发 .txt 文件」)"
+            return if (maxChars > tailNote.length + 32) {
+                safeClipText(latest, maxChars - tailNote.length) + tailNote
+            } else {
+                safeClipText(latest, maxChars)
+            }
+        }
+        val omitted = lines.size - kept.size
+        val header = "[已省略早期 ${omitted} 条，完整日志请用「发 .txt 文件」]\n"
+        while (kept.size > 1 && header.length + used > maxChars) {
+            val removed = kept.removeFirst()
+            used -= (removed.length + 1)
+        }
+        val body = kept.joinToString("\n")
+        return if (header.length + body.length <= maxChars) {
+            header + body
+        } else {
+            safeClipText(body, maxChars)
+        }
+    }
+
+    fun exportCompactDebugForClipboard(context: Context, maxChars: Int = 3600): String {
+        if (maxChars <= 0) return ""
+        val st = _state.value
+        val modelView = runCatching { ModelSettings(context).view() }.getOrNull()
+        val accEnabled = runCatching { AccessibilityAgentPrefs(context).isEnabled() }.getOrDefault(false)
+        val svcConnected = ScreenPerceptionBridge.currentService() != null
+
+        val header = buildString {
+            append("=== 个人助理 · 手机操控精简诊断 ===\n")
+            append("App: v").append(BuildConfig.VERSION_NAME).append(" (code=").append(BuildConfig.VERSION_CODE).append(")\n")
+            append("Device: ").append(Build.MANUFACTURER).append(' ').append(Build.MODEL).append(" | SDK=").append(Build.VERSION.SDK_INT).append('\n')
+            append("Mode: ").append(st.mode.label).append(" (").append(st.mode.code)
+            append(") | AccPref=").append(accEnabled).append(" | Svc=").append(svcConnected).append('\n')
+            if (modelView != null) {
+                append("Model: ").append(modelView.model).append(" | Vision=").append(modelView.visionModel.ifBlank { "<未配置>" }).append('\n')
+            }
+            st.lastGeneratedScript?.let { preset ->
+                append("Script: ").append(preset.name).append(" (").append(preset.steps.size).append(" steps)\n")
+            }
+            append("Counts: msgs=").append(st.messages.size).append(", events=").append(st.debugEvents.size).append('\n')
+            append("提示: 已省略控件树与原始JSON以防微信卡死，完整排查请点「发 .txt 文件」。\n")
+        }
+
+        if (header.length >= maxChars) {
+            return safeClipText(header, maxChars)
+        }
+
+        val remaining = maxChars - header.length
+        val eventsSection = buildString {
+            append("\n--- 最近轨迹摘要 ---\n")
+            val recent = st.debugEvents.takeLast(12)
+            if (recent.isEmpty()) {
+                append("<无>\n")
+            } else {
+                val startIdx = st.debugEvents.size - recent.size
+                recent.forEachIndexed { offset, ev ->
+                    val cleanSummary = ev.summary.replace('\n', ' ').take(120)
+                    append("#").append(startIdx + offset + 1).append(" [").append(ev.time).append("][").append(ev.phase).append("] ")
+                        .append(cleanSummary).append('\n')
+                }
+            }
+        }
+
+        val dialogBudget = (remaining - eventsSection.length - 32).coerceAtLeast(0)
+        val dialogSection = if (dialogBudget >= 120) {
+            "\n--- 最近对话 ---\n" + exportMessagesForClipboard(dialogBudget).ifBlank { "<空>" }
+        } else {
+            ""
+        }
+
+        val combined = header + eventsSection + dialogSection
+        return safeClipText(combined, maxChars)
+    }
+
+    fun shareDebugReportAsTxtFile(context: Context): Result<File> = runCatching {
+        val dir = File(context.cacheDir, "agent_logs").apply { mkdirs() }
+        val stale = dir.listFiles { f -> f.isFile && f.name.endsWith(".txt") }
+            ?.sortedByDescending { it.lastModified() }
+            .orEmpty()
+        stale.drop(3).forEach { runCatching { it.delete() } }
+
+        val outFile = File(dir, "pa-agent-debug-${System.currentTimeMillis()}.txt")
+        outFile.writeText(exportDebugReport(context), Charsets.UTF_8)
+
+        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", outFile)
+        val shareIntent = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_SUBJECT, "个人助理手机操控完整诊断日志 (.txt)")
+            putExtra(Intent.EXTRA_TEXT, "见附件 .txt 完整诊断日志（含控件树与原始 JSON）。")
+            putExtra(Intent.EXTRA_STREAM, uri)
+            clipData = ClipData.newRawUri("pa_agent_debug_txt", uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        val chooser = Intent.createChooser(shareIntent, "分享手机操控诊断日志 (.txt)").apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        context.startActivity(chooser)
+        outFile
     }
 
     suspend fun awaitUserConfirmation(confirm: PendingHighRiskConfirm): Boolean {
@@ -2089,20 +2232,20 @@ internal class PhoneAgentOverlayWindow(private val service: PaAccessibilityServi
             PhoneAgentBus.appendMessage("step", "⚡ 已打开最近任务")
         })
         val copyBtn = makeMiniButton("复制", "#1F6FEB", "#EAF2FE") {
-            val text = PhoneAgentBus.exportMessagesText()
+            val text = PhoneAgentBus.exportMessagesForClipboard(3600)
             if (text.isBlank()) {
                 Toast.makeText(service, "暂无对话可复制", Toast.LENGTH_SHORT).show()
             } else {
                 val cm = service.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                 cm?.setPrimaryClip(ClipData.newPlainText("pa_agent_messages", text))
-                Toast.makeText(service, "已复制全部对话（长按复制诊断包）", Toast.LENGTH_SHORT).show()
+                Toast.makeText(service, "已复制近期对话（≤3600字，长按复制精简诊断）", Toast.LENGTH_SHORT).show()
             }
         }
         copyBtn.setOnLongClickListener {
-            val report = PhoneAgentBus.exportDebugReport(service)
+            val report = PhoneAgentBus.exportCompactDebugForClipboard(service, 3600)
             val cm = service.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
             cm?.setPrimaryClip(ClipData.newPlainText("pa_agent_debug", report))
-            Toast.makeText(service, "已复制完整诊断包（含控件树与原始JSON）", Toast.LENGTH_SHORT).show()
+            Toast.makeText(service, "已复制精简诊断（≤3600字防微信崩溃；完整日志请在应用内发 .txt 文件）", Toast.LENGTH_SHORT).show()
             true
         }
         quickRow.addView(copyBtn)

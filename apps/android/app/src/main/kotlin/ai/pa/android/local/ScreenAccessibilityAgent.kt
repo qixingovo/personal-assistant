@@ -984,41 +984,36 @@ internal fun AccessibilityAgentScreen(
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedButton(
                             onClick = {
-                                val text = PhoneAgentBus.exportMessagesText()
-                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                val text = PhoneAgentBus.exportMessagesForClipboard(3600)
+                                val cm = context.getSystemService(ClipboardManager::class.java)
                                 cm?.setPrimaryClip(ClipData.newPlainText("pa_agent_messages", text))
-                                bannerMsg = if (text.isBlank()) "当前没有可复制的对话记录。" else "已复制全部 ${agentState.messages.size} 条对话到剪贴板。"
+                                bannerMsg = if (text.isBlank()) "当前没有可复制的对话记录。" else "已复制近期对话（${text.length} 字，≤3600 字防微信闪退）。"
                             },
                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
                             shape = RoundedCornerShape(10.dp),
                             modifier = Modifier.height(30.dp),
-                        ) { Text("复制全部对话", style = MaterialTheme.typography.labelSmall) }
+                        ) { Text("复制对话", style = MaterialTheme.typography.labelSmall) }
                         OutlinedButton(
                             onClick = {
-                                val report = PhoneAgentBus.exportDebugReport(context)
-                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                val report = PhoneAgentBus.exportCompactDebugForClipboard(context, 3600)
+                                val cm = context.getSystemService(ClipboardManager::class.java)
                                 cm?.setPrimaryClip(ClipData.newPlainText("pa_agent_debug", report))
-                                bannerMsg = "已复制完整诊断包（含控件树、模型 JSON 与运行轨迹），可直接粘贴排查。"
+                                bannerMsg = "已复制精简诊断（${report.length} 字，防微信粘贴崩溃）；完整控件树与 JSON 请点「发 .txt 文件」。"
                             },
                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
                             shape = RoundedCornerShape(10.dp),
                             modifier = Modifier.height(30.dp),
-                        ) { Text("复制诊断包", style = MaterialTheme.typography.labelSmall) }
+                        ) { Text("复制精简诊断", style = MaterialTheme.typography.labelSmall) }
                         OutlinedButton(
                             onClick = {
-                                val report = PhoneAgentBus.exportDebugReport(context)
-                                runCatching {
-                                    val share = Intent(Intent.ACTION_SEND)
-                                        .setType("text/plain")
-                                        .putExtra(Intent.EXTRA_SUBJECT, "个人助理手机操控诊断日志")
-                                        .putExtra(Intent.EXTRA_TEXT, report)
-                                    context.startActivity(Intent.createChooser(share, "导出手机操控诊断日志").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-                                }
+                                PhoneAgentBus.shareDebugReportAsTxtFile(context)
+                                    .onSuccess { f -> bannerMsg = "已生成完整诊断文件 ${f.name}，请在分享面板发送。" }
+                                    .onFailure { e -> bannerMsg = "生成诊断文件失败：${e.message ?: "未知错误"}" }
                             },
                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
                             shape = RoundedCornerShape(10.dp),
                             modifier = Modifier.height(30.dp),
-                        ) { Text("分享日志", style = MaterialTheme.typography.labelSmall) }
+                        ) { Text("发 .txt 文件", style = MaterialTheme.typography.labelSmall) }
                     }
                     val visibleMsgs = if (showAllLogs) agentState.messages else agentState.messages.takeLast(10)
                     visibleMsgs.forEach { msg ->
