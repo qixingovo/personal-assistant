@@ -70,7 +70,7 @@ internal data class CapturedUiNode(
     fun displayLabel(): String = listOf(text, desc).filter { it.isNotBlank() }.distinct().joinToString(" / ")
 
     fun toPromptLine(): String {
-        val label = displayLabel().take(60)
+        val label = sanitizeUtf16(displayLabel(), 60)
         val flags = buildList {
             if (clickable) add("可点")
             if (editable) add("可输入")
@@ -243,12 +243,12 @@ internal object PhoneAgentEngine {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var activeJob: Job? = null
 
-    private const val READ_ONLY_SYSTEM_PROMPT = """你是运行在用户 Android 手机上的「只读观察 Agent」。
+    internal const val READ_ONLY_SYSTEM_PROMPT = """你是运行在用户 Android 手机上的「只读观察 Agent」。
 当前处于【只读模式】：严禁执行任何点击、输入、滑动或应用切换！
 必须且只能返回一个合法 JSON 对象：
 {"say":"结合当前屏幕控件（如有视觉截图则结合画面文字）给用户的清晰、准确的中文总结或回答","action":"done"}"""
 
-    private const val STEP_SYSTEM_PROMPT = """你是运行在用户 Android 手机上的「稳妥单步 GUI 操控 Agent」（观察屏幕 → 精准决策 → 单步执行）。
+    internal const val STEP_SYSTEM_PROMPT = """你是运行在用户 Android 手机上的「稳妥单步 GUI 操控 Agent」（观察屏幕 → 精准决策 → 单步执行）。
 每轮你会收到：1) 用户目标指令与近期悬浮窗对话上下文；2) 已执行步骤与结果轨迹；3) 当前活动窗口编号控件列表（含 id=资源ID 与 0..1000 归一化中心坐标 (x,y)；无控件页面或卡顿时可能附带屏幕视觉截图）。
 
 必须且只能返回一个合法 JSON 对象：
@@ -276,10 +276,10 @@ internal object PhoneAgentEngine {
 7. 防死循环与自愈：若收到【界面未变化提示】，严禁重复上一无效动作，应改用其他控件、tap_xy、swipe 翻屏或 back。
 8. 隐私与验证止步：遇到密码、验证码、人脸/指纹或 CAPTCHA 图形滑块，严禁代填或绕过，立即 action="done" 并请用户本人处理。"""
 
-    private const val SCRIPT_PLANNER_SYSTEM_PROMPT = """你是运行在用户 Android 手机上的「极速脚本规划 Agent」。
-当前处于【极速脚本模式】：请结合用户指令、近期对话上下文与当前屏幕（含控件或视觉截图）选择最合适的执行方案：
+    internal const val SCRIPT_PLANNER_SYSTEM_PROMPT = """你是运行在用户 Android 手机上的「极速脚本规划 Agent」。
+当前处于【极速脚本模式】：必须且只能返回一个合法 JSON 对象（严禁输出 JSON 之外的任何解释文字），根据用户指令、近期对话上下文与当前屏幕（含控件或视觉截图），从以下三种 JSON 方案中任选其一：
 
-1) 方式 A — 固定步骤直达脚本（或“前置脚本 + AI 接管动态操作”）：
+1) 方式 A — 固定步骤直达脚本（或「前置脚本 + AI 接管动态操作」）：
 {
   "say": "简短说明即将执行的方案",
   "mode": "script",
@@ -291,7 +291,7 @@ internal object PhoneAgentEngine {
     {"action":"click_text","target_text":"消息"}
   ]
 }
-提示：如果前几步路径固定（如打开抖音→进消息页），后续需要根据实际屏幕动态寻找（如找出有火花的联系人、逐个发送或长按转发），请设置 "handoff_to_ai": true，引擎跑完前置脚本后会自动切到 AI 看屏继续，用户依然可以一键保存前置/完整步骤为预设！
+提示：若用户给出了多步流程（例如先回到桌面/打开抖音/进消息页，然后识别带火花标记的好友并发送或长按转发），请把前面确定性的打开/等待/点击/滑动编成 steps（可用 open_app 或按用户要求的步骤），把需要结合实时屏幕寻找好友或逐个转发的动态环节交给 AI——只需加上 "handoff_to_ai": true，引擎跑完前置脚本后会自动切到 AI 看屏继续，且脚本也会保留给用户「存为预设」！
 
 2) 方式 B — 当前已在目标页面，需要边看屏幕边交互（如在当前聊天中发火花/长按转发，或用户说“继续”承接上文）：
 直接返回首步单步动作（如 click_text / long_press / tap_xy / click_node / input_text / swipe），引擎会立即进入多步观察循环推进任务，不要返回 action="done" 把操作推回给用户！
@@ -427,14 +427,17 @@ internal object PhoneAgentEngine {
             .filter { it.role in setOf("user", "agent", "step") }
             .takeLast(8)
         val recentDialogContext = if (priorMsgs.isEmpty()) "" else {
-            priorMsgs.joinToString("\n") { m ->
-                val tag = when (m.role) {
-                    "user" -> "用户"
-                    "step" -> "步骤"
-                    else -> "助理"
-                }
-                "$tag：${m.text.take(140)}"
-            }.take(1200)
+            sanitizeUtf16(
+                priorMsgs.joinToString("\n") { m ->
+                    val tag = when (m.role) {
+                        "user" -> "用户"
+                        "step" -> "步骤"
+                        else -> "助理"
+                    }
+                    "$tag：${sanitizeUtf16(m.text, 140)}"
+                },
+                1200,
+            )
         }
         PhoneAgentBus.syncMode(modeOverride)
         PhoneAgentBus.update { it.copy(lastGeneratedScript = null, stepProgress = "") }
@@ -559,41 +562,15 @@ internal object PhoneAgentEngine {
                                 svc.captureScreenshotDataUrl()
                             } else null
 
-                            val raw = if (screenshot != null) {
-                                runCatching {
-                                    cloud.complete(
-                                        config = config.copy(model = config.visionModel),
-                                        messages = listOf(
-                                            CloudModel.Message("system", SCRIPT_PLANNER_SYSTEM_PROMPT),
-                                            CloudModel.Message(
-                                                "user",
-                                                "$plannerPrompt\n\n【已附带屏幕截图】请结合截图画面规划操作脚本，或直接返回一个包含单步动作（如 click_text / long_press / tap_xy）的合法 JSON 对象。",
-                                                listOf(CloudModel.Image(screenshot)),
-                                            ),
-                                        ),
-                                        jsonObject = false,
-                                    )
-                                }.getOrElse {
-                                    PhoneAgentBus.appendMessage("step", "⚡ 视觉规划受限，切换文本控件规划")
-                                    cloud.complete(
-                                        config = config,
-                                        messages = listOf(
-                                            CloudModel.Message("system", SCRIPT_PLANNER_SYSTEM_PROMPT),
-                                            CloudModel.Message("user", plannerPrompt),
-                                        ),
-                                        jsonObject = true,
-                                    )
-                                }
-                            } else {
-                                cloud.complete(
-                                    config = config,
-                                    messages = listOf(
-                                        CloudModel.Message("system", SCRIPT_PLANNER_SYSTEM_PROMPT),
-                                        CloudModel.Message("user", plannerPrompt),
-                                    ),
-                                    jsonObject = true,
-                                )
-                            }
+                            val raw = completeAgentJson(
+                                cloud = cloud,
+                                config = config,
+                                systemPrompt = SCRIPT_PLANNER_SYSTEM_PROMPT,
+                                userPrompt = if (screenshot != null) {
+                                    "$plannerPrompt\n\n【已附带屏幕截图】请结合截图画面规划操作脚本，或直接返回一个包含单步动作（如 click_text / long_press / tap_xy）的合法 JSON 对象。"
+                                } else plannerPrompt,
+                                screenshotDataUrl = screenshot,
+                            )
                             val planned = PhoneAgentScriptCodec.parsePlannerResponse(raw)
                             if (planned.say.isNotBlank()) {
                                 PhoneAgentBus.appendMessage("agent", planned.say)
@@ -601,13 +578,27 @@ internal object PhoneAgentEngine {
                             }
                             when {
                                 planned.steps.isNotEmpty() -> {
+                                    val plannedName = planned.scriptName.ifBlank { sanitizeUtf16(goalForModel, 12) }
+                                    val immediatePreset = PhoneAgentPreset(
+                                        id = "custom_" + UUID.randomUUID().toString().take(8),
+                                        name = plannedName,
+                                        description = sanitizeUtf16(goalForModel, 80),
+                                        category = "自定义",
+                                        mode = PhoneAgentMode.SCRIPT_AUTO,
+                                        prompt = goalForModel,
+                                        steps = planned.steps,
+                                        builtIn = false,
+                                        createdAt = System.currentTimeMillis(),
+                                    )
+                                    PhoneAgentBus.update { it.copy(lastGeneratedScript = immediatePreset) }
+                                    PhoneAgentBus.appendMessage("step", "⚡ 已设计脚本「$plannedName」（共 ${planned.steps.size} 步）")
                                     finalAgentSay = runPresetOrGeneratedScript(
                                         svc = svc,
                                         cloud = cloud,
                                         config = config,
                                         goal = goalForModel,
                                         steps = planned.steps,
-                                        scriptName = planned.scriptName.ifBlank { goalForModel.take(12) },
+                                        scriptName = plannedName,
                                         isDynamic = true,
                                         trace = trace,
                                         handoffToAi = planned.handoffToAi,
@@ -689,43 +680,67 @@ internal object PhoneAgentEngine {
             }
             append("当前屏幕结构：\n").append(dump.toPromptText())
         }
-        val reply = if (screenshot != null) {
-            runCatching {
-                val raw = cloud.complete(
-                    config = config.copy(model = config.visionModel),
-                    messages = listOf(
-                        CloudModel.Message("system", READ_ONLY_SYSTEM_PROMPT),
-                        CloudModel.Message("user", userPrompt, listOf(CloudModel.Image(screenshot))),
-                    ),
-                    jsonObject = false,
-                )
-                PhoneAgentScriptCodec.parsePlannerResponse(raw).say.ifBlank { raw.trim() }
-            }.getOrElse {
-                PhoneAgentBus.appendMessage("step", "⚡ 视觉模型暂不可用，降级为控件文本读屏")
-                val raw = cloud.complete(
-                    config = config,
-                    messages = listOf(
-                        CloudModel.Message("system", READ_ONLY_SYSTEM_PROMPT),
-                        CloudModel.Message("user", userPrompt),
-                    ),
-                    jsonObject = true,
-                )
-                PhoneAgentScriptCodec.parsePlannerResponse(raw).say.ifBlank { raw.trim() }
-            }
-        } else {
-            val raw = cloud.complete(
-                config = config,
-                messages = listOf(
-                    CloudModel.Message("system", READ_ONLY_SYSTEM_PROMPT),
-                    CloudModel.Message("user", userPrompt),
-                ),
-                jsonObject = true,
-            )
-            PhoneAgentScriptCodec.parsePlannerResponse(raw).say.ifBlank { raw.trim() }
-        }
+        val raw = completeAgentJson(
+            cloud = cloud,
+            config = config,
+            systemPrompt = READ_ONLY_SYSTEM_PROMPT,
+            userPrompt = userPrompt,
+            screenshotDataUrl = screenshot,
+        )
+        val reply = PhoneAgentScriptCodec.parsePlannerResponse(raw).say.ifBlank { raw.trim() }
         trace += "只读观察 ${dump.appName} -> ${reply.take(80)}"
         PhoneAgentBus.appendMessage("agent", reply)
         return reply
+    }
+
+    private suspend fun completeAgentJson(
+        cloud: CloudModel,
+        config: ModelConfig,
+        systemPrompt: String,
+        userPrompt: String,
+        screenshotDataUrl: String? = null,
+    ): String {
+        val safeSys = sanitizeUtf16(systemPrompt)
+        val safeUser = sanitizeUtf16(userPrompt)
+        if (!screenshotDataUrl.isNullOrBlank() && config.visionConfigured) {
+            val visionResult = runCatching {
+                cloud.complete(
+                    config = config.copy(model = config.visionModel),
+                    messages = listOf(
+                        CloudModel.Message("system", safeSys),
+                        CloudModel.Message("user", safeUser, listOf(CloudModel.Image(screenshotDataUrl))),
+                    ),
+                    jsonObject = false,
+                )
+            }
+            if (visionResult.isSuccess) return visionResult.getOrThrow()
+            PhoneAgentBus.appendMessage("step", "⚡ 视觉模型调用受限，切回纯文本控件树推理")
+        }
+        return try {
+            cloud.complete(
+                config = config,
+                messages = listOf(
+                    CloudModel.Message("system", safeSys),
+                    CloudModel.Message("user", safeUser),
+                ),
+                jsonObject = true,
+            )
+        } catch (e: CloudModel.CloudException) {
+            val msg = e.message.orEmpty()
+            if (msg.contains("未接受 JSON") || msg.contains("HTTP 400") || msg.contains("HTTP 422")) {
+                PhoneAgentBus.appendMessage("step", "⚡ 当前模型不支持 JSON 强制格式，已切换文本 JSON 解析")
+                cloud.complete(
+                    config = config,
+                    messages = listOf(
+                        CloudModel.Message("system", safeSys),
+                        CloudModel.Message("user", safeUser),
+                    ),
+                    jsonObject = false,
+                )
+            } else {
+                throw e
+            }
+        }
     }
 
     private data class ScriptRunOutcome(
@@ -794,14 +809,12 @@ internal object PhoneAgentEngine {
         }
         if (outcome.collectedReads.isNotEmpty()) {
             PhoneAgentBus.update { it.copy(statusText = "整理结果…", stepProgress = "汇总中") }
-            val joinedReads = outcome.collectedReads.joinToString("\n\n---\n\n").take(6000)
-            val raw = cloud.complete(
+            val joinedReads = sanitizeUtf16(outcome.collectedReads.joinToString("\n\n---\n\n"), 6000)
+            val raw = completeAgentJson(
+                cloud = cloud,
                 config = config,
-                messages = listOf(
-                    CloudModel.Message("system", READ_ONLY_SYSTEM_PROMPT),
-                    CloudModel.Message("user", "用户目标：$goal\n\n脚本已采集到以下屏幕内容：\n$joinedReads"),
-                ),
-                jsonObject = true,
+                systemPrompt = READ_ONLY_SYSTEM_PROMPT,
+                userPrompt = "用户目标：$goal\n\n脚本已采集到以下屏幕内容：\n$joinedReads",
             )
             val say = PhoneAgentScriptCodec.parsePlannerResponse(raw).say.ifBlank { raw.trim() }
             PhoneAgentBus.appendMessage("agent", say)
@@ -1023,41 +1036,15 @@ internal object PhoneAgentEngine {
                 } else null
 
                 PhoneAgentBus.update { it.copy(statusText = "推理决策 ($step/$maxSteps)…", stepProgress = "稳妥 $step/$maxSteps") }
-                val raw = if (screenshot != null) {
-                    runCatching {
-                        cloud.complete(
-                            config = config.copy(model = config.visionModel),
-                            messages = listOf(
-                                CloudModel.Message("system", STEP_SYSTEM_PROMPT),
-                                CloudModel.Message(
-                                    "user",
-                                    "$turnPrompt\n\n【视觉截图已附带】若控件树缺失或无效，可直接估算图中目标元素的归一化坐标 x,y (0..1000) 使用 action=\"tap_xy\" 点击，并仅输出单个合法 JSON 对象。",
-                                    listOf(CloudModel.Image(screenshot)),
-                                ),
-                            ),
-                            jsonObject = false,
-                        )
-                    }.getOrElse {
-                        PhoneAgentBus.appendMessage("step", "⚡ 视觉模型调用受限，已切回纯控件树继续决策")
-                        cloud.complete(
-                            config = config,
-                            messages = listOf(
-                                CloudModel.Message("system", STEP_SYSTEM_PROMPT),
-                                CloudModel.Message("user", turnPrompt),
-                            ),
-                            jsonObject = true,
-                        )
-                    }
-                } else {
-                    cloud.complete(
-                        config = config,
-                        messages = listOf(
-                            CloudModel.Message("system", STEP_SYSTEM_PROMPT),
-                            CloudModel.Message("user", turnPrompt),
-                        ),
-                        jsonObject = true,
-                    )
-                }
+                val raw = completeAgentJson(
+                    cloud = cloud,
+                    config = config,
+                    systemPrompt = STEP_SYSTEM_PROMPT,
+                    userPrompt = if (screenshot != null) {
+                        "$turnPrompt\n\n【视觉截图已附带】若控件树缺失或无效，可直接估算图中目标元素的归一化坐标 x,y (0..1000) 使用 action=\"tap_xy\" 点击，并仅输出单个合法 JSON 对象。"
+                    } else turnPrompt,
+                    screenshotDataUrl = screenshot,
+                )
                 parsePlan(raw)
             }
 

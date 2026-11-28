@@ -295,8 +295,8 @@ class PaAccessibilityService : AccessibilityService() {
                 out += CapturedUiNode(
                     id = out.size + 1,
                     role = role,
-                    text = text.take(80),
-                    desc = desc.take(60),
+                    text = sanitizeUtf16(text, 80),
+                    desc = sanitizeUtf16(desc, 60),
                     clickable = clickable,
                     editable = editable,
                     bounds = rect,

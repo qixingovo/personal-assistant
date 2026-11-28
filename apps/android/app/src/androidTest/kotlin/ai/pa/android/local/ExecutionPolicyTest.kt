@@ -304,5 +304,14 @@ class ExecutionPolicyTest : InstrumentationTestCase() {
         assertTrue(PhoneAgentSafety.isStepHighRisk(PhoneScriptStep(action = "click_text", targetText = "发送")))
         assertFalse(PhoneAgentSafety.isStepHighRisk(PhoneScriptStep(action = "click_text", targetText = "发消息或按住说话...")))
         assertFalse(PhoneAgentSafety.isStepHighRisk(PhoneScriptStep(action = "click_text", targetText = "转发")))
+
+        // 0.19.2: Every PhoneAgent prompt sent with jsonObject=true MUST mention "json", and UTF-16 truncation must not split emojis
+        assertTrue(PhoneAgentEngine.READ_ONLY_SYSTEM_PROMPT.contains("json", ignoreCase = true))
+        assertTrue(PhoneAgentEngine.STEP_SYSTEM_PROMPT.contains("json", ignoreCase = true))
+        assertTrue(PhoneAgentEngine.SCRIPT_PLANNER_SYSTEM_PROMPT.contains("json", ignoreCase = true))
+        val clippedEmoji = sanitizeUtf16("续火花🔥测试", 4)
+        assertEquals("续火花", clippedEmoji)
+        assertFalse(Character.isHighSurrogate(clippedEmoji.last()))
+        assertEquals("ab", sanitizeUtf16("a\uD83Db"))
     }
 }

@@ -543,3 +543,37 @@ internal class PhoneAgentPresetStore(context: Context) {
         )
     }
 }
+
+internal fun sanitizeUtf16(raw: String, maxChars: Int = Int.MAX_VALUE): String {
+    if (raw.isEmpty() || maxChars <= 0) return ""
+    val sb = StringBuilder(minOf(raw.length, maxChars))
+    var i = 0
+    while (i < raw.length && sb.length < maxChars) {
+        val c = raw[i]
+        if (Character.isHighSurrogate(c)) {
+            if (i + 1 < raw.length && Character.isLowSurrogate(raw[i + 1])) {
+                if (sb.length + 2 <= maxChars) {
+                    sb.append(c)
+                    sb.append(raw[i + 1])
+                } else {
+                    break
+                }
+                i += 2
+                continue
+            }
+            i++
+            continue
+        }
+        if (Character.isLowSurrogate(c)) {
+            i++
+            continue
+        }
+        if (c.code < 0x20 && c != '\n' && c != '\r' && c != '\t') {
+            i++
+            continue
+        }
+        sb.append(c)
+        i++
+    }
+    return sb.toString()
+}
