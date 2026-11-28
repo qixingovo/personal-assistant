@@ -720,6 +720,7 @@ internal fun AccessibilityAgentScreen(
     var draftMode by remember { mutableStateOf(PhoneAgentMode.SCRIPT_AUTO) }
     var draftPrompt by remember { mutableStateOf("") }
     var draftStepsJson by remember { mutableStateOf("") }
+    var draftHandoffToAi by remember { mutableStateOf(false) }
     var draftError by remember { mutableStateOf<String?>(null) }
     var generatingDraft by remember { mutableStateOf(false) }
     var showAllLogs by remember { mutableStateOf(false) }
@@ -737,6 +738,7 @@ internal fun AccessibilityAgentScreen(
         draftMode = source?.mode ?: agentState.mode
         draftPrompt = source?.prompt.orEmpty()
         draftStepsJson = if (source != null && source.steps.isNotEmpty()) PhoneAgentScriptCodec.encodeSteps(source.steps, pretty = true) else ""
+        draftHandoffToAi = source?.handoffToAi ?: false
         draftError = null
         showPresetEditor = true
     }
@@ -923,7 +925,11 @@ internal fun AccessibilityAgentScreen(
                                     }
                                 }
                                 Text(
-                                    if (preset.steps.isNotEmpty()) "${preset.steps.size} 步脚本" else "AI 规划",
+                                    when {
+                                        preset.steps.isNotEmpty() && preset.handoffToAi -> "${preset.steps.size} 步 + AI 续跑"
+                                        preset.steps.isNotEmpty() -> "${preset.steps.size} 步脚本"
+                                        else -> "AI 规划"
+                                    },
                                     style = MaterialTheme.typography.labelSmall,
                                     color = TodayPalette.InkSecondary,
                                 )
@@ -1156,6 +1162,7 @@ internal fun AccessibilityAgentScreen(
                                     generatingDraft = false
                                     res.onSuccess { generated ->
                                         draftStepsJson = PhoneAgentScriptCodec.encodeSteps(generated.steps, pretty = true)
+                                        draftHandoffToAi = generated.handoffToAi
                                         if (draftName.isBlank()) draftName = generated.name
                                         draftMode = generated.mode
                                     }.onFailure { err ->
@@ -1213,6 +1220,7 @@ internal fun AccessibilityAgentScreen(
                                 prompt = draftPrompt.trim(),
                                 steps = parsedSteps,
                                 builtIn = false,
+                                handoffToAi = draftHandoffToAi,
                             ),
                         )
                         presets = presetStore.listAll()

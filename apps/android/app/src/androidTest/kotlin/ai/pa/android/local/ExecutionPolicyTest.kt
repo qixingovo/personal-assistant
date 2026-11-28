@@ -523,4 +523,27 @@ class ExecutionPolicyTest : InstrumentationTestCase() {
         val finishGuidance = buildSparkShareGuidance(goal, noPendingDump, swipeDownCount = 2, consecutiveNoNewSparkSwipes = 2, unchangedStreak = 0)
         assertTrue(finishGuidance.contains("action=\"done\""))
     }
+
+    fun testBuiltInDouyinSparkPreset() {
+        val preset = PhoneAgentPresetStore.BUILT_IN_PRESETS.firstOrNull { it.id == "builtin_douyin_spark" }
+        assertNotNull(preset)
+        preset!!
+        assertEquals("抖音续火花", preset.name)
+        assertEquals(PhoneAgentMode.SCRIPT_AUTO, preset.mode)
+        assertTrue(preset.builtIn)
+        assertTrue(preset.handoffToAi)
+        assertEquals(4, preset.steps.size)
+        assertEquals("open_app", preset.steps.first().action)
+        assertEquals("抖音", preset.steps.first().text)
+        assertTrue(isSparkOnlyGoal(preset.prompt))
+
+        val encoded = PhoneAgentScriptCodec.encodePreset(preset)
+        val decoded = PhoneAgentScriptCodec.decodePreset(encoded)
+        assertNotNull(decoded)
+        assertTrue(decoded!!.handoffToAi)
+
+        val found = PhoneAgentPresetStore(instrumentation.targetContext).findByNameOrId("抖音续火花")
+        assertNotNull(found)
+        assertEquals("builtin_douyin_spark", found!!.id)
+    }
 }

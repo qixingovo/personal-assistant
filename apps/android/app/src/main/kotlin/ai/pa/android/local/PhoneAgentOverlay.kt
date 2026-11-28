@@ -791,6 +791,7 @@ internal object PhoneAgentEngine {
             modeOverride = preset.mode,
             initialScript = preset.steps,
             initialScriptName = preset.name,
+            initialHandoffToAi = preset.handoffToAi,
         )
     }
 
@@ -891,6 +892,7 @@ internal object PhoneAgentEngine {
             modeOverride = effectiveMode,
             initialScript = matchedPreset?.steps.orEmpty(),
             initialScriptName = matchedPreset?.name.orEmpty(),
+            initialHandoffToAi = matchedPreset?.handoffToAi ?: false,
             onComplete = { res -> if (!deferred.isCompleted) deferred.complete(res) },
         )
         return withTimeoutOrNull(timeoutMs) { deferred.await() }
@@ -908,6 +910,7 @@ internal object PhoneAgentEngine {
         modeOverride: PhoneAgentMode,
         initialScript: List<PhoneScriptStep>,
         initialScriptName: String,
+        initialHandoffToAi: Boolean = false,
         onComplete: ((PhoneAgentRunResult) -> Unit)? = null,
     ) {
         stop()
@@ -1033,8 +1036,10 @@ internal object PhoneAgentEngine {
                                 scriptName = initialScriptName,
                                 isDynamic = false,
                                 trace = trace,
+                                handoffToAi = initialHandoffToAi,
                                 recordedSteps = recordedSteps,
                                 recentContext = recentDialogContext,
+                                visionBlocked = visionBlocked,
                             )
                         } else {
                             PhoneAgentBus.update { it.copy(statusText = "规划脚本…", stepProgress = "规划中") }
@@ -1107,6 +1112,7 @@ internal object PhoneAgentEngine {
                                         steps = planned.steps,
                                         builtIn = false,
                                         createdAt = System.currentTimeMillis(),
+                                        handoffToAi = planned.handoffToAi,
                                     )
                                     PhoneAgentBus.update { it.copy(lastGeneratedScript = immediatePreset) }
                                     hasPlannedScript = true
@@ -1244,6 +1250,7 @@ internal object PhoneAgentEngine {
             prompt = clean,
             steps = planned.steps,
             builtIn = false,
+            handoffToAi = planned.handoffToAi,
         )
     }
 

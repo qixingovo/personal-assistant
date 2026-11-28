@@ -61,6 +61,7 @@ internal data class PhoneAgentPreset(
     val steps: List<PhoneScriptStep>,
     val builtIn: Boolean = false,
     val createdAt: Long = 0L,
+    val handoffToAi: Boolean = false,
 )
 
 internal data class PhoneAgentPlannerResponse(
@@ -388,6 +389,7 @@ internal object PhoneAgentScriptCodec {
         put("steps", JsonArray(preset.steps.map(::stepToJson)))
         put("builtIn", preset.builtIn)
         put("createdAt", preset.createdAt)
+        if (preset.handoffToAi) put("handoffToAi", true)
     }
 
     fun decodePreset(obj: JsonObject): PhoneAgentPreset? {
@@ -408,6 +410,7 @@ internal object PhoneAgentScriptCodec {
             steps = steps,
             builtIn = obj.bool("builtIn") ?: false,
             createdAt = obj.long("createdAt") ?: 0L,
+            handoffToAi = obj.bool("handoffToAi") ?: obj.bool("handoff_to_ai") ?: false,
         )
     }
 
@@ -497,6 +500,22 @@ internal class PhoneAgentPresetStore(context: Context) {
                 prompt = "请读取并条理清晰地总结当前屏幕显示的核心信息，提炼关键要点，不要执行任何点击操作。",
                 steps = listOf(PhoneScriptStep(action = "read_screen", note = "读取当前屏幕要点")),
                 builtIn = true,
+            ),
+            PhoneAgentPreset(
+                id = "builtin_douyin_spark",
+                name = "抖音续火花",
+                description = "一键打开抖音进消息页，给首位火花好友发🔥并长按转发给全部带火花标识的好友（自动跳过无火花行）。",
+                category = "社交",
+                mode = PhoneAgentMode.SCRIPT_AUTO,
+                prompt = "打开抖音进入消息页后，依次完成续火花流程：1) 在消息页找到第一位带火花标识的好友进入聊天，在输入框输入「🔥」并点击发送（发送前请确认）；2) 长按刚发出的🔥消息气泡并点击「转发」打开转发面板；3) 严格依据【转发列表自动核验】与 [同行: ...] 标注，依次点击所有带火花标识（有火花天数）且右侧仍为「分享」的好友完成转发，严禁点击标注「无火花标识」的行或已变为「捎句话/已分享」的行；4) 每屏转完必须向下慢滑翻页排查下方，直到连续多屏无新带火花好友或到达底部再结束汇报。",
+                steps = listOf(
+                    PhoneScriptStep(action = "open_app", text = "抖音", note = "打开抖音"),
+                    PhoneScriptStep(action = "wait", durationMs = 2500L, note = "等待抖音加载"),
+                    PhoneScriptStep(action = "wait_for_text", targetText = "消息", timeoutMs = 6000L, note = "等待底部消息入口"),
+                    PhoneScriptStep(action = "click_text", targetText = "消息", note = "进入消息页"),
+                ),
+                builtIn = true,
+                handoffToAi = true,
             ),
             PhoneAgentPreset(
                 id = "builtin_cross_app_search",
