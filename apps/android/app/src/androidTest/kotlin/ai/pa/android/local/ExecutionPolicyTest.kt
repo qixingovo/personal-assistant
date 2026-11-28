@@ -178,5 +178,47 @@ class ExecutionPolicyTest : InstrumentationTestCase() {
             "已记下这 2 项待办，可在今日页查看或补充提醒时间。",
             ExecutionPolicy.todoReply(listOf("待办已保存 2 项：游戏引擎学习、数电实验3和实验4。\n时间均尚待核对。")),
         )
+
+        // 0.18.0: Natural-language todo mutations, unnumbered multi-todo split, countdown reminder, & soft-delete undo
+        assertEquals(
+            ChatPlanCodec.TodoActionSpec("delete", "recent"),
+            ExecutionPolicy.detectDirectTodoMutation("把刚才那条待办删掉"),
+        )
+        assertEquals(
+            ChatPlanCodec.TodoActionSpec("complete", "游戏引擎学习"),
+            ExecutionPolicy.detectDirectTodoMutation("把游戏引擎学习标记完成"),
+        )
+        assertEquals(
+            ChatPlanCodec.TodoActionSpec("reschedule", "体测", due = "明天下午3点"),
+            ExecutionPolicy.detectDirectTodoMutation("把体测待办改到明天下午3点"),
+        )
+        assertEquals(
+            ChatPlanCodec.TodoActionSpec("rename", "游戏引擎学习", newTitle = "Unity引擎学习"),
+            ExecutionPolicy.detectDirectTodoMutation("把游戏引擎学习待办改名为Unity引擎学习"),
+        )
+        assertFalse(ExecutionPolicy.todoAllowed("把刚才那条待办删掉"))
+
+        assertEquals(
+            listOf(
+                ChatPlanCodec.TodoSpec("交高数", "明天"),
+                ChatPlanCodec.TodoSpec("买牛奶", "明天"),
+            ),
+            ExecutionPolicy.extractDirectUnnumberedTodos("记为待办：明天交高数、买牛奶"),
+        )
+        assertEquals(
+            listOf(
+                ChatPlanCodec.TodoSpec("交数电实验3和实验4", ""),
+                ChatPlanCodec.TodoSpec("买牛奶", ""),
+            ),
+            ExecutionPolicy.extractDirectUnnumberedTodos("记为待办：交数电实验3和实验4、买牛奶"),
+        )
+        assertEquals("准时提醒", ExecutionPolicy.reminderText("半小时后提醒我喝水"))
+
+        val actionPlan = ChatPlanCodec.decode(
+            """{"reply":"","tasks":[],"memory":[],"todos":[],"todo_actions":[{"action":"delete","target":"recent"}]}""",
+        )
+        assertEquals(1, actionPlan.todoActions.size)
+        assertEquals("delete", actionPlan.todoActions.single().action)
+        assertEquals("recent", actionPlan.todoActions.single().target)
     }
 }

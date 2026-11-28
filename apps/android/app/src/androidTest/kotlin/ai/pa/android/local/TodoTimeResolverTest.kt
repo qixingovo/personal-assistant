@@ -20,6 +20,10 @@ class TodoTimeResolverTest : InstrumentationTestCase() {
         assertEquals("2026-11-21 20:30", TodoTimeResolver.resolve("今晚8点半", fixedNow))
         assertEquals("2026-11-24 14:15", TodoTimeResolver.resolve("大后天下午两点一刻", fixedNow))
         assertEquals("2026-11-22", TodoTimeResolver.resolve("明天", fixedNow))
+        assertEquals("2026-11-21 20:00", TodoTimeResolver.resolve("今晚", fixedNow))
+        assertEquals("2026-11-22 08:30", TodoTimeResolver.resolve("明早", fixedNow))
+        assertEquals("2026-11-23 08:30", TodoTimeResolver.resolve("后天早上", fixedNow))
+        assertEquals("2026-11-25 14:30", TodoTimeResolver.resolve("下周三下午", fixedNow))
         assertEquals("2026-11-27 10:00", TodoTimeResolver.resolve("下周五 10:00", fixedNow))
         assertEquals("2026-12-01 08:00", TodoTimeResolver.resolve("12月1日早上8点", fixedNow))
         assertEquals("2027-01-05", TodoTimeResolver.resolve("1月5日", fixedNow))
@@ -79,6 +83,13 @@ class TodoTimeResolverTest : InstrumentationTestCase() {
             val index = store.readFile("todo/index.md").str("content")
             assertTrue(index.contains("下周一上午 10 点"))
             assertTrue(index, index.contains("### 2026-11-23") && index.contains("[[active/$id.md|上Python课]]"))
+
+            store.updateTodoTitle(id, "上Python高级课")
+            assertEquals("上Python高级课", LocalStore(isolated).snapshot()["todos"]!!.jsonArray.single().jsonObject.str("title"))
+            val deletedBackup = store.deleteTodo(id)
+            assertTrue(LocalStore(isolated).snapshot()["todos"]!!.jsonArray.isEmpty())
+            store.restoreTodo(deletedBackup)
+            assertEquals("上Python高级课", LocalStore(isolated).snapshot()["todos"]!!.jsonArray.single().jsonObject.str("title"))
 
             // Legacy todo file without due_at continues to parse cleanly.
             val legacy = "---\nid: \"legacy-1\"\ntitle: \"旧待办\"\nstatus: pending\ndue: \"改天\"\n---\n\n# 旧待办\n"

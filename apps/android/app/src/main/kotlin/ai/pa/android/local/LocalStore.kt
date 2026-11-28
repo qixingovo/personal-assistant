@@ -396,6 +396,66 @@ class LocalStore private constructor(private val root: File, private val isolate
         Unit
     }
 
+    fun updateTodoTitle(id: String, title: String): Unit = synchronized(lock) {
+        val clean = title.trim().replace('\n', ' ').replace('\r', ' ').take(300)
+        require(clean.isNotEmpty()) { "待办标题不能为空" }
+        settleTransaction()
+        val (todo, document) = findTodoDocument(id)
+        val lines = document.text("content").replace("\r\n", "\n").split('\n').toMutableList()
+        val end = lines.drop(1).indexOf("---") + 1
+        check(end > 0) { "Todo front matter is missing" }
+        val titleIdx = (1 until end).firstOrNull { lines[it].substringBefore(':').trim() == "title" }
+        if (titleIdx != null) lines[titleIdx] = "title: ${JsonPrimitive(clean)}"
+        else lines.add(end, "title: ${JsonPrimitive(clean)}")
+        val headingIdx = (end + 1 until lines.size).firstOrNull { lines[it].startsWith("# ") }
+        if (headingIdx != null) lines[headingIdx] = "# $clean"
+        else lines.add("# $clean")
+        writeMarkdown(todo.text("path"), lines.joinToString("\n"), document.text("revision"))
+        Unit
+    }
+
+    data class DeletedTodoBackup(
+        val id: String,
+        val path: String,
+        val title: String,
+        val rawContent: String,
+    )
+
+    /** Soft-deletes a todo by moving its markdown file into the immutable archive tree. */
+    fun deleteTodo(id: String): DeletedTodoBackup = synchronized(lock) {
+        settleTransaction()
+        val (todo, document) = findTodoDocument(id)
+        val path = todo.text("path")
+        val backup = DeletedTodoBackup(
+            id = todo.text("id"),
+            path = path,
+            title = todo.text("title"),
+            rawContent = document.text("content"),
+        )
+        deleteFile(path, document.text("revision"))
+        rebuildTodoIndexLocked()
+        backup
+    }
+
+    /** Restores a previously soft-deleted todo back to its original path so undo is lossless. */
+    fun restoreTodo(backup: DeletedTodoBackup): String = synchronized(lock) {
+        settleTransaction()
+        writeMarkdown(backup.path, backup.rawContent, null)
+        rebuildTodoIndexLocked()
+        backup.id
+    }
+
+    /** Archives every todo created under a specific chat user turn operation id. */
+    fun undoTodosByOperation(operationId: String): List<DeletedTodoBackup> = synchronized(lock) {
+        settleTransaction()
+        if (operationId.isBlank()) return@synchronized emptyList()
+        val matching = readTodos().filter { it.text("operation_id").startsWith("$operationId:todo:") }
+        val backups = matching.mapNotNull { row ->
+            runCatching { deleteTodo(row.text("id")) }.getOrNull()
+        }
+        backups
+    }
+
     fun setTodoDone(id: String, done: Boolean): Unit = synchronized(lock) {
         settleTransaction()
         val (todo, document) = findTodoDocument(id)

@@ -5,15 +5,23 @@ import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.Orientation
+import androidx.compose.foundation.gestures.draggable
+import androidx.compose.foundation.gestures.rememberDraggableState
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -30,17 +38,22 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlin.math.roundToInt
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import kotlinx.serialization.json.*
@@ -529,6 +542,47 @@ internal fun LocalApp(
                     )
                 }
             }
+            AnimatedVisibility(
+                visible = m.undoToast != null,
+                enter = slideInVertically(initialOffsetY = { it }) + fadeIn(),
+                exit = slideOutVertically(targetOffsetY = { it }) + fadeOut(),
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .navigationBarsPadding()
+                    .padding(start = 16.dp, end = 16.dp, bottom = 74.dp),
+            ) {
+                m.undoToast?.let { toast ->
+                    Surface(
+                        color = Color(0xFF1F2D3D),
+                        contentColor = Color.White,
+                        shape = RoundedCornerShape(14.dp),
+                        shadowElevation = 6.dp,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                text = toast.message,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = Color.White,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            TextButton(
+                                onClick = toast.onUndo,
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                modifier = Modifier.defaultMinSize(minHeight = 32.dp),
+                            ) {
+                                Text(toast.actionLabel, color = Color(0xFF93C5FD), fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                    }
+                }
+            }
         }
         if(searching) androidx.compose.ui.window.Dialog(
             onDismissRequest = { searching = false },
@@ -755,6 +809,9 @@ private fun Chat(
                                 onPreviewHtml = onPreviewHtml,
                                 onQuoteReply = onQuoteReply,
                                 onTriggerAlarmAction = m::executeChatAlarmAction,
+                                replyOperationId = item.event.str("operation_id"),
+                                onUndoOperation = m::undoChatOperation,
+                                onOpenToday = { m.tab = 1 },
                             )
                             if (itemIndex == items.lastIndex && item.event.str("type") == "reply" && status !in active) {
                                 val followUps = remember(item.event.str("content")) { FollowUpSuggester.suggest(item.event.str("content")) }
@@ -774,17 +831,30 @@ private fun Chat(
         }
         if(m.data.str("error").isNotBlank()) {
             Surface(
-                color = TodayPalette.Danger.container,
-                shape = RoundedCornerShape(12.dp),
-                border = BorderStroke(1.dp, TodayPalette.Danger.border),
+                color = TodayPalette.Warning.container,
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(1.dp, TodayPalette.Warning.border),
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
             ) {
-                Text(
-                    m.data.str("error"),
-                    color = TodayPalette.Danger.text,
-                    style = MaterialTheme.typography.bodySmall,
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        m.data.str("error"),
+                        color = TodayPalette.Warning.text,
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.weight(1f),
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    TextButton(
+                        onClick = { m.error = null },
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                        modifier = Modifier.defaultMinSize(minWidth = 28.dp, minHeight = 28.dp),
+                    ) { Text("✕", style = MaterialTheme.typography.labelMedium, color = TodayPalette.Warning.text) }
+                }
             }
         }
         if(status in active || status in setOf("failed", "interrupted")) {
@@ -941,13 +1011,39 @@ private fun Today(
     val foldPrefs = remember(todayCtx) { TodayFoldPrefs(todayCtx) }
     var expressExpanded by remember(foldPrefs) { mutableStateOf(foldPrefs.isExpanded(TodayFoldPrefs.KEY_EXPRESS, defaultExpanded = false)) }
     var alarmsExpanded by remember(foldPrefs) { mutableStateOf(foldPrefs.isExpanded(TodayFoldPrefs.KEY_ALARMS, defaultExpanded = false)) }
-    var widgetsExpanded by remember(foldPrefs) { mutableStateOf(foldPrefs.isExpanded(TodayFoldPrefs.KEY_WIDGETS, defaultExpanded = true)) }
+    var widgetsExpanded by remember(foldPrefs) { mutableStateOf(foldPrefs.isExpanded(TodayFoldPrefs.KEY_WIDGETS, defaultExpanded = false)) }
+    var cardsExpanded by remember(foldPrefs) { mutableStateOf(foldPrefs.isExpanded(TodayFoldPrefs.KEY_INTERACTIVE_CARDS, defaultExpanded = false)) }
     var todosExpanded by remember(foldPrefs) { mutableStateOf(foldPrefs.isExpanded(TodayFoldPrefs.KEY_TODOS, defaultExpanded = true)) }
+    var doneTodosExpanded by remember(foldPrefs) { mutableStateOf(foldPrefs.isExpanded(TodayFoldPrefs.KEY_DONE_TODOS, defaultExpanded = false)) }
+    var editTitleId by remember { mutableStateOf<String?>(null) }
+    var editTitleText by remember { mutableStateOf("") }
     var reminderId by remember { mutableStateOf<String?>(null) }
     var reminderText by remember { mutableStateOf("") }
     var editDueId by remember { mutableStateOf<String?>(null) }
     var editDueRaw by remember { mutableStateOf("") }
     var editDueAt by remember { mutableStateOf("") }
+    if(editTitleId != null) AlertDialog(
+        onDismissRequest = { editTitleId = null },
+        title = { Text("编辑待办标题") },
+        text = {
+            OutlinedTextField(
+                value = editTitleText,
+                onValueChange = { editTitleText = it },
+                label = { Text("待办内容") },
+                singleLine = false,
+                maxLines = 3,
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(14.dp),
+            )
+        },
+        confirmButton = {
+            TextButton(
+                onClick = { m.updateTodoTitle(editTitleId!!, editTitleText); editTitleId = null },
+                enabled = editTitleText.isNotBlank() && !m.busy,
+            ) { Text("保存标题") }
+        },
+        dismissButton = { TextButton(onClick = { editTitleId = null }) { Text("返回") } },
+    )
     if(reminderId != null) AlertDialog(onDismissRequest = { reminderId = null }, title = { Text("设置提醒提前量或时间") }, text = { Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text("可填写提前量（如「提前15分钟」「提前1小时」「准时」）或当天具体时间（如「08:30」）。开启通知权限后将按此安排本地提醒。", style = MaterialTheme.typography.bodyMedium)
         OutlinedTextField(reminderText, { reminderText = it }, label = { Text("例如：提前30分钟") }, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp))
@@ -993,7 +1089,7 @@ private fun Today(
         dismissButton = { TextButton(onClick = { editDueId = null }) { Text("返回") } },
     )
     Column(Modifier.fillMaxSize()) {
-        LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             if (m.connectorsSnapshot.alarmClock.savedAlarms.isNotEmpty()) {
                 item(key = "today_alarms") {
                     TodayAlarmsCard(
@@ -1023,40 +1119,6 @@ private fun Today(
                     )
                 }
             }
-            if (m.liveWidgets.isNotEmpty()) {
-                item(key = "today_live_widgets") {
-                    TodayLiveWidgetsSection(
-                        widgets = m.liveWidgets,
-                        expanded = widgetsExpanded,
-                        onToggleExpanded = {
-                            widgetsExpanded = !widgetsExpanded
-                            foldPrefs.setExpanded(TodayFoldPrefs.KEY_WIDGETS, widgetsExpanded)
-                        },
-                        onToggleHabit = m::toggleHabitWidget,
-                        onPomodoroComplete = m::recordPomodoroWidget,
-                        onRunQuickPrompt = { q ->
-                            m.tab = 0
-                            m.input = q
-                            m.send()
-                        },
-                        onManage = onOpenWidgetManager,
-                    )
-                }
-            }
-            item(key = "today_interactive_cards") {
-                var cardsExpanded by rememberSaveable { mutableStateOf(true) }
-                TodayInteractiveCardsSection(
-                    cards = m.interactiveCards,
-                    expanded = cardsExpanded,
-                    canSyncCloud = m.computer.isReady,
-                    syncBusy = m.cardsSyncBusy,
-                    onToggleExpanded = { cardsExpanded = !cardsExpanded },
-                    onOpenCard = onOpenInteractiveCard,
-                    onAddTemplate = { tplId -> m.addInteractiveCardFromTemplate(tplId) },
-                    onSyncCloud = m::syncInteractiveCards,
-                    onRemoveCard = { cid -> m.removeInteractiveCard(cid) },
-                )
-            }
             if (!reminderSummary.systemStatus.notificationsEnabled && reminderSummary.blockedCount > 0) {
                 item(key = "notif_warning") {
                     Surface(
@@ -1085,7 +1147,6 @@ private fun Today(
                 }
             } else if (reminderSummary.systemStatus.notificationsEnabled && !reminderSummary.systemStatus.overlayAllowed && reminderSummary.scheduledCount > 0) {
                 item(key = "overlay_tip") {
-                    val todayCtx = LocalContext.current
                     Surface(
                         color = TodayPalette.CardSoft,
                         shape = RoundedCornerShape(14.dp),
@@ -1121,20 +1182,11 @@ private fun Today(
                     }
                 }
             }
-            item(key = "briefing_summary") {
-                BriefingPreferenceSummary(
-                    version = briefingVersion,
-                    edit = editBriefing,
-                    summary = reminderSummary,
-                    onToggleEnabled = m::setBriefingEnabled,
-                    onToggleAutoExecute = m::setBriefingAutoExecute,
-                )
-            }
             item(key = "todos_header") {
                 Row(
                     Modifier
                         .fillMaxWidth()
-                        .padding(top = 4.dp)
+                        .padding(top = 2.dp)
                         .clickable {
                             todosExpanded = !todosExpanded
                             foldPrefs.setExpanded(TodayFoldPrefs.KEY_TODOS, todosExpanded)
@@ -1163,97 +1215,122 @@ private fun Today(
                     ) { Text("＋待办", fontWeight = FontWeight.Medium) }
                 }
             }
-            if (todosExpanded && orderedTodos.isEmpty()) item(key = "todos_empty") {
+            if (todosExpanded && pendingTodos.isEmpty() && doneTodos.isEmpty()) item(key = "todos_empty") {
                 Surface(color = TodayPalette.CardSoft, shape = RoundedCornerShape(16.dp), border = BorderStroke(1.dp, TodayPalette.BorderSoft), modifier = Modifier.fillMaxWidth()) {
-                    Text("还没有待办，点击“＋待办”记录一件事。", color = TodayPalette.Muted, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(16.dp))
+                    Text("还没有待办，点击“＋待办”记录，或长按待办编辑、左滑删除。", color = TodayPalette.Muted, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(16.dp))
                 }
             }
-            if (todosExpanded) items(orderedTodos, key = { "todo:${it.str("id")}" }) { todo ->
+            if (todosExpanded) items(pendingTodos, key = { "todo:${it.str("id")}" }) { todo ->
                 val todoId = todo.str("id")
-                val isDone = todo.str("status") == "done"
                 val key = "${ReminderKind.TODO.name}:$todoId"
-                val scheduledPlan = if (isDone) null else reminderSummary.scheduledPlans[key]
-                val candidatePlan = if (isDone) null else reminderSummary.candidatePlans[key]
+                val scheduledPlan = reminderSummary.scheduledPlans[key]
+                val candidatePlan = reminderSummary.candidatePlans[key]
                 val dueClean = todo.str("due_at").ifBlank { todo.str("due") }.ifBlank { "未设时间" }
                 val remindTag = when {
-                    isDone -> ""
                     scheduledPlan != null -> " · 提醒 ${scheduledPlan.triggerLabel}"
                     candidatePlan != null && !reminderSummary.systemStatus.notificationsEnabled -> " · 通知未开"
                     else -> ""
                 }
-                Surface(
-                    color = if (isDone) TodayPalette.CardSoft else TodayPalette.CardPure,
-                    shape = RoundedCornerShape(16.dp),
-                    border = BorderStroke(1.dp, if (isDone) TodayPalette.BorderSoft else TodayPalette.BorderSubtle),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .animateItem(
-                            placementSpec = spring(
-                                stiffness = Spring.StiffnessMediumLow,
-                                dampingRatio = Spring.DampingRatioNoBouncy,
-                            ),
+                TactileTodoCard(
+                    modifier = Modifier.animateItem(
+                        placementSpec = spring(
+                            stiffness = Spring.StiffnessMediumLow,
+                            dampingRatio = Spring.DampingRatioNoBouncy,
                         ),
-                ) {
+                    ),
+                    title = todo.str("title"),
+                    subtitle = dueClean + remindTag,
+                    subtitleColor = when {
+                        scheduledPlan != null -> TodayPalette.Success.text
+                        dueClean != "未设时间" -> TodayPalette.Primary
+                        else -> TodayPalette.Muted
+                    },
+                    checked = false,
+                    canSnooze = scheduledPlan != null || candidatePlan != null,
+                    onToggleDone = { m.todoDone(todoId, it) },
+                    onEditTitle = {
+                        editTitleId = todoId
+                        editTitleText = todo.str("title")
+                    },
+                    onEditDue = {
+                        editDueId = todoId
+                        editDueRaw = todo.str("due")
+                        editDueAt = todo.str("due_at")
+                    },
+                    onSetReminder = {
+                        reminderId = todoId
+                        reminderText = todo.str("reminder_text")
+                    },
+                    onSnooze = { m.snoozeTodo(todoId, 15) },
+                    onDelete = { m.deleteTodoWithUndo(todoId) },
+                )
+            }
+            if (todosExpanded && doneTodos.isNotEmpty()) {
+                item(key = "done_todos_header") {
                     Row(
-                        Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = if (isDone) 6.dp else 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Checkbox(isDone, { m.todoDone(todoId, it) })
-                        Column(Modifier.weight(1f).padding(end = 6.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            Text(
-                                todo.str("title"),
-                                style = MaterialTheme.typography.titleMedium,
-                                color = if (isDone) TodayPalette.Muted else TodayPalette.Ink,
-                                textDecoration = if (isDone) TextDecoration.LineThrough else TextDecoration.None,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            Text(
-                                text = (if (isDone) "已完成" else dueClean) + remindTag,
-                                style = MaterialTheme.typography.labelMedium,
-                                color = when {
-                                    isDone -> TodayPalette.Muted
-                                    scheduledPlan != null -> TodayPalette.Success.text
-                                    dueClean != "未设时间" -> TodayPalette.Primary
-                                    else -> TodayPalette.Muted
-                                },
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            if (!isDone) {
-                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    TextButton(
-                                        onClick = {
-                                            editDueId = todoId
-                                            editDueRaw = todo.str("due")
-                                            editDueAt = todo.str("due_at")
-                                        },
-                                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
-                                        modifier = Modifier.height(30.dp),
-                                    ) { Text("改时间", style = MaterialTheme.typography.labelMedium) }
-                                    TextButton(
-                                        onClick = { reminderId = todoId; reminderText = todo.str("reminder_text") },
-                                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
-                                        modifier = Modifier.height(30.dp),
-                                    ) { Text("设提醒", style = MaterialTheme.typography.labelMedium) }
-                                    if (scheduledPlan != null || candidatePlan != null) {
-                                        TextButton(
-                                            onClick = { m.snoozeTodo(todoId, 15) },
-                                            enabled = !m.busy,
-                                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
-                                            modifier = Modifier.height(30.dp),
-                                        ) { Text("延后15分", style = MaterialTheme.typography.labelMedium) }
-                                    }
-                                }
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable {
+                                doneTodosExpanded = !doneTodosExpanded
+                                foldPrefs.setExpanded(TodayFoldPrefs.KEY_DONE_TODOS, doneTodosExpanded)
                             }
-                        }
+                            .padding(horizontal = 4.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            "已完成 (${doneTodos.size})",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = TodayPalette.Muted,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Text(
+                            if (doneTodosExpanded) "收起 ▴" else "展开 ▾",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = TodayPalette.Muted,
+                        )
+                    }
+                }
+                if (doneTodosExpanded) {
+                    items(doneTodos, key = { "todo:${it.str("id")}" }) { todo ->
+                        val todoId = todo.str("id")
+                        TactileTodoCard(
+                            modifier = Modifier.animateItem(
+                                placementSpec = spring(
+                                    stiffness = Spring.StiffnessMediumLow,
+                                    dampingRatio = Spring.DampingRatioNoBouncy,
+                                ),
+                            ),
+                            title = todo.str("title"),
+                            subtitle = "已完成",
+                            subtitleColor = TodayPalette.Muted,
+                            checked = true,
+                            canSnooze = false,
+                            onToggleDone = { m.todoDone(todoId, it) },
+                            onEditTitle = {
+                                editTitleId = todoId
+                                editTitleText = todo.str("title")
+                            },
+                            onEditDue = {
+                                editDueId = todoId
+                                editDueRaw = todo.str("due")
+                                editDueAt = todo.str("due_at")
+                            },
+                            onSetReminder = {
+                                reminderId = todoId
+                                reminderText = todo.str("reminder_text")
+                            },
+                            onSnooze = {},
+                            onDelete = { m.deleteTodoWithUndo(todoId) },
+                        )
                     }
                 }
             }
             if(proposals.isNotEmpty()) {
                 item {
                     Row(
-                        modifier = Modifier.fillMaxWidth().padding(top = 10.dp),
+                        modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
@@ -1293,6 +1370,51 @@ private fun Today(
                     }
                 }
             }
+            if (m.liveWidgets.isNotEmpty()) {
+                item(key = "today_live_widgets") {
+                    TodayLiveWidgetsSection(
+                        widgets = m.liveWidgets,
+                        expanded = widgetsExpanded,
+                        onToggleExpanded = {
+                            widgetsExpanded = !widgetsExpanded
+                            foldPrefs.setExpanded(TodayFoldPrefs.KEY_WIDGETS, widgetsExpanded)
+                        },
+                        onToggleHabit = m::toggleHabitWidget,
+                        onPomodoroComplete = m::recordPomodoroWidget,
+                        onRunQuickPrompt = { q ->
+                            m.tab = 0
+                            m.input = q
+                            m.send()
+                        },
+                        onManage = onOpenWidgetManager,
+                    )
+                }
+            }
+            item(key = "today_interactive_cards") {
+                TodayInteractiveCardsSection(
+                    cards = m.interactiveCards,
+                    expanded = cardsExpanded,
+                    canSyncCloud = m.computer.isReady,
+                    syncBusy = m.cardsSyncBusy,
+                    onToggleExpanded = {
+                        cardsExpanded = !cardsExpanded
+                        foldPrefs.setExpanded(TodayFoldPrefs.KEY_INTERACTIVE_CARDS, cardsExpanded)
+                    },
+                    onOpenCard = onOpenInteractiveCard,
+                    onAddTemplate = { tplId -> m.addInteractiveCardFromTemplate(tplId) },
+                    onSyncCloud = m::syncInteractiveCards,
+                    onRemoveCard = { cid -> m.removeInteractiveCard(cid) },
+                )
+            }
+            item(key = "briefing_summary") {
+                BriefingPreferenceSummary(
+                    version = briefingVersion,
+                    edit = editBriefing,
+                    summary = reminderSummary,
+                    onToggleEnabled = m::setBriefingEnabled,
+                    onToggleAutoExecute = m::setBriefingAutoExecute,
+                )
+            }
             item {
                 Surface(
                     color = TodayPalette.CardPure,
@@ -1323,7 +1445,174 @@ private fun Today(
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun TactileTodoCard(
+    title: String,
+    subtitle: String,
+    subtitleColor: Color,
+    checked: Boolean,
+    canSnooze: Boolean,
+    onToggleDone: (Boolean) -> Unit,
+    onEditTitle: () -> Unit,
+    onEditDue: () -> Unit,
+    onSetReminder: () -> Unit,
+    onSnooze: () -> Unit,
+    onDelete: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val haptics = LocalHapticFeedback.current
+    val density = LocalDensity.current
+    val revealWidthPx = with(density) { 82.dp.toPx() }
+    val fullSwipePx = with(density) { 156.dp.toPx() }
+    var targetOffsetPx by remember { mutableFloatStateOf(0f) }
+    val animOffsetPx by animateFloatAsState(
+        targetValue = targetOffsetPx,
+        animationSpec = spring(dampingRatio = 0.85f, stiffness = 500f),
+        label = "todoSwipeOffset",
+    )
+    var menuOpen by remember { mutableStateOf(false) }
+    val pressScale by animateFloatAsState(
+        targetValue = if (menuOpen) 1.03f else 1f,
+        animationSpec = spring(dampingRatio = 0.52f, stiffness = 420f),
+        label = "todoPressScale",
+    )
+    val pressElevation by animateDpAsState(
+        targetValue = if (menuOpen) 8.dp else 0.dp,
+        label = "todoPressElevation",
+    )
+    val borderColor by animateColorAsState(
+        targetValue = when {
+            menuOpen -> TodayPalette.Primary
+            checked -> TodayPalette.BorderSoft
+            else -> TodayPalette.BorderSubtle
+        },
+        label = "todoBorderColor",
+    )
+
+    Box(
+        modifier = modifier.fillMaxWidth(),
+    ) {
+        if (animOffsetPx < -2f) {
+            Box(
+                modifier = Modifier
+                    .matchParentSize()
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(Color(0xFFDC2626))
+                    .clickable {
+                        targetOffsetPx = 0f
+                        onDelete()
+                    }
+                    .padding(end = 22.dp),
+                contentAlignment = Alignment.CenterEnd,
+            ) {
+                Text(
+                    text = if (targetOffsetPx <= -fullSwipePx) "松手删除" else "删除",
+                    color = Color.White,
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+        }
+        Surface(
+            color = if (checked) TodayPalette.CardSoft else TodayPalette.CardPure,
+            shape = RoundedCornerShape(16.dp),
+            shadowElevation = pressElevation,
+            border = BorderStroke(if (menuOpen) 1.5.dp else 1.dp, borderColor),
+            modifier = Modifier
+                .fillMaxWidth()
+                .offset { IntOffset(animOffsetPx.roundToInt(), 0) }
+                .graphicsLayer { scaleX = pressScale; scaleY = pressScale }
+                .draggable(
+                    orientation = Orientation.Horizontal,
+                    state = rememberDraggableState { delta ->
+                        targetOffsetPx = (targetOffsetPx + delta).coerceIn(-fullSwipePx * 1.15f, 0f)
+                    },
+                    onDragStopped = {
+                        when {
+                            targetOffsetPx <= -fullSwipePx -> {
+                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                targetOffsetPx = 0f
+                                onDelete()
+                            }
+                            targetOffsetPx <= -revealWidthPx * 0.45f -> {
+                                targetOffsetPx = -revealWidthPx
+                            }
+                            else -> {
+                                targetOffsetPx = 0f
+                            }
+                        }
+                    },
+                )
+                .combinedClickable(
+                    onClick = {
+                        if (targetOffsetPx < 0f) targetOffsetPx = 0f
+                    },
+                    onLongClick = {
+                        targetOffsetPx = 0f
+                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                        menuOpen = true
+                    },
+                ),
+        ) {
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 10.dp, vertical = if (checked) 8.dp else 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Checkbox(checked, onToggleDone)
+                Column(
+                    Modifier
+                        .weight(1f)
+                        .padding(end = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    Text(
+                        text = title,
+                        style = MaterialTheme.typography.titleMedium,
+                        color = if (checked) TodayPalette.Muted else TodayPalette.Ink,
+                        textDecoration = if (checked) TextDecoration.LineThrough else TextDecoration.None,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = subtitle,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = subtitleColor,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+            DropdownMenu(
+                expanded = menuOpen,
+                onDismissRequest = { menuOpen = false },
+            ) {
+                DropdownMenuItem(
+                    text = { Text("编辑标题") },
+                    onClick = { menuOpen = false; onEditTitle() },
+                )
+                DropdownMenuItem(
+                    text = { Text("修改时间") },
+                    onClick = { menuOpen = false; onEditDue() },
+                )
+                DropdownMenuItem(
+                    text = { Text("设置提醒") },
+                    onClick = { menuOpen = false; onSetReminder() },
+                )
+                if (canSnooze && !checked) {
+                    DropdownMenuItem(
+                        text = { Text("延后 15 分钟") },
+                        onClick = { menuOpen = false; onSnooze() },
+                    )
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class, ExperimentalFoundationApi::class)
 @Composable
 internal fun Work(
     m: LocalViewModel,
@@ -1572,11 +1861,11 @@ internal fun Work(
                         val canArchive = status !in setOf("running", "queued")
                         Surface(
                             color = TodayPalette.CardPure,
-                            shape = RoundedCornerShape(16.dp),
-                            border = BorderStroke(1.dp, TodayPalette.BorderSubtle),
+                            shape = RoundedCornerShape(14.dp),
+                            border = BorderStroke(1.dp, TodayPalette.BorderSoft),
                             modifier = Modifier.fillMaxWidth().clickable { m.selectedTask = t.str("id") },
                         ) {
-                            Column(Modifier.padding(horizontal = 14.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
                                     Text(
                                         "$domainLabel · $kindShort$roleTag",

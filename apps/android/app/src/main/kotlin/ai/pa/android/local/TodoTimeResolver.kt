@@ -120,7 +120,7 @@ internal object TodoTimeResolver {
             val day = fullDateMatch.groupValues[3].toIntOrNull() ?: return ""
             val date = safeDate(year, month, day) ?: return ""
             val rest = text.removeRange(fullDateMatch.range)
-            return formatResult(date, parseTimeOfDay(rest, text))
+            return formatResult(date, parseTimeOfDay(rest, text) ?: defaultPeriodClock(text))
         }
 
         // 2. Chinese month-day without year: M月D日 / M月D号
@@ -135,12 +135,12 @@ internal object TodoTimeResolver {
                 else -> return ""
             }
             val rest = text.removeRange(monthDayMatch.range)
-            return formatResult(date, parseTimeOfDay(rest, text))
+            return formatResult(date, parseTimeOfDay(rest, text) ?: defaultPeriodClock(text))
         }
 
         // 3. Relative day anchors (Chinese & English)
         val anchorDate = resolveRelativeDate(text, today) ?: return ""
-        val time = parseTimeOfDay(text, text)
+        val time = parseTimeOfDay(text, text) ?: defaultPeriodClock(text)
         return formatResult(anchorDate, time)
     }
 
@@ -297,6 +297,14 @@ internal object TodoTimeResolver {
         }
 
         return null
+    }
+
+    private fun defaultPeriodClock(text: String): Pair<Int, Int>? = when (detectPeriod(text)) {
+        DayPeriod.DAWN -> 6 to 30
+        DayPeriod.MORNING -> if (text.contains("上午")) 9 to 30 else 8 to 30
+        DayPeriod.NOON -> 12 to 0
+        DayPeriod.AFTERNOON_EVENING -> if (text.contains("下午")) 14 to 30 else if (text.contains("傍晚")) 18 to 0 else 20 to 0
+        DayPeriod.NONE -> null
     }
 
     private enum class DayPeriod { NONE, DAWN, MORNING, NOON, AFTERNOON_EVENING }

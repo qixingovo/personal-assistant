@@ -735,7 +735,7 @@ class LocalRuntime(context: Context, val store: LocalStore, val settings: ModelS
                     val text = cloud.complete(config, mainChatMessages(system + pcPrompt + connectorPrompt, effectiveHistory), jsonObject = true)
                     coroutineContext.ensureActive()
                     val plan = decodePlan(text)
-                    val noLocalWrites = plan.memories.isEmpty() && plan.todos.isEmpty() && plan.schedules.isEmpty() && plan.tasks.isEmpty() && plan.alarms.isEmpty() && plan.timers.isEmpty()
+                    val noLocalWrites = plan.memories.isEmpty() && plan.todos.isEmpty() && plan.todoActions.isEmpty() && plan.schedules.isEmpty() && plan.tasks.isEmpty() && plan.alarms.isEmpty() && plan.timers.isEmpty()
                     if (noLocalWrites && plan.pcAction != null) {
                         val pcOutcome = executePcActionAndSynthesize(config, userMessage, plan.pcAction)
                         coroutineContext.ensureActive()
@@ -961,12 +961,120 @@ class LocalRuntime(context: Context, val store: LocalStore, val settings: ModelS
         if (alarmOutcome.handled && alarmOutcome.receipt.isNotBlank()) {
             receipts += alarmOutcome.receipt
         }
+        val directMutation = ExecutionPolicy.detectDirectTodoMutation(userMessage)
+        val todoActions = when {
+            plan.todoActions.isNotEmpty() -> plan.todoActions
+            directMutation != null -> listOf(directMutation)
+            else -> emptyList()
+        }
+        var executedTodoAction = false
+        if (todoActions.isNotEmpty() && !BoundaryAuditor.hasHardVeto(userMessage)) {
+            val snapNow = store.snapshot()
+            val allTodos = snapNow.objects("todos")
+            val sourceEv = snapNow.objects("events").firstOrNull { it.text("id") == operation }
+            val recentTodos = if (sourceEv != null) recentContextTodosLocked(sourceEv) else emptyList()
+            var anyMutated = false
+            for (act in todoActions.take(5)) {
+                val pool = when (act.action) {
+                    "reopen" -> allTodos.filter { it.text("status") == "done" }.ifEmpty { allTodos }
+                    else -> allTodos.filter { it.text("status") != "done" }.ifEmpty { allTodos }
+                }
+                val targetClean = act.target.trim()
+                val matches = if (targetClean.equals("recent", ignoreCase = true)) {
+                    recentTodos.filter { it.text("status") != "done" }.ifEmpty { recentTodos.takeLast(1) }
+                } else {
+                    val exact = pool.filter { it.text("title").equals(targetClean, ignoreCase = true) }
+                    if (exact.isNotEmpty()) exact
+                    else {
+                        val sub = pool.filter {
+                            val title = it.text("title")
+                            title.contains(targetClean, ignoreCase = true) || targetClean.contains(title, ignoreCase = true)
+                        }
+                        if (sub.isNotEmpty()) sub
+                        else pool.filter { ExecutionPolicy.todoGrounded(it.text("title"), targetClean) }
+                    }
+                }
+                val fromSameRecentBatch = matches.isNotEmpty() && matches.all { m -> recentTodos.any { it.text("id") == m.text("id") } }
+                when {
+                    matches.isEmpty() -> {
+                        receipts += if (targetClean.equals("recent", ignoreCase = true)) {
+                            "未找到匹配的待办：当前对话最近没有可操作的待办。"
+                        } else {
+                            "未找到匹配的待办：「${targetClean.take(40)}」。"
+                        }
+                    }
+                    matches.size > 1 && !fromSameRecentBatch && !targetClean.equals("recent", ignoreCase = true) -> {
+                        val preview = matches.take(4).mapIndexed { i, m -> "${i + 1}. ${m.text("title")}" }.joinToString("；")
+                        receipts += "找到多条相关待办，请说明要处理哪一条：$preview。"
+                    }
+                    else -> {
+                        val targets = if (targetClean.equals("recent", ignoreCase = true) && matches.size > 1 && !fromSameRecentBatch) {
+                            listOf(matches.last())
+                        } else {
+                            matches
+                        }
+                        for (t in targets) {
+                            val tid = t.text("id")
+                            val tTitle = t.text("title")
+                            when (act.action) {
+                                "delete" -> {
+                                    store.deleteTodo(tid)
+                                    ReminderSettings(appContext).clearTodoSnooze(tid)
+                                    receipts += "已删除待办：「$tTitle」（已归档，点「撤销」可恢复）。"
+                                    anyMutated = true
+                                }
+                                "complete" -> {
+                                    store.setTodoDone(tid, true)
+                                    ReminderSettings(appContext).clearTodoSnooze(tid)
+                                    receipts += "已完成待办：「$tTitle」。"
+                                    anyMutated = true
+                                }
+                                "reopen" -> {
+                                    store.setTodoDone(tid, false)
+                                    receipts += "已重新打开待办：「$tTitle」。"
+                                    anyMutated = true
+                                }
+                                "reschedule" -> {
+                                    val newDue = act.due.ifBlank { TodoTimeResolver.extractTimeSpan(userMessage) }
+                                    val resolved = TodoTimeResolver.resolve(newDue).ifBlank {
+                                        if (Regex("^\\d{1,2}[:：点时]").containsMatchIn(newDue)) TodoTimeResolver.resolve("今天 $newDue") else ""
+                                    }
+                                    if (newDue.isBlank()) {
+                                        receipts += "修改待办时间失败：未识别到有效的新时间。"
+                                    } else {
+                                        store.updateTodoDue(tid, newDue, resolved)
+                                        ReminderSettings(appContext).clearTodoSnooze(tid)
+                                        val timeDesc = if (resolved.isNotBlank() && resolved != newDue) "$newDue（$resolved）" else newDue
+                                        receipts += "已修改待办时间：「$tTitle」→ $timeDesc。"
+                                        anyMutated = true
+                                    }
+                                }
+                                "rename" -> {
+                                    val nt = act.newTitle.trim()
+                                    if (nt.isEmpty()) {
+                                        receipts += "修改待办标题失败：新标题不能为空。"
+                                    } else {
+                                        store.updateTodoTitle(tid, nt)
+                                        receipts += "已修改待办标题：「$tTitle」→「$nt」。"
+                                        anyMutated = true
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            executedTodoAction = todoActions.isNotEmpty()
+            if (anyMutated && !LocalReminderScheduler.isIsolatedTestStore(appContext)) {
+                runCatching { LocalReminderScheduler.syncAll(appContext, store) }
+            }
+        }
         val reminder = ExecutionPolicy.reminderText(userMessage).ifBlank {
             if (auditVerdict.todoDefaultOnTime) "准时提醒" else ""
         }
         val suppressComplaintTodo = ExecutionPolicy.isAssistantComplaintOrNegation(userMessage) &&
             (alarmOutcome.handled || plan.alarms.isNotEmpty() || plan.timers.isNotEmpty())
-        val todoAuthorized = !suppressComplaintTodo && (
+        val todoAuthorized = !suppressComplaintTodo && directMutation == null && (
             ExecutionPolicy.todoAllowed(userMessage) ||
                 (auditVerdict.allowTodo && !BoundaryAuditor.hasHardVeto(userMessage))
             )
@@ -976,18 +1084,24 @@ class LocalRuntime(context: Context, val store: LocalStore, val settings: ModelS
             priorUsers.takeLast(2).reversed() + priorReplies.reversed()
         } else emptyList()
         val todoGroundingEvidence = (listOf(userMessage) + priorTodoContext).joinToString("\n")
-        val rawTodos = if (suppressComplaintTodo || (alarmOutcome.handled && alarmOutcome.isTimer)) {
+        val rawTodos = if (suppressComplaintTodo || directMutation != null || (executedTodoAction && plan.todos.isEmpty()) || (alarmOutcome.handled && alarmOutcome.isTimer)) {
             mutableListOf()
         } else {
             val initial = plan.todos.toMutableList()
             // An explicit reminder/todo command must not silently split wrongly or fall back to "我在听".
             if (!alarmOutcome.handled && plan.schedules.isEmpty() && plan.tasks.isEmpty() && todoAuthorized) {
                 val directNumbered = ExecutionPolicy.extractDirectNumberedTodos(userMessage)
-                if (ExecutionPolicy.shouldPreferDirectNumberedTodos(initial, directNumbered)) {
-                    initial.clear()
-                    initial.addAll(directNumbered)
-                } else if (initial.isEmpty()) {
-                    ExecutionPolicy.extractDirectTodo(userMessage)?.let { initial.add(it) }
+                val directUnnumbered = if (directNumbered.isEmpty()) ExecutionPolicy.extractDirectUnnumberedTodos(userMessage) else emptyList()
+                when {
+                    ExecutionPolicy.shouldPreferDirectNumberedTodos(initial, directNumbered) -> {
+                        initial.clear()
+                        initial.addAll(directNumbered)
+                    }
+                    directUnnumbered.size >= 2 && (initial.isEmpty() || initial.size == 1) -> {
+                        initial.clear()
+                        initial.addAll(directUnnumbered)
+                    }
+                    initial.isEmpty() -> ExecutionPolicy.extractDirectTodo(userMessage)?.let { initial.add(it) }
                 }
             }
             initial
@@ -1093,7 +1207,7 @@ class LocalRuntime(context: Context, val store: LocalStore, val settings: ModelS
         } else sanitized.ifBlank {
             when {
                 alarmOutcome.handled && todos.isEmpty() && queued.isEmpty() && createdSchedules.isEmpty() -> alarmOutcome.receipt
-                todos.isNotEmpty() && queued.isEmpty() && createdSchedules.isEmpty() -> ExecutionPolicy.todoReply(receipts)
+                (todos.isNotEmpty() || executedTodoAction) && queued.isEmpty() && createdSchedules.isEmpty() -> ExecutionPolicy.todoReply(receipts)
                 receipts.isNotEmpty() || queued.isNotEmpty() || createdSchedules.isNotEmpty() -> "本次处理结果已更新，详情见下方。"
                 else -> ExecutionPolicy.conversationalFallback(userMessage)
             }
@@ -1374,6 +1488,7 @@ class LocalRuntime(context: Context, val store: LocalStore, val settings: ModelS
 - 上下文指代补全：若前文（上一条用户消息或刚刚助手查出的赛程/邮件/快递/日程）已有具体事件名和时间，而用户接着说“记一下到时候提醒我”“给这场定个提前半小时提醒”，必须结合紧邻上下文把【具体事项名称】填入 title、把【具体日期时间原文】填入 due，切勿丢掉时间留空。
 - due 字段严格保留时间原话（如“明天上午9点”“2026-12-01 14:00”），不要自行换算相对日期（本地引擎会结合手机时间精确解析）；若当前消息未说明时间且不是在指代前文事件，due 必须填 ""，切勿借用上一轮不相干对话的日期。
 - 多条编号待办拆分：严格按用户显式编号（如 `1.`、`2.`）或分句拆分，必须完整保留事项名称里的数字（如 `数电实验3和实验4`、`Lab 3`、`第2章`），严禁把标题内部的数字误判为列表编号或拆分出重复/残缺标题。
+- 操作已有待办：当用户要求删除、标记完成、重新打开、改时间或改标题时（如“把刚才那条待办删掉”“把体测改到明天11点”），使用可选字段 `"todo_actions":[{"action":"delete|complete|reopen|reschedule|rename","target":"原待办标题或recent","due":"新时间原文","new_title":"新标题"}]` 并将 todos 留空 []，切勿新建重复待办。
 - 只有明确含重复周期（如“每天早8点”“每周日晚上8点”）的安排才放入 schedules。
 
 【6. 数据与指令隔离】

@@ -7,6 +7,7 @@ internal object ChatPlanCodec {
     data class TaskSpec(val title: String, val prompt: String, val kind: String, val domain: String)
     data class MemorySpec(val path: String, val content: String, val category: String = "")
     data class TodoSpec(val title: String, val due: String)
+    data class TodoActionSpec(val action: String, val target: String, val due: String = "", val newTitle: String = "")
     data class ScheduleSpec(val title: String, val schedule: String, val prompt: String, val domain: String)
     data class AlarmSpec(val hour: Int, val minute: Int, val label: String, val dayOffset: Int = 0)
     data class TimerSpec(val seconds: Int, val label: String)
@@ -23,6 +24,7 @@ internal object ChatPlanCodec {
         val alarms: List<AlarmSpec> = emptyList(),
         val timers: List<TimerSpec> = emptyList(),
         val pcAction: PcActionSpec? = null,
+        val todoActions: List<TodoActionSpec> = emptyList(),
     )
 
     fun decode(raw: String): Plan {
@@ -49,7 +51,7 @@ internal object ChatPlanCodec {
             v == null || (v is JsonArray && v.isEmpty())
         }
         if ((webSearch.isNotEmpty() || webFetch.isNotEmpty() || pcAction != null) &&
-            listOf("tasks", "memory", "todos", "schedules", "alarms", "timers").all(emptyOrAbsent)
+            listOf("tasks", "memory", "todos", "schedules", "alarms", "timers", "todo_actions").all(emptyOrAbsent)
         ) {
             return Plan(reply = root.text("reply"), webSearch = webSearch, webFetch = webFetch, pcAction = pcAction)
         }
@@ -62,6 +64,8 @@ internal object ChatPlanCodec {
         if (rawAlarms != null && (rawAlarms !is JsonArray || rawAlarms.any { it !is JsonObject })) throw IllegalArgumentException("MODEL_FORMAT")
         val rawTimers = root["timers"]
         if (rawTimers != null && (rawTimers !is JsonArray || rawTimers.any { it !is JsonObject })) throw IllegalArgumentException("MODEL_FORMAT")
+        val rawTodoActions = root["todo_actions"]
+        if (rawTodoActions != null && (rawTodoActions !is JsonArray || rawTodoActions.any { it !is JsonObject })) throw IllegalArgumentException("MODEL_FORMAT")
         val issues = mutableListOf<String>()
         if(root.objects("tasks").size > 3 || root.objects("memory").size > 3 || root.objects("todos").size > 5 || root.objects("schedules").size > 3) {
             issues += "超出本轮数量上限的操作未执行。"
@@ -114,7 +118,16 @@ internal object ChatPlanCodec {
                 TimerSpec(seconds = seconds, label = label)
             }
         }
-        return Plan(reply, tasks, memories, todos, issues, schedules, webSearch, webFetch, alarms, timers, pcAction)
+        val todoActions = root.objects("todo_actions").take(5).mapNotNull { item ->
+            val act = item.text("action").trim().lowercase()
+            val target = item.text("target").trim().take(200)
+            val due = item.text("due").trim().take(100)
+            val newTitle = item.text("new_title").trim().take(300)
+            if (act in setOf("delete", "complete", "reopen", "reschedule", "rename") && target.isNotEmpty()) {
+                TodoActionSpec(action = act, target = target, due = due, newTitle = newTitle)
+            } else null
+        }
+        return Plan(reply, tasks, memories, todos, issues, schedules, webSearch, webFetch, alarms, timers, pcAction, todoActions)
     }
 
     fun validMemoryPath(path: String): Boolean = path == "profile.md" ||

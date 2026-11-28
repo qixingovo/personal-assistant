@@ -2,15 +2,20 @@ package ai.pa.android.local
 
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
@@ -38,12 +43,13 @@ import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -63,6 +69,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
@@ -562,6 +573,41 @@ private fun badgeAccessibilityLabel(category: ChatBadgeCategory, expanded: Boole
     return "$action$subject"
 }
 
+private fun compactReceiptSummary(groups: List<AttachedOperationGroup>): String {
+    if (groups.isEmpty()) return "处理记录"
+    return groups.take(2).joinToString(" · ") { group ->
+        val ops = group.operations
+        val combined = ops.joinToString("\n") { it.notice.detail }
+        when (group.category) {
+            ChatBadgeCategory.TODO -> when {
+                combined.contains("已删除待办") -> "已删除待办"
+                combined.contains("已完成待办") -> "已完成待办"
+                combined.contains("已修改待办") -> "已更新待办"
+                combined.contains("已重新打开") -> "已恢复待办"
+                else -> {
+                    val count = Regex("待办已保存\\s+(\\d+)\\s*项").find(combined)?.groupValues?.getOrNull(1)?.toIntOrNull()
+                    val head = if (count != null) "已记 $count 项待办" else "已记待办"
+                    when {
+                        combined.contains("已安排本地提醒") || combined.contains("已按截止时间安排本地提醒") -> "$head · 提醒已排期"
+                        combined.contains("当前提醒未生效") -> "$head · 待补提醒"
+                        else -> head
+                    }
+                }
+            }
+            ChatBadgeCategory.MEMORY -> when {
+                combined.contains("记忆已更新") -> "已更新个人资料"
+                combined.contains("记忆待确认") -> "有资料待确认"
+                else -> "已写入个人资料"
+            }
+            ChatBadgeCategory.SCHEDULE -> "已建定时计划"
+            ChatBadgeCategory.TASK -> "已派发任务"
+            ChatBadgeCategory.RESULT -> ops.lastOrNull()?.notice?.title?.take(20) ?: "任务状态更新"
+            ChatBadgeCategory.OTHER -> "处理回执 (${ops.size})"
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 internal fun TodayMessage(
     type: String,
@@ -575,11 +621,16 @@ internal fun TodayMessage(
     onPreviewHtml: ((String) -> Unit)? = null,
     onQuoteReply: ((String) -> Unit)? = null,
     onTriggerAlarmAction: ((ChatAlarmAction) -> Unit)? = null,
+    replyOperationId: String = "",
+    onUndoOperation: ((String, ChatNoticeKind) -> Unit)? = null,
+    onOpenToday: (() -> Unit)? = null,
 ) {
     val isUser = type == "user"
     val isProgress = type == "state" || type == "tool_start" || type == "tool_end"
+    val clipboard = LocalClipboardManager.current
+    val haptics = LocalHapticFeedback.current
     Row(
-        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = if (isProgress) 4.dp else 6.dp),
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = if (isProgress) 3.dp else 5.dp),
         horizontalArrangement = when {
             isUser -> Arrangement.End
             else -> Arrangement.Start
@@ -594,210 +645,247 @@ internal fun TodayMessage(
             val isError = type == "error"
             val localExpanded = remember { mutableStateMapOf<String, Boolean>() }
             val hasAttachments = !isUser && !isError && attachedGroups.isNotEmpty()
+            var bubbleMenuOpen by remember { mutableStateOf(false) }
+            val bubbleScale by animateFloatAsState(
+                targetValue = if (bubbleMenuOpen) 1.02f else 1f,
+                animationSpec = spring(dampingRatio = 0.6f, stiffness = 450f),
+                label = "bubbleScale",
+            )
             Column(
-                modifier = Modifier.fillMaxWidth(if (isUser) 0.85f else 0.94f).widthIn(max = 560.dp),
+                modifier = Modifier.fillMaxWidth(if (isUser) 0.84f else 0.92f).widthIn(max = 560.dp),
                 horizontalAlignment = if (isUser) Alignment.End else Alignment.Start,
-                verticalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(5.dp),
             ) {
-                Surface(
-                    modifier = if (hasAttachments) Modifier.fillMaxWidth() else Modifier,
-                    shape = if (isUser) {
-                        RoundedCornerShape(topStart = 18.dp, topEnd = 6.dp, bottomStart = 18.dp, bottomEnd = 18.dp)
-                    } else {
-                        RoundedCornerShape(topStart = 6.dp, topEnd = 18.dp, bottomStart = 18.dp, bottomEnd = 18.dp)
-                    },
-                    color = when {
-                        isUser -> TodayPalette.UserBubble
-                        isError -> TodayPalette.Danger.container
-                        else -> TodayPalette.CardPure
-                    },
-                    border = BorderStroke(
-                        width = 1.dp,
-                        color = when {
-                            isUser -> Color(0xFFCDE2F8)
-                            isError -> TodayPalette.Danger.border
-                            else -> TodayPalette.BorderSubtle
-                        },
-                    ),
-                ) {
-                    Column(
-                        modifier = Modifier.padding(
-                            start = if (isUser) 14.dp else 15.dp,
-                            end = if (hasAttachments) 10.dp else if (isUser) 14.dp else 15.dp,
-                            top = if (isUser) 10.dp else 12.dp,
-                            bottom = if (hasAttachments) 4.dp else if (isUser) 10.dp else 12.dp,
-                        ),
-                        verticalArrangement = Arrangement.spacedBy(if (hasAttachments) 0.dp else 6.dp),
-                    ) {
-                        if (isError) {
-                            Text(
-                                "提示",
-                                color = TodayPalette.Danger.text,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.SemiBold,
+                Box {
+                    Surface(
+                        modifier = (if (hasAttachments) Modifier.fillMaxWidth() else Modifier)
+                            .graphicsLayer { scaleX = bubbleScale; scaleY = bubbleScale }
+                            .clip(
+                                if (isUser) RoundedCornerShape(topStart = 18.dp, topEnd = 6.dp, bottomStart = 18.dp, bottomEnd = 18.dp)
+                                else RoundedCornerShape(topStart = 6.dp, topEnd = 18.dp, bottomStart = 18.dp, bottomEnd = 18.dp)
                             )
-                        }
-                        if (isUser) {
-                            SelectionContainer {
-                                Text(content, color = TodayPalette.Ink, style = MaterialTheme.typography.bodyLarge)
-                            }
+                            .combinedClickable(
+                                onClick = {},
+                                onLongClick = {
+                                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    bubbleMenuOpen = true
+                                },
+                            ),
+                        shape = if (isUser) {
+                            RoundedCornerShape(topStart = 18.dp, topEnd = 6.dp, bottomStart = 18.dp, bottomEnd = 18.dp)
                         } else {
-                            val parsedWeb = remember(content) { DeepSeekWebTools.splitSourcesFooter(content) }
-                            var sourcesExpanded by remember(content) { mutableStateOf(false) }
-                            ReadableMarkdown(parsedWeb.body)
-                            if (parsedWeb.hasFooter) {
-                                val uriHandler = androidx.compose.ui.platform.LocalUriHandler.current
-                                val shortTime = parsedWeb.fetchedAt.substringAfter(' ', parsedWeb.fetchedAt).take(5)
-                                val engineText = parsedWeb.engineLabel.ifBlank { "联网来源" }
-                                val chipLabel = if (parsedWeb.sources.isNotEmpty()) {
-                                    "$engineText · ${parsedWeb.sources.size} 条" + (if (shortTime.isNotBlank()) " · $shortTime" else "")
-                                } else {
-                                    engineText + (if (shortTime.isNotBlank()) " · $shortTime" else "")
-                                }
-                                Row(
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(10.dp))
-                                        .background(Color(0xFFF3F6FA))
-                                        .clickable(enabled = parsedWeb.sources.isNotEmpty()) { sourcesExpanded = !sourcesExpanded }
-                                        .padding(horizontal = 9.dp, vertical = 4.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                ) {
-                                    Text(
-                                        chipLabel,
-                                        color = TodayPalette.InkSecondary,
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.Medium,
-                                    )
-                                    if (parsedWeb.sources.isNotEmpty()) {
-                                        Text(
-                                            if (sourcesExpanded) "⌃" else "⌄",
-                                            color = TodayPalette.InkSecondary,
-                                            fontSize = 11.sp,
-                                        )
+                            RoundedCornerShape(topStart = 6.dp, topEnd = 18.dp, bottomStart = 18.dp, bottomEnd = 18.dp)
+                        },
+                        color = when {
+                            isUser -> TodayPalette.UserBubble
+                            isError -> TodayPalette.Danger.container
+                            else -> TodayPalette.CardPure
+                        },
+                        border = BorderStroke(
+                            width = if (bubbleMenuOpen) 1.5.dp else 1.dp,
+                            color = when {
+                                bubbleMenuOpen -> TodayPalette.Primary
+                                isUser -> Color(0xFFCDE2F8)
+                                isError -> TodayPalette.Danger.border
+                                else -> TodayPalette.BorderSoft
+                            },
+                        ),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(
+                                start = if (isUser) 14.dp else 15.dp,
+                                end = if (isUser) 14.dp else 15.dp,
+                                top = if (isUser) 10.dp else 11.dp,
+                                bottom = if (isUser) 10.dp else 11.dp,
+                            ),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            if (isError) {
+                                Text(
+                                    "提示",
+                                    color = TodayPalette.Danger.text,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
+                            if (isUser) {
+                                Text(content, color = TodayPalette.Ink, style = MaterialTheme.typography.bodyLarge)
+                            } else {
+                                val parsedWeb = remember(content) { DeepSeekWebTools.splitSourcesFooter(content) }
+                                var sourcesExpanded by remember(content) { mutableStateOf(false) }
+                                ReadableMarkdown(parsedWeb.body)
+                                if (parsedWeb.hasFooter) {
+                                    val uriHandler = androidx.compose.ui.platform.LocalUriHandler.current
+                                    val shortTime = parsedWeb.fetchedAt.substringAfter(' ', parsedWeb.fetchedAt).take(5)
+                                    val engineText = parsedWeb.engineLabel.ifBlank { "联网来源" }
+                                    val chipLabel = if (parsedWeb.sources.isNotEmpty()) {
+                                        "$engineText · ${parsedWeb.sources.size} 条" + (if (shortTime.isNotBlank()) " · $shortTime" else "")
+                                    } else {
+                                        engineText + (if (shortTime.isNotBlank()) " · $shortTime" else "")
                                     }
-                                }
-                                AnimatedVisibility(
-                                    visible = sourcesExpanded && parsedWeb.sources.isNotEmpty(),
-                                    enter = expandVertically(expandFrom = Alignment.Top) + fadeIn(),
-                                    exit = shrinkVertically(shrinkTowards = Alignment.Top) + fadeOut(),
-                                ) {
-                                    Column(
+                                    Row(
                                         modifier = Modifier
-                                            .fillMaxWidth()
                                             .clip(RoundedCornerShape(10.dp))
                                             .background(Color(0xFFF3F6FA))
-                                            .padding(horizontal = 10.dp, vertical = 8.dp),
-                                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                                            .clickable(enabled = parsedWeb.sources.isNotEmpty()) { sourcesExpanded = !sourcesExpanded }
+                                            .padding(horizontal = 9.dp, vertical = 4.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
                                     ) {
-                                        parsedWeb.sources.forEachIndexed { idx, src ->
-                                            val host = src.url.substringAfter("://").substringBefore('/')
-                                            Column(
-                                                modifier = Modifier
-                                                    .fillMaxWidth()
-                                                    .clickable { runCatching { uriHandler.openUri(src.url) } },
-                                            ) {
-                                                Text(
-                                                    "${idx + 1}. ${src.title}",
-                                                    color = TodayPalette.Ink,
-                                                    fontSize = 12.sp,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis,
-                                                )
-                                                Text(
-                                                    host.ifBlank { src.url },
-                                                    color = TodayPalette.Primary,
-                                                    fontSize = 11.sp,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis,
-                                                )
+                                        Text(
+                                            chipLabel,
+                                            color = TodayPalette.InkSecondary,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Medium,
+                                        )
+                                        if (parsedWeb.sources.isNotEmpty()) {
+                                            Text(
+                                                if (sourcesExpanded) "⌃" else "⌄",
+                                                color = TodayPalette.InkSecondary,
+                                                fontSize = 11.sp,
+                                            )
+                                        }
+                                    }
+                                    AnimatedVisibility(
+                                        visible = sourcesExpanded && parsedWeb.sources.isNotEmpty(),
+                                        enter = expandVertically(expandFrom = Alignment.Top) + fadeIn(),
+                                        exit = shrinkVertically(shrinkTowards = Alignment.Top) + fadeOut(),
+                                    ) {
+                                        Column(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clip(RoundedCornerShape(10.dp))
+                                                .background(Color(0xFFF3F6FA))
+                                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                                        ) {
+                                            parsedWeb.sources.forEachIndexed { idx, src ->
+                                                val host = src.url.substringAfter("://").substringBefore('/')
+                                                Column(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .clickable { runCatching { uriHandler.openUri(src.url) } },
+                                                ) {
+                                                    Text(
+                                                        "${idx + 1}. ${src.title}",
+                                                        color = TodayPalette.Ink,
+                                                        fontSize = 12.sp,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                    )
+                                                    Text(
+                                                        host.ifBlank { src.url },
+                                                        color = TodayPalette.Primary,
+                                                        fontSize = 11.sp,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                    )
+                                                }
                                             }
                                         }
                                     }
                                 }
-                            }
-                            val inlineCard = remember(content) { if (!isError) InteractiveCardExtractor.extractPrimaryCard(content) else null }
-                            val showActionRow = !isError && (inlineCard != null || (onQuoteReply != null && content.length >= 8))
-                            if (showActionRow) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth().padding(top = 2.dp),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    if (inlineCard != null && onPreviewHtml != null) {
-                                        Surface(
-                                            color = TodayPalette.PrimaryContainer,
-                                            shape = RoundedCornerShape(8.dp),
-                                            modifier = Modifier.clip(RoundedCornerShape(8.dp)).clickable { onPreviewHtml(content) },
-                                        ) {
-                                            Text(
-                                                if (inlineCard.kind == "a2ui") "🧩 打开交互卡片" else "🌐 预览交互页面",
-                                                color = TodayPalette.Primary,
-                                                fontSize = 11.sp,
-                                                fontWeight = FontWeight.Medium,
-                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                                            )
-                                        }
-                                    }
-                                    if (onQuoteReply != null && content.length >= 8) {
+                                val inlineCard = remember(content) { if (!isError) InteractiveCardExtractor.extractPrimaryCard(content) else null }
+                                if (inlineCard != null && onPreviewHtml != null) {
+                                    Surface(
+                                        color = TodayPalette.PrimaryContainer,
+                                        shape = RoundedCornerShape(8.dp),
+                                        modifier = Modifier.padding(top = 2.dp).clip(RoundedCornerShape(8.dp)).clickable { onPreviewHtml(content) },
+                                    ) {
                                         Text(
-                                            "引用",
-                                            color = TodayPalette.Muted,
+                                            if (inlineCard.kind == "a2ui") "🧩 打开交互卡片" else "🌐 预览交互页面",
+                                            color = TodayPalette.Primary,
                                             fontSize = 11.sp,
-                                            modifier = Modifier
-                                                .clip(RoundedCornerShape(6.dp))
-                                                .clickable { onQuoteReply(content.take(120)) }
-                                                .padding(horizontal = 6.dp, vertical = 3.dp),
+                                            fontWeight = FontWeight.Medium,
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
                                         )
                                     }
                                 }
                             }
-                        }
-                        if (hasAttachments) {
-                            val alarmAction = attachedGroups.asSequence()
-                                .flatMap { it.operations.asSequence() }
-                                .mapNotNull { it.notice.alarmAction }
-                                .firstOrNull()
-                            if (alarmAction != null && onTriggerAlarmAction != null) {
-                                val actionLabel = when {
-                                    alarmAction.needsEnable && alarmAction.isTimer ->
-                                        "⏱ 开启并启动 ${SystemAlarmConnector.formatDuration(alarmAction.seconds)} 倒计时"
-                                    alarmAction.needsEnable ->
-                                        "⏰ 开启并设置 %02d:%02d 系统闹钟".format(alarmAction.hour, alarmAction.minute)
-                                    alarmAction.isTimer ->
-                                        "⏱ 打开系统计时器"
-                                    else ->
-                                        "⏰ 在系统时钟查看 %02d:%02d 闹钟".format(alarmAction.hour, alarmAction.minute)
-                                }
-                                FilledTonalButton(
-                                    onClick = { onTriggerAlarmAction(alarmAction) },
-                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                                    modifier = Modifier.padding(top = 6.dp, bottom = 2.dp).defaultMinSize(minHeight = 34.dp),
-                                ) {
-                                    Text(actionLabel, style = MaterialTheme.typography.labelLarge)
-                                }
-                            }
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.End),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                attachedGroups.forEach { group ->
-                                    val expanded = isGroupExpanded?.invoke(group.id) ?: (localExpanded[group.id] == true)
-                                    AttachedCategoryBadge(
-                                        group = group,
-                                        expanded = expanded,
-                                        onToggle = {
-                                            val next = !expanded
-                                            if (onToggleGroup != null) onToggleGroup(group.id, next) else localExpanded[group.id] = next
-                                        },
-                                    )
+                            if (hasAttachments) {
+                                val alarmAction = attachedGroups.asSequence()
+                                    .flatMap { it.operations.asSequence() }
+                                    .mapNotNull { it.notice.alarmAction }
+                                    .firstOrNull()
+                                if (alarmAction != null && onTriggerAlarmAction != null) {
+                                    val actionLabel = when {
+                                        alarmAction.needsEnable && alarmAction.isTimer ->
+                                            "⏱ 开启并启动 ${SystemAlarmConnector.formatDuration(alarmAction.seconds)} 倒计时"
+                                        alarmAction.needsEnable ->
+                                            "⏰ 开启并设置 %02d:%02d 系统闹钟".format(alarmAction.hour, alarmAction.minute)
+                                        alarmAction.isTimer ->
+                                            "⏱ 打开系统计时器"
+                                        else ->
+                                            "⏰ 在系统时钟查看 %02d:%02d 闹钟".format(alarmAction.hour, alarmAction.minute)
+                                    }
+                                    FilledTonalButton(
+                                        onClick = { onTriggerAlarmAction(alarmAction) },
+                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                        modifier = Modifier.padding(top = 4.dp).defaultMinSize(minHeight = 34.dp),
+                                    ) {
+                                        Text(actionLabel, style = MaterialTheme.typography.labelLarge)
+                                    }
                                 }
                             }
                         }
                     }
+                    DropdownMenu(expanded = bubbleMenuOpen, onDismissRequest = { bubbleMenuOpen = false }) {
+                        DropdownMenuItem(
+                            text = { Text("复制内容") },
+                            onClick = {
+                                val copyBody = if (isUser) content else DeepSeekWebTools.splitSourcesFooter(content).body
+                                clipboard.setText(AnnotatedString(copyBody))
+                                bubbleMenuOpen = false
+                            },
+                        )
+                        if (onQuoteReply != null && content.length >= 2) {
+                            DropdownMenuItem(
+                                text = { Text("引用回复") },
+                                onClick = {
+                                    onQuoteReply(content.take(120))
+                                    bubbleMenuOpen = false
+                                },
+                            )
+                        }
+                    }
                 }
                 if (hasAttachments) {
+                    val primaryTone = groupTone(attachedGroups.first())
+                    val anyExpanded = attachedGroups.any { g -> isGroupExpanded?.invoke(g.id) ?: (localExpanded[g.id] == true) }
+                    val summaryLabel = remember(attachedGroups) { compactReceiptSummary(attachedGroups) }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(Color(0xFFF3F7FC))
+                            .border(1.dp, TodayPalette.BorderSoft, RoundedCornerShape(10.dp))
+                            .clickable {
+                                val targetExpanded = !anyExpanded
+                                attachedGroups.forEach { g ->
+                                    if (onToggleGroup != null) onToggleGroup(g.id, targetExpanded) else localExpanded[g.id] = targetExpanded
+                                }
+                            }
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(7.dp),
+                    ) {
+                        Box(Modifier.size(6.5.dp).background(primaryTone.dot, CircleShape))
+                        Text(
+                            text = summaryLabel,
+                            color = TodayPalette.InkSecondary,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Text(
+                            text = if (anyExpanded) "收起 ▴" else "详情 ▾",
+                            color = TodayPalette.Primary,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                    }
                     attachedGroups.forEach { group ->
                         val expanded = isGroupExpanded?.invoke(group.id) ?: (localExpanded[group.id] == true)
                         AnimatedVisibility(
@@ -816,6 +904,18 @@ internal fun TodayMessage(
                                         onOpenTask = onOpenTask,
                                         onOpenSchedules = onOpenSchedules,
                                         onTriggerAlarmAction = onTriggerAlarmAction,
+                                        canUndoTodo = op.notice.kind == ChatNoticeKind.TODO &&
+                                            replyOperationId.isNotBlank() &&
+                                            onUndoOperation != null &&
+                                            op.notice.detail.contains("待办已保存"),
+                                        canUndoMemory = op.notice.kind == ChatNoticeKind.MEMORY &&
+                                            replyOperationId.isNotBlank() &&
+                                            onUndoOperation != null &&
+                                            (op.notice.detail.contains("记忆已保存") || op.notice.detail.contains("记忆已更新")),
+                                        onUndo = if (onUndoOperation != null && replyOperationId.isNotBlank()) {
+                                            { onUndoOperation(replyOperationId, op.notice.kind) }
+                                        } else null,
+                                        onOpenToday = onOpenToday,
                                     )
                                 }
                             }
@@ -917,6 +1017,10 @@ private fun AttachedOperationCard(
     onOpenTask: ((String) -> Unit)?,
     onOpenSchedules: (() -> Unit)? = null,
     onTriggerAlarmAction: ((ChatAlarmAction) -> Unit)? = null,
+    canUndoTodo: Boolean = false,
+    canUndoMemory: Boolean = false,
+    onUndo: (() -> Unit)? = null,
+    onOpenToday: (() -> Unit)? = null,
 ) {
     when (notice.kind) {
         ChatNoticeKind.RESULT -> {
@@ -1140,6 +1244,28 @@ private fun AttachedOperationCard(
                                 modifier = Modifier.defaultMinSize(minHeight = 34.dp),
                             ) {
                                 Text(btnText, style = MaterialTheme.typography.labelLarge)
+                            }
+                        }
+                    }
+                    if ((canUndoTodo || canUndoMemory) && onUndo != null || (notice.kind == ChatNoticeKind.TODO && onOpenToday != null)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.End,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            if (notice.kind == ChatNoticeKind.TODO && onOpenToday != null) {
+                                TextButton(
+                                    onClick = onOpenToday,
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                    modifier = Modifier.height(30.dp),
+                                ) { Text("查看今日页", fontSize = 12.sp) }
+                            }
+                            if ((canUndoTodo || canUndoMemory) && onUndo != null) {
+                                TextButton(
+                                    onClick = onUndo,
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                    modifier = Modifier.height(30.dp),
+                                ) { Text("撤销本次写入", fontSize = 12.sp, color = TodayPalette.Danger.text) }
                             }
                         }
                     }

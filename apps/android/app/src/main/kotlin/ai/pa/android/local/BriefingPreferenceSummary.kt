@@ -34,6 +34,8 @@ internal class TodayFoldPrefs(context: Context) {
         const val KEY_TODOS = "todos_expanded"
         const val KEY_ALARMS = "alarms_expanded"
         const val KEY_WIDGETS = "widgets_expanded"
+        const val KEY_INTERACTIVE_CARDS = "interactive_cards_expanded"
+        const val KEY_DONE_TODOS = "done_todos_expanded"
     }
 }
 

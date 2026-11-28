@@ -16,6 +16,7 @@ internal object ExecutionPolicy {
 
     fun todoAllowed(source: String): Boolean =
         !isAssistantComplaintOrNegation(source) &&
+            detectDirectTodoMutation(source) == null &&
             !Regex("不要(?:记录|提醒|添加|定|设)|别(?:记录|提醒|添加|定|设)|只是举例|测试数据").containsMatchIn(source) &&
             Regex("待办|提醒|记得|记一下|记下|记录|安排|闹钟|定个|定一个|设个|设一个|叫我|喊我|叫醒|倒计时|备忘|todo|remind|alarm|timer|add .*task", RegexOption.IGNORE_CASE).containsMatchIn(source)
 
@@ -206,6 +207,139 @@ internal object ExecutionPolicy {
             Regex("\\d+").findAll(d.title).any { m -> !p.title.contains(m.value) }
         }
     }
+
+    /**
+     * Parses unnumbered colloquial multi-item todo commands such as
+     * `记为待办：明天交高数、买牛奶` or `提醒我交数电实验3和实验4、买牛奶` without splitting
+     * embedded item digits or short `A和B` compounds.
+     */
+    fun extractDirectUnnumberedTodos(source: String): List<ChatPlanCodec.TodoSpec> {
+        val trimmed = source.trim()
+        if (trimmed.isEmpty() || isAssistantComplaintOrNegation(trimmed) || detectDirectTodoMutation(trimmed) != null ||
+            scheduleAllowed(trimmed) || shortOnly(trimmed) || !todoAllowed(trimmed)
+        ) {
+            return emptyList()
+        }
+        if (Regex("喜欢|口味|偏好|爱吃").containsMatchIn(trimmed)) return emptyList()
+        if (Regex("取消|删除|去掉|不用(?:再)?提醒|有什么|有哪些|几个|几条|看看|查看|列出|帮我查|怎么|如何|能不能|可以吗|吗[？?]?$|呢[？?]?$|[？?]$").containsMatchIn(trimmed)) {
+            return emptyList()
+        }
+        if (extractDirectNumberedTodos(trimmed).size >= 2) return emptyList()
+        val hasExplicitVerb = Regex("提醒我|记得提醒|记(?:个|一条|一下|下|为|成)?待办|添加待办|加个待办|待办[：:]", RegexOption.IGNORE_CASE).containsMatchIn(trimmed)
+        if (!hasExplicitVerb) return emptyList()
+
+        val lead = reminderText(trimmed)
+        var body = trimmed
+        if (lead.isNotEmpty()) body = body.replace(lead, " ")
+        body = body.replaceFirst(
+            Regex("^(?:请|麻烦|可以|帮我|帮忙)?(?:(?:记(?:个|一条|一下|下|为|成)?待办|添加待办|加个待办|待办)[：:\\s]*|(?:记得|别忘了)?提醒(?:一下)?我[：:，,\\s]*)"),
+            "",
+        ).trim()
+
+        // Require explicit multi-item separators rather than arbitrary prose commas.
+        if (!Regex("[、；;\\n]|，(?:顺便|还有|以及|再|并且|另外)").containsMatchIn(body)) return emptyList()
+        val rawParts = body.split(Regex("(?:[、；;\\n]|，(?:顺便|还有|以及|再|并且|另外))+"))
+            .map { it.trim().trim('，', ',', '。', '；', ';', '、', ' ') }
+            .filter { it.isNotEmpty() }
+        if (rawParts.size < 2) return emptyList()
+
+        val firstDueAtStart = rawParts.firstOrNull()?.let { first ->
+            val span = TodoTimeResolver.extractTimeSpan(first)
+            if (span.isNotEmpty() && first.startsWith(span)) span else ""
+        }.orEmpty()
+
+        val specs = mutableListOf<ChatPlanCodec.TodoSpec>()
+        for (part in rawParts.take(5)) {
+            val cleanPart = part
+                .replace(Regex("(?:顺便|还有|以及|再)?(?:提醒一下我|提醒我|提醒)$"), "")
+                .trim('，', ',', '。', '；', ';', '、', ' ')
+            if (cleanPart.length < 2) continue
+            val itemDue = TodoTimeResolver.extractTimeSpan(cleanPart)
+            var title = cleanPart
+            if (itemDue.isNotEmpty()) {
+                val stripped = cleanPart.replace(itemDue, " ").replace(Regex("\\s+"), " ").trim('，', ',', '。', '；', ';', '、', ' ')
+                if (stripped.length >= 2) title = stripped
+            }
+            title = title.take(120)
+            if (title.length < 2 || !todoGrounded(title, trimmed)) continue
+            specs += ChatPlanCodec.TodoSpec(title = title, due = itemDue.ifBlank { firstDueAtStart })
+        }
+        return if (specs.size >= 2) specs else emptyList()
+    }
+
+    /**
+     * Detects natural-language requests in chat to delete, complete, reopen, reschedule,
+     * or rename an existing todo item.
+     */
+    fun detectDirectTodoMutation(source: String): ChatPlanCodec.TodoActionSpec? {
+        val trimmed = source.trim().trimEnd('。', '！', '!', ' ', '\t')
+        if (trimmed.isEmpty() || Regex("[？?]$|有什么|有哪些|几个|几条").containsMatchIn(trimmed)) return null
+
+        fun cleanTarget(raw: String): String {
+            val cleaned = raw.trim()
+                .removePrefix("把").removePrefix("将")
+                .replace(Regex("(?:这条|这个|那条|那个|刚才(?:那条|那个)?|刚才的|上面(?:那条|的)?|最后一条|最后的)?待办(?:事项)?(?:的标题|的时间|标题|时间)?$"), "")
+                .trim('「', '」', '"', '“', '”', '的', ' ', '，', ',')
+            return if (cleaned.isBlank() || Regex("^(?:刚刚|刚才|上面|前面|这|那|最近|上一条|最后一条|它)$").matches(cleaned)) "recent" else cleaned
+        }
+
+        // 1. Delete / remove existing todo (strictly require explicit verb + todo target or deictic todo).
+        val deleteRecent = Regex("^(?:把|将)?(?:刚才|刚刚|上面|前面|最后|这|那)(?:那条|一条|那个|的)?待办(?:事项)?(?:给)?(?:删掉|删除|移除|取消掉?|去掉)$")
+        if (deleteRecent.matches(trimmed)) {
+            return ChatPlanCodec.TodoActionSpec(action = "delete", target = "recent")
+        }
+        val deletePrefix = Regex("^(?:请|帮我|麻烦)?(?:删掉|删除|移除|取消)(?:刚才|刚刚|那条|这条)?(?:的)?(.{1,60}?)$").find(trimmed)
+        if (deletePrefix != null && Regex("待办|刚才|刚刚").containsMatchIn(trimmed)) {
+            val t = cleanTarget(deletePrefix.groupValues[1])
+            return ChatPlanCodec.TodoActionSpec(action = "delete", target = t)
+        }
+        val deleteBa = Regex("^(?:请|帮我|麻烦)?(?:把|将)(.{1,60}?)(?:给)?(?:删掉|删除|移除)(?:了|吧)?$").find(trimmed)
+        if (deleteBa != null && !Regex("记忆|资料|文件|日程|闹钟|历史").containsMatchIn(trimmed)) {
+            val rawT = deleteBa.groupValues[1]
+            if (Regex("待办|刚才|刚刚|那条|这条").containsMatchIn(rawT)) {
+                return ChatPlanCodec.TodoActionSpec(action = "delete", target = cleanTarget(rawT))
+            }
+        }
+
+        // 2. Complete / mark done existing todo.
+        val completeRecent = Regex("^(?:把|将)?(?:刚才|刚刚|上面|最后|这|那)(?:那条|一条|那个|的)?待办(?:事项)?(?:标为?|标记为?|标成|设为)?(?:已完成|完成)(?:了|吧)?$")
+        if (completeRecent.matches(trimmed)) {
+            return ChatPlanCodec.TodoActionSpec(action = "complete", target = "recent")
+        }
+        val completeNamed = Regex("^(?:请|帮我|麻烦)?(?:把|将)(.{1,60}?)(?:的?待办)?(?:标为?|标记为?|标成|设为)(?:已)?完成(?:了|吧)?$").find(trimmed)
+        if (completeNamed != null) {
+            return ChatPlanCodec.TodoActionSpec(action = "complete", target = cleanTarget(completeNamed.groupValues[1]))
+        }
+
+        // 3. Reopen completed todo.
+        val reopenMatch = Regex("^(?:请|帮我|麻烦)?(?:把|将)(.{1,60}?)(?:的?待办)?(?:恢复为?未完成|重新打开|标为?未完成)(?:吧)?$").find(trimmed)
+        if (reopenMatch != null) {
+            return ChatPlanCodec.TodoActionSpec(action = "reopen", target = cleanTarget(reopenMatch.groupValues[1]))
+        }
+
+        // 4. Reschedule todo due time.
+        val rescheduleMatch = Regex("^(?:请|帮我|麻烦)?(?:把|将)(.{1,60}?)(?:的?待办)?(?:的时间|截止时间)?(?:改到|调整到|推迟到|延后到|挪到|改为|改成)(.{1,60})$").find(trimmed)
+        if (rescheduleMatch != null && !Regex("记忆|资料|文件|标题").containsMatchIn(trimmed)) {
+            val rawTarget = rescheduleMatch.groupValues[1]
+            val rhs = rescheduleMatch.groupValues[2].trim('「', '」', '"', ' ', '吧')
+            val timeSpan = TodoTimeResolver.extractTimeSpan(rhs)
+            val resolved = if (timeSpan.isNotEmpty() || TodoTimeResolver.resolve(rhs).isNotBlank()) timeSpan.ifBlank { rhs } else ""
+            if (resolved.isNotEmpty() && !Regex("记忆|资料").containsMatchIn(rawTarget)) {
+                return ChatPlanCodec.TodoActionSpec(action = "reschedule", target = cleanTarget(rawTarget), due = resolved)
+            }
+        }
+
+        // 5. Rename todo title.
+        val renameMatch = Regex("^(?:请|帮我|麻烦)?(?:把|将)(.{1,60}?)(?:的?待办)?(?:的?标题)?(?:改名为?|重命名为?|改成)(.{1,80})$").find(trimmed)
+        if (renameMatch != null && !Regex("记忆|资料|文件").containsMatchIn(trimmed)) {
+            val rawTarget = renameMatch.groupValues[1]
+            val newTitle = renameMatch.groupValues[2].trim('「', '」', '"', '“', '”', ' ', '吧')
+            if (newTitle.length >= 2 && Regex("待办|标题|刚才|刚刚").containsMatchIn(rawTarget)) {
+                return ChatPlanCodec.TodoActionSpec(action = "rename", target = cleanTarget(rawTarget), newTitle = newTitle)
+            }
+        }
+        return null
+    }
     fun todoGrounded(title: String, source: String): Boolean {
         if (Regex("喜欢|口味|偏好|爱吃").containsMatchIn(title)) return false
         val target = compact(title.replace(Regex("我|要"), "")).lowercase()
@@ -312,6 +446,14 @@ internal object ExecutionPolicy {
         if (Regex("闹钟|叫醒|倒计时|alarm|timer", RegexOption.IGNORE_CASE).containsMatchIn(source)) {
             return "准时提醒"
         }
+        // Explicit "at the time" phrasing or sub-day countdowns ("半小时后提醒我喝水") schedule on time.
+        if (Regex("到点提醒|按时提醒|到时候提醒").containsMatchIn(source)) {
+            return "准时提醒"
+        }
+        val subDayOffset = Regex("(?:(?<!\\d)(?:\\d{1,3}|[一二三四五六七八九十两]+)\\s*个?(?:分钟|分|小时|钟头)|半个?(?:小时|钟头)|一刻钟)(?:以?后|之后|后)")
+        if (Regex("提醒|remind", RegexOption.IGNORE_CASE).containsMatchIn(source) && subDayOffset.containsMatchIn(source)) {
+            return "准时提醒"
+        }
         return ""
     }
     fun scheduleAllowed(source: String): Boolean =
@@ -393,6 +535,16 @@ internal object ExecutionPolicy {
                 "已记下这 ${batchCount} 项待办，可在今日页查看或补充提醒时间。"
             receipts.any { it.startsWith("待办已保存：") } ->
                 "已记下待办，可在今日页查看或补充提醒时间。"
+            receipts.any { it.startsWith("已删除待办：") } ->
+                "已为你删除对应待办（已归档，点回执可撤销）。"
+            receipts.any { it.startsWith("已完成待办：") } ->
+                "已将对应待办标记为完成。"
+            receipts.any { it.startsWith("已修改待办") } ->
+                "已更新对应待办信息。"
+            receipts.any { it.startsWith("找到多条相关待办") } ->
+                receipts.first { it.startsWith("找到多条相关待办") }
+            receipts.any { it.startsWith("未找到匹配的待办") } ->
+                receipts.first { it.startsWith("未找到匹配的待办") }
             receipts.any { it.startsWith("待办未保存：缺少明确记录请求") } ->
                 "如需记为待办并开启提醒，直接回复「提醒我」或「记为待办」即可。"
             receipts.any { it.startsWith("待办未保存：") } ->

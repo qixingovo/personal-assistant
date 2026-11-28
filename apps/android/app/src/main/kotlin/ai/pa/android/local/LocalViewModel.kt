@@ -11,6 +11,7 @@ import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.*
@@ -317,6 +318,14 @@ internal class LocalViewModel @JvmOverloads constructor(app: Application, val ru
     private val pendingTodoToggles = linkedMapOf<String, Pair<Boolean, String>>()
     private val queuedTodoOps = ArrayDeque<Pair<String, Boolean>>()
     private var todoDrainJob: Job? = null
+    data class UndoToastState(
+        val id: String,
+        val message: String,
+        val actionLabel: String = "撤销",
+        val onUndo: () -> Unit,
+    )
+    var undoToast by mutableStateOf<UndoToastState?>(null); private set
+    private var undoDismissJob: Job? = null
     var error by mutableStateOf<String?>(null)
     var tab by mutableIntStateOf(0)
     var openMemoryHub by mutableStateOf(false)
@@ -1958,6 +1967,114 @@ internal class LocalViewModel @JvmOverloads constructor(app: Application, val ru
         store.updateTodoDue(id, due.trim(), dueAt.trim())
         ReminderSettings(getApplication()).clearTodoSnooze(id)
         LocalReminderScheduler.syncAll(getApplication(), store)
+    }
+
+    fun showUndoToast(message: String, actionLabel: String = "撤销", onUndo: () -> Unit) {
+        val toastId = java.util.UUID.randomUUID().toString()
+        undoDismissJob?.cancel()
+        undoToast = UndoToastState(toastId, message, actionLabel, onUndo)
+        undoDismissJob = viewModelScope.launch {
+            delay(5_500L)
+            if (undoToast?.id == toastId) undoToast = null
+        }
+    }
+
+    fun dismissUndoToast() {
+        undoDismissJob?.cancel()
+        undoToast = null
+    }
+
+    fun updateTodoTitle(id: String, title: String) = action {
+        val clean = title.trim()
+        require(clean.isNotEmpty()) { "请填写待办标题" }
+        store.updateTodoTitle(id, clean)
+        LocalReminderScheduler.syncAll(getApplication(), store)
+    }
+
+    fun deleteTodoWithUndo(id: String) {
+        if (busy || diagnosing) return
+        busy = true
+        viewModelScope.launch {
+            try {
+                val backup = withContext(Dispatchers.IO) {
+                    val b = store.deleteTodo(id)
+                    ReminderSettings(getApplication()).clearTodoSnooze(id)
+                    InAppReminderBus.dismissForItem(ReminderKind.TODO, id)
+                    SystemOverlayReminderBubble.dismissForItem(ReminderKind.TODO, id)
+                    LocalReminderScheduler.syncAll(getApplication(), store)
+                    b
+                }
+                refresh()
+                showUndoToast("已删除「${backup.title.take(18)}」") {
+                    restoreDeletedTodo(backup)
+                }
+            } catch (e: Exception) {
+                error = e.message ?: "删除待办失败"
+            } finally {
+                busy = false
+            }
+        }
+    }
+
+    fun restoreDeletedTodo(backup: LocalStore.DeletedTodoBackup) {
+        dismissUndoToast()
+        action {
+            store.restoreTodo(backup)
+            LocalReminderScheduler.syncAll(getApplication(), store)
+        }
+    }
+
+    fun undoChatOperation(replyOperationId: String, kind: ChatNoticeKind) {
+        val opId = replyOperationId.removeSuffix(":reply").trim()
+        if (opId.isBlank() || busy || diagnosing) return
+        busy = true
+        viewModelScope.launch {
+            try {
+                when (kind) {
+                    ChatNoticeKind.TODO -> {
+                        val backups = withContext(Dispatchers.IO) {
+                            val list = store.undoTodosByOperation(opId)
+                            list.forEach { ReminderSettings(getApplication()).clearTodoSnooze(it.id) }
+                            LocalReminderScheduler.syncAll(getApplication(), store)
+                            list
+                        }
+                        refresh()
+                        if (backups.isNotEmpty()) {
+                            val msg = if (backups.size == 1) "已撤销待办「${backups.single().title.take(16)}」" else "已撤销 ${backups.size} 项待办"
+                            showUndoToast(msg, "恢复") {
+                                dismissUndoToast()
+                                action {
+                                    backups.forEach { store.restoreTodo(it) }
+                                    LocalReminderScheduler.syncAll(getApplication(), store)
+                                }
+                            }
+                        } else {
+                            error = "对应待办已不存在或此前已处理"
+                        }
+                    }
+                    ChatNoticeKind.MEMORY -> {
+                        val undoneCount = withContext(Dispatchers.IO) {
+                            val matched = store.snapshot().rows("proposals").filter {
+                                it.str("operation_id").startsWith("$opId:memory:") && it.str("status") == "applied"
+                            }
+                            matched.forEach { store.undoMemory(it.str("id")) }
+                            matched.size
+                        }
+                        refresh()
+                        if (undoneCount > 0) {
+                            showUndoToast("已撤销本轮保存的 $undoneCount 条资料记录", "知道了") { dismissUndoToast() }
+                        } else {
+                            error = "该条资料此前已撤销或已更新"
+                        }
+                    }
+                    else -> {}
+                }
+            } catch (e: Exception) {
+                error = e.message ?: "撤销失败"
+            } finally {
+                busy = false
+            }
+        }
     }
     private fun applyTodoOverlay(snapshot: JsonObject): JsonObject {
         if (pendingTodoToggles.isEmpty()) return snapshot
