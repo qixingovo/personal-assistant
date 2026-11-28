@@ -12,6 +12,7 @@ internal object ChatPlanCodec {
     data class AlarmSpec(val hour: Int, val minute: Int, val label: String, val dayOffset: Int = 0)
     data class TimerSpec(val seconds: Int, val label: String)
     data class PcActionSpec(val action: String, val args: JsonObject = JsonObject(emptyMap()), val reason: String = "")
+    data class PhoneActionSpec(val goal: String, val preset: String = "", val mode: String = "")
     data class Plan(
         val reply: String,
         val tasks: List<TaskSpec> = emptyList(),
@@ -25,6 +26,7 @@ internal object ChatPlanCodec {
         val timers: List<TimerSpec> = emptyList(),
         val pcAction: PcActionSpec? = null,
         val todoActions: List<TodoActionSpec> = emptyList(),
+        val phoneAction: PhoneActionSpec? = null,
     )
 
     fun decode(raw: String): Plan {
@@ -46,14 +48,23 @@ internal object ChatPlanCodec {
                 )
             } else null
         }
+        val phoneActionObj = root["phone_action"] as? JsonObject
+        val phoneAction = phoneActionObj?.let { obj ->
+            val goal = obj.text("goal").trim().take(400)
+            val preset = obj.text("preset").trim().take(60)
+            val mode = obj.text("mode").trim().lowercase().take(20)
+            if (goal.isNotEmpty() || preset.isNotEmpty()) {
+                PhoneActionSpec(goal = goal, preset = preset, mode = mode)
+            } else null
+        }
         val emptyOrAbsent = { key: String ->
             val v = root[key]
             v == null || (v is JsonArray && v.isEmpty())
         }
-        if ((webSearch.isNotEmpty() || webFetch.isNotEmpty() || pcAction != null) &&
+        if ((webSearch.isNotEmpty() || webFetch.isNotEmpty() || pcAction != null || phoneAction != null) &&
             listOf("tasks", "memory", "todos", "schedules", "alarms", "timers", "todo_actions").all(emptyOrAbsent)
         ) {
-            return Plan(reply = root.text("reply"), webSearch = webSearch, webFetch = webFetch, pcAction = pcAction)
+            return Plan(reply = root.text("reply"), webSearch = webSearch, webFetch = webFetch, pcAction = pcAction, phoneAction = phoneAction)
         }
         val reply = root.textOrNull("reply") ?: throw IllegalArgumentException("MODEL_FORMAT")
         if (root["tasks"] !is JsonArray || root["memory"] !is JsonArray || root["todos"] !is JsonArray) throw IllegalArgumentException("MODEL_FORMAT")
@@ -127,7 +138,7 @@ internal object ChatPlanCodec {
                 TodoActionSpec(action = act, target = target, due = due, newTitle = newTitle)
             } else null
         }
-        return Plan(reply, tasks, memories, todos, issues, schedules, webSearch, webFetch, alarms, timers, pcAction, todoActions)
+        return Plan(reply, tasks, memories, todos, issues, schedules, webSearch, webFetch, alarms, timers, pcAction, todoActions, phoneAction)
     }
 
     fun validMemoryPath(path: String): Boolean = path == "profile.md" ||

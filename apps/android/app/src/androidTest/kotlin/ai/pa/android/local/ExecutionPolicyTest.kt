@@ -220,5 +220,79 @@ class ExecutionPolicyTest : InstrumentationTestCase() {
         assertEquals(1, actionPlan.todoActions.size)
         assertEquals("delete", actionPlan.todoActions.single().action)
         assertEquals("recent", actionPlan.todoActions.single().target)
+
+        // 0.19.0: Phone Agent scripts, safety policy, fingerprint, and phone_action plan decoding
+        val validScriptJson = """
+            [
+              {"action":"open_app","text":"菜鸟"},
+              {"action":"wait_for_text","target_text":"取件","timeout_ms":4000},
+              {"action":"if_exists","target_text":"查看详情","then_steps":[{"action":"click_text","target_text":"查看详情"}]},
+              {"action":"repeat","repeat_count":2,"then_steps":[{"action":"swipe","direction":"down"},{"action":"read_screen"}]},
+              {"action":"tap_xy","x":500,"y":320}
+            ]
+        """.trimIndent()
+        val parsedSteps = PhoneAgentScriptCodec.parseSteps(validScriptJson).getOrThrow()
+        assertEquals(5, parsedSteps.size)
+        assertEquals("open_app", parsedSteps[0].action)
+        assertEquals(2, parsedSteps[3].repeatCount)
+        val roundTrip = PhoneAgentScriptCodec.parseSteps(PhoneAgentScriptCodec.encodeSteps(parsedSteps)).getOrThrow()
+        assertEquals(parsedSteps.size, roundTrip.size)
+
+        assertTrue(PhoneAgentScriptCodec.parseSteps("""[{"action":"tap_xy","x":1500,"y":300}]""").isFailure)
+        assertTrue(PhoneAgentScriptCodec.parseSteps("""[{"action":"repeat","repeat_count":9,"then_steps":[{"action":"back"}]}]""").isFailure)
+        assertTrue(PhoneAgentScriptCodec.parseSteps("""[{"action":"open_uri","text":"file:///etc/passwd"}]""").isFailure)
+
+        val scriptPlanner = PhoneAgentScriptCodec.parsePlannerResponse(
+            """```json
+            {"say":"正在为你打开菜鸟并采集取件码","mode":"script","script_name":"查菜鸟","steps":[{"action":"open_app","text":"菜鸟"},{"action":"read_screen"}]}
+            ```""",
+        )
+        assertEquals("script", scriptPlanner.responseMode)
+        assertEquals("查菜鸟", scriptPlanner.scriptName)
+        assertEquals(2, scriptPlanner.steps.size)
+
+        val visionStep = PhoneAgentScriptCodec.parsePlannerResponse(
+            """{"say":"点击图中目标","action":"tap_xy","x":480,"y":620}""",
+        )
+        assertEquals("step", visionStep.responseMode)
+        assertEquals("tap_xy", visionStep.singleAction?.action)
+        assertEquals(480, visionStep.singleAction?.x)
+
+        assertTrue(PhoneAgentSafety.isStepHighRisk(PhoneScriptStep(action = "click_text", targetText = "立即支付")))
+        assertTrue(PhoneAgentSafety.isStepHighRisk(PhoneScriptStep(action = "open_uri", text = "tel:10086")))
+        assertFalse(PhoneAgentSafety.isStepHighRisk(PhoneScriptStep(action = "read_screen", note = "读屏")))
+        assertTrue(PhoneAgentSafety.isSensitiveBlocked("请输入短信验证码"))
+        assertFalse(
+            PhoneAgentSafety.containsMutatingSteps(
+                listOf(PhoneScriptStep(action = "read_screen"), PhoneScriptStep(action = "wait_for_text", targetText = "OK")),
+            ),
+        )
+        assertTrue(
+            PhoneAgentSafety.containsMutatingSteps(
+                listOf(PhoneScriptStep(action = "repeat", repeatCount = 2, thenSteps = listOf(PhoneScriptStep(action = "click_text", targetText = "更多")))),
+            ),
+        )
+
+        val dumpA = StructuredScreenDump(
+            packageName = "com.example.app",
+            appName = "示例应用",
+            nodes = listOf(
+                CapturedUiNode(1, "按钮", "确定", "", true, false, android.graphics.Rect(10, 20, 110, 80), viewId = "btn_ok", normX = 500, normY = 200),
+            ),
+        )
+        val dumpB = dumpA.copy(
+            nodes = listOf(
+                CapturedUiNode(1, "按钮", "完成", "", true, false, android.graphics.Rect(10, 20, 110, 80), viewId = "btn_ok", normX = 500, normY = 200),
+            ),
+        )
+        assertEquals(dumpA.fingerprint(), dumpA.copy().fingerprint())
+        assertTrue(dumpA.fingerprint() != dumpB.fingerprint())
+
+        val phonePlan = ChatPlanCodec.decode(
+            """{"reply":"","tasks":[],"memory":[],"todos":[],"phone_action":{"goal":"打开菜鸟查快递","preset":"查菜鸟快递","mode":"script"}}""",
+        )
+        assertNotNull(phonePlan.phoneAction)
+        assertEquals("查菜鸟快递", phonePlan.phoneAction!!.preset)
+        assertEquals("script", phonePlan.phoneAction!!.mode)
     }
 }

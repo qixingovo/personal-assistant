@@ -12,7 +12,7 @@ import android.graphics.Rect
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
-import android.os.Bundle
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
@@ -23,11 +23,11 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.WindowManager
-import android.view.accessibility.AccessibilityNodeInfo
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -44,12 +44,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.booleanOrNull
-import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.intOrNull
+import kotlinx.coroutines.withTimeoutOrNull
+import java.security.MessageDigest
 import java.time.LocalTime
 import java.time.format.DateTimeFormatter
 import java.util.UUID
@@ -64,17 +60,28 @@ internal data class CapturedUiNode(
     val clickable: Boolean,
     val editable: Boolean,
     val bounds: Rect,
+    val viewId: String = "",
+    val checked: Boolean = false,
+    val selected: Boolean = false,
+    val scrollable: Boolean = false,
+    val normX: Int = -1,
+    val normY: Int = -1,
 ) {
     fun displayLabel(): String = listOf(text, desc).filter { it.isNotBlank() }.distinct().joinToString(" / ")
 
     fun toPromptLine(): String {
         val label = displayLabel().take(60)
         val flags = buildList {
-            if (clickable) add("可点击")
+            if (clickable) add("可点")
             if (editable) add("可输入")
+            if (checked) add("已勾选")
+            if (selected) add("已选中")
+            if (scrollable) add("可滚动")
         }.joinToString(",")
+        val idPart = if (viewId.isNotBlank()) " id=$viewId" else ""
+        val coordPart = if (normX in 0..1000 && normY in 0..1000) " ($normX,$normY)" else ""
         val flagPart = if (flags.isNotBlank()) " ($flags)" else ""
-        return "[$id] $role \"$label\"$flagPart"
+        return "[$id] $role \"$label\"$idPart$coordPart$flagPart"
     }
 }
 
@@ -83,20 +90,65 @@ internal data class StructuredScreenDump(
     val appName: String,
     val nodes: List<CapturedUiNode>,
 ) {
+    fun fingerprint(): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        val raw = buildString {
+            append(packageName).append('|').append(nodes.size)
+            nodes.take(40).forEach { n ->
+                append('\n')
+                    .append(n.role).append('|')
+                    .append(n.text).append('|')
+                    .append(n.desc).append('|')
+                    .append(n.viewId).append('|')
+                    .append(n.normX).append(',').append(n.normY).append('|')
+                    .append(n.checked).append('|').append(n.selected).append('|')
+                    .append(n.bounds.left).append(',').append(n.bounds.top).append(',')
+                    .append(n.bounds.right).append(',').append(n.bounds.bottom)
+            }
+        }
+        return digest.digest(raw.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
+    }
+
     fun toPromptText(): String {
         if (nodes.isEmpty()) return "当前应用：$appName ($packageName)\n（当前界面未检测到可读控件）"
         val body = nodes.joinToString("\n") { it.toPromptLine() }
-        return "当前应用：$appName ($packageName)\n界面元素（共 ${nodes.size} 项）：\n$body"
+        return "当前应用：$appName ($packageName)\n界面元素（共 ${nodes.size} 项，坐标为 0..1000 归一化位置）：\n$body"
     }
 }
 
 internal data class PhoneAgentActionPlan(
     val say: String = "",
-    val action: String = "done", // none | click | input | scroll_down | scroll_up | back | home | open_app | wait | done
+    val action: String = "done",
     val nodeId: Int = -1,
     val text: String = "",
     val needsConfirm: Boolean = false,
-)
+    val x: Int = -1,
+    val y: Int = -1,
+    val endX: Int = -1,
+    val endY: Int = -1,
+    val viewId: String = "",
+    val direction: String = "",
+    val targetText: String = "",
+    val durationMs: Long = 0L,
+    val timeoutMs: Long = 5000L,
+) {
+    fun toScriptStep(): PhoneScriptStep = PhoneScriptStep(
+        action = action,
+        nodeId = nodeId,
+        text = text,
+        targetText = targetText,
+        viewId = viewId,
+        x = x,
+        y = y,
+        endX = endX,
+        endY = endY,
+        direction = direction,
+        durationMs = durationMs,
+        timeoutMs = timeoutMs,
+        needsConfirm = needsConfirm,
+        note = say.take(120),
+    )
+}
 
 internal data class PhoneAgentLogItem(
     val id: String = UUID.randomUUID().toString().take(8),
@@ -117,6 +169,17 @@ internal data class PhoneAgentUiState(
     val statusText: String = "就绪",
     val messages: List<PhoneAgentLogItem> = emptyList(),
     val pendingConfirm: PendingHighRiskConfirm? = null,
+    val mode: PhoneAgentMode = PhoneAgentMode.SCRIPT_AUTO,
+    val stepProgress: String = "",
+    val lastGeneratedScript: PhoneAgentPreset? = null,
+    val presetsVersion: Int = 0,
+)
+
+internal data class PhoneAgentRunResult(
+    val ok: Boolean,
+    val summary: String,
+    val trace: List<String>,
+    val needsSetup: Boolean = false,
 )
 
 internal object PhoneAgentBus {
@@ -130,21 +193,37 @@ internal object PhoneAgentBus {
         _state.value = transform(_state.value)
     }
 
+    fun syncMode(mode: PhoneAgentMode) {
+        update { it.copy(mode = mode) }
+    }
+
+    fun notifyPresetsChanged() {
+        update { it.copy(presetsVersion = it.presetsVersion + 1) }
+    }
+
     fun appendMessage(role: String, text: String) {
         val clean = text.trim()
         if (clean.isBlank()) return
-        update { cur -> cur.copy(messages = (cur.messages + PhoneAgentLogItem(role = role, text = clean)).takeLast(40)) }
+        update { cur -> cur.copy(messages = (cur.messages + PhoneAgentLogItem(role = role, text = clean)).takeLast(45)) }
     }
 
     fun clearMessages() {
-        update { it.copy(messages = emptyList(), pendingConfirm = null, statusText = if (it.running) it.statusText else "就绪") }
+        update {
+            it.copy(
+                messages = emptyList(),
+                pendingConfirm = null,
+                stepProgress = "",
+                lastGeneratedScript = null,
+                statusText = if (it.running) it.statusText else "就绪",
+            )
+        }
     }
 
     suspend fun awaitUserConfirmation(confirm: PendingHighRiskConfirm): Boolean {
         val d = CompletableDeferred<Boolean>()
         confirmDeferred?.cancel()
         confirmDeferred = d
-        update { it.copy(pendingConfirm = confirm, statusText = "等待高风险确认") }
+        update { it.copy(pendingConfirm = confirm, statusText = "等待高风险确认", stepProgress = "") }
         return try {
             d.await()
         } finally {
@@ -159,189 +238,884 @@ internal object PhoneAgentBus {
 }
 
 internal object PhoneAgentEngine {
-    private const val MAX_STEPS = 8
-    private val json = Json { ignoreUnknownKeys = true }
+    private const val MAX_STEP_BY_STEP = 12
+    private const val MAX_HEAL_STEPS = 6
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var activeJob: Job? = null
 
-    private val HIGH_RISK_RE = Regex(
-        "支付|付款|转账|确认订单|提交订单|立即购买|立即支付|去结算|发红包|确认转账|删除|永久删除|卸载|注销|清空全部|格式化|密码|验证码",
-    )
+    private const val READ_ONLY_SYSTEM_PROMPT = """你是运行在用户 Android 手机上的「只读观察 Agent」。
+当前处于【只读模式】：严禁执行任何点击、输入、滑动或应用切换！
+必须且只能返回一个合法 JSON 对象：
+{"say":"结合当前屏幕控件（如有视觉截图则结合画面文字）给用户的清晰、准确的中文总结或回答","action":"done"}"""
 
-    private const val AGENT_SYSTEM_PROMPT = """你是运行在用户 Android 手机上的「悬浮窗 GUI 操控 Agent」（观察屏幕 → 规划决策 → 单步精准执行）。
-每轮你会收到：1) 用户的目标指令；2) 已执行步骤与结果轨迹；3) 当前活动窗口的编号控件列表。
+    private const val STEP_SYSTEM_PROMPT = """你是运行在用户 Android 手机上的「稳妥单步 GUI 操控 Agent」（观察屏幕 → 精准决策 → 单步执行）。
+每轮你会收到：1) 用户目标指令；2) 已执行步骤与结果轨迹；3) 当前活动窗口编号控件列表（部分元素含 id=资源ID 与 0..1000 归一化中心坐标 (x,y)；无控件页面或卡顿时可能附带当前屏幕视觉截图）。
 
 必须且只能返回一个合法 JSON 对象：
 {
-  "say": "给用户看的一句简短自然的中文汇报（正在做什么，或最终回答）",
-  "action": "click | input | scroll_down | scroll_up | back | home | open_app | wait | done",
+  "say": "给用户看的一句简短自然的中文汇报（正在做什么，或最终结论）",
+  "action": "click_node | click_text | click_id | tap_xy | long_press | input_text | submit_ime | swipe | open_app | open_uri | wait | wait_for_text | back | home | recents | notifications | read_screen | done",
   "node_id": -1,
   "text": "",
+  "target_text": "",
+  "view_id": "",
+  "x": -1,
+  "y": -1,
+  "direction": "down|up|left|right",
+  "timeout_ms": 5000,
   "needs_confirm": false
 }
 
 【核心操控策略】
-1. 问答即止：若用户只是让你读屏、总结、翻译、比价或提取信息，或者目标页面已经达到用户要求，立即返回 action="done"，在 say 中给出清晰完整的结论，绝不多余点击。
-2. 跨应用启动：若当前不在目标 App 内，优先使用 action="open_app" 并在 text 填入准确的中文应用名（如 "微信"、"淘宝"、"拼多多"、"菜鸟"、"设置"、"高德地图"、"小红书"、"哔哩哔哩"），比回桌面翻找图标更稳更快。
-3. 搜索与输入两步法：用 action="input" 填入 node_id 与 text 后，下一步仔细观察屏幕是否已填入文字，再点击对应的「搜索 / 发送 / 确定」按钮，切勿对已填好内容的同一输入框重复执行 input。
-4. 防死循环与自愈：仔细核对「已执行步骤」。若上一步刚点击过某 node_id 但当前界面毫无变化，严禁原地重复点击同一控件——应改试相邻父级入口、搜索栏、scroll_down 翻屏寻找，或坦诚告知用户卡点并 done。
-5. 高风险强制确认（红线）：凡涉及【支付、付款、转账、发红包、提交/确认订单、外发消息/评论/朋友圈、删除文件/聊天记录、卸载应用、退出账号】的最后一步动作，必须将 needs_confirm 设为 true，并在 say 中说明即将点击的具体按钮请用户确认。
-6. 隐私与验证止步：遇到密码框、短信验证码、人脸/指纹核验、滑块或图形 CAPTCHA 时，严禁尝试绕过或代填，立即返回 action="done" 并在 say 中请用户本人完成后再继续。"""
+1. 问答即止：若用户只要读屏总结，或目标页已达成，立即返回 action="done"，在 say 中给出完整结论。
+2. 跨应用启动：优先使用 open_app（text 填精准中文应用名），或 open_uri（仅限 https/http/amapuri/baidumap/tel/mailto）。
+3. 精准定位优先级：优先用列表里的 click_node (node_id)，也可用 click_text (target_text) 或 click_id (view_id)；若控件缺失或 WebView/画布无法识别，直接结合截图或坐标估算使用 tap_xy (x,y 在 0..1000)。
+4. 搜索与输入两步法：先用 input_text (node_id, text) 填入文字，再在下一步使用 submit_ime 或点击搜索/发送按钮，切勿重复向同一已填好文字的输入框输入。
+5. 防死循环与自愈：若收到【界面未变化提示】，严禁重复上一无效动作，应改用其他控件、tap_xy、swipe 翻屏或 back。
+6. 高风险强制确认（红线）：凡涉及【支付、付款、转账、发红包、提交/确认订单、发送消息、发布评论、删除、卸载、退出登录】，必须设 needs_confirm=true。
+7. 隐私与验证止步：遇到密码、验证码、人脸/指纹或 CAPTCHA 图形滑块，严禁尝试代填或绕过，立即 action="done" 并在 say 请用户本人处理。"""
 
-    fun isHighRisk(plan: PhoneAgentActionPlan, targetNode: CapturedUiNode?): Boolean {
-        if (plan.needsConfirm) return true
-        if (plan.action !in setOf("click", "input")) return false
-        val hay = listOf(targetNode?.displayLabel().orEmpty(), plan.text, plan.say).joinToString(" ")
-        return HIGH_RISK_RE.containsMatchIn(hay)
-    }
+    private const val SCRIPT_PLANNER_SYSTEM_PROMPT = """你是运行在用户 Android 手机上的「极速脚本规划 Agent」。
+当前处于【极速脚本模式】：请先评估目标任务。如果无需操作即可回答当前屏幕，直接返回 action="done"；如果需要多步导航/检索/收集，优先一次性规划 2~10 步声明式 JSON 操作脚本，交给本地高速执行引擎跑完（执行中若页面跳转或步骤失败会自动切换 AI 观察自愈）。
 
-    fun parsePlan(rawText: String): PhoneAgentActionPlan {
-        val cleaned = rawText.trim()
-            .removePrefix("```json")
-            .removePrefix("```")
-            .removeSuffix("```")
-            .trim()
-        val start = cleaned.indexOf('{')
-        val end = cleaned.lastIndexOf('}')
-        val slice = if (start >= 0 && end > start) cleaned.substring(start, end + 1) else cleaned
-        val obj = runCatching { json.parseToJsonElement(slice) as? JsonObject }.getOrNull()
-            ?: return PhoneAgentActionPlan(say = rawText.trim().take(300), action = "done")
-        val say = (obj["say"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
-        val action = (obj["action"] as? JsonPrimitive)?.contentOrNull?.trim()?.lowercase().orEmpty().ifBlank { "done" }
-        val nodeId = (obj["node_id"] as? JsonPrimitive)?.intOrNull ?: -1
-        val text = (obj["text"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
-        val needsConfirm = (obj["needs_confirm"] as? JsonPrimitive)?.booleanOrNull ?: false
-        return PhoneAgentActionPlan(say = say, action = action, nodeId = nodeId, text = text, needsConfirm = needsConfirm)
+返回以下两种合法 JSON 之一：
+方式 A（生成多步脚本，推荐用于打开 App、搜索、翻页收集、标准路径直达）：
+{
+  "say": "简短说明即将执行的脚本思路",
+  "mode": "script",
+  "script_name": "4~12字简短脚本名",
+  "steps": [
+    {"action":"open_app","text":"菜鸟"},
+    {"action":"wait_for_text","target_text":"取件","timeout_ms":5000},
+    {"action":"read_screen","note":"提取待取件信息"}
+  ]
+}
+
+方式 B（一步结束 / 当前页已直接给出答案）：
+{
+  "say": "最终总结或回答",
+  "action": "done"
+}
+
+可用步骤 action：
+- open_app (text) / open_uri (text: https/http/amapuri/baidumap/tel/mailto)
+- click_node (node_id) / click_text (target_text) / click_id (view_id) / tap_xy (x, y in 0..1000) / long_press (node_id 或 x,y)
+- input_text (node_id 可选, text) / submit_ime
+- swipe (direction: down|up|left|right 或 x,y,end_x,end_y in 0..1000)
+- wait (duration_ms) / wait_for_text (target_text, timeout_ms)
+- back / home / recents / notifications / read_screen (note)
+- if_exists (target_text 或 view_id, then_steps:[...]) / repeat (repeat_count<=5, then_steps:[...])
+
+安全红线：涉及支付/付款/转账/确认订单/发消息/删除/卸载必须标记 needs_confirm=true；遇到密码/验证码/人脸/图形验证不得规划绕过，直接 done 提示用户。"""
+
+    fun isHighRisk(plan: PhoneAgentActionPlan, targetNode: CapturedUiNode?): Boolean =
+        PhoneAgentSafety.isStepHighRisk(plan.toScriptStep(), targetNode)
+
+    fun parsePlan(rawText: String): PhoneAgentActionPlan =
+        PhoneAgentScriptCodec.parsePlannerResponse(rawText).singleAction
+            ?: PhoneAgentActionPlan(say = rawText.trim().take(300), action = "done")
+
+    fun setMode(context: Context, mode: PhoneAgentMode) {
+        PhoneAgentPresetStore(context).setMode(mode)
+        PhoneAgentBus.syncMode(mode)
     }
 
     fun stop() {
         PhoneAgentBus.resolveConfirmation(false)
         activeJob?.cancel()
         activeJob = null
-        PhoneAgentBus.update { it.copy(running = false, statusText = "已停止", pendingConfirm = null) }
+        PhoneAgentBus.update { it.copy(running = false, statusText = "已停止", stepProgress = "", pendingConfirm = null) }
     }
 
-    fun runUserPrompt(context: Context, userPrompt: String) {
+    fun runPreset(context: Context, preset: PhoneAgentPreset, extraGoal: String = "") {
+        val goal = buildString {
+            append("【预设：").append(preset.name).append("】")
+            val promptPart = preset.prompt.ifBlank { preset.description }
+            if (promptPart.isNotBlank()) append(' ').append(promptPart)
+            if (extraGoal.isNotBlank()) append("\n补充要求：").append(extraGoal.trim())
+        }
+        startExecution(
+            context = context,
+            displayUserPrompt = goal,
+            goalForModel = goal,
+            modeOverride = preset.mode,
+            initialScript = preset.steps,
+            initialScriptName = preset.name,
+        )
+    }
+
+    fun runUserPrompt(context: Context, userPrompt: String, modeOverride: PhoneAgentMode? = null) {
         val clean = userPrompt.trim()
         if (clean.isBlank()) return
-        stop()
-        PhoneAgentBus.appendMessage("user", clean)
+        val presetStore = PhoneAgentPresetStore(context)
+        val effectiveMode = modeOverride ?: presetStore.getMode()
+        startExecution(
+            context = context,
+            displayUserPrompt = clean,
+            goalForModel = clean,
+            modeOverride = effectiveMode,
+            initialScript = emptyList(),
+            initialScriptName = "",
+        )
+    }
+
+    suspend fun runAndAwaitSummary(
+        context: Context,
+        goal: String,
+        presetName: String = "",
+        modeOverride: PhoneAgentMode? = null,
+        timeoutMs: Long = 45_000L,
+    ): PhoneAgentRunResult {
         val appCtx = context.applicationContext ?: context
+        if (!AccessibilityAgentPrefs(appCtx).isEnabled() || ScreenPerceptionBridge.currentService() == null) {
+            return PhoneAgentRunResult(
+                ok = false,
+                summary = "手机操控无障碍服务尚未启用或未连接。请先前往「设置 → 悬浮窗手机操控 Agent」开启权限，然后再试。",
+                trace = emptyList(),
+                needsSetup = true,
+            )
+        }
+        val store = PhoneAgentPresetStore(appCtx)
+        val matchedPreset = presetName.takeIf { it.isNotBlank() }?.let { store.findByNameOrId(it) }
+        val cleanGoal = goal.trim()
+        val effectiveMode = modeOverride ?: matchedPreset?.mode ?: store.getMode()
+        val display = if (matchedPreset != null) {
+            "【预设：${matchedPreset.name}】" + if (cleanGoal.isNotBlank()) " $cleanGoal" else ""
+        } else cleanGoal
+        val goalForModel = buildString {
+            if (matchedPreset != null) {
+                append("执行预设「").append(matchedPreset.name).append("」：")
+                append(matchedPreset.prompt.ifBlank { matchedPreset.description })
+                if (cleanGoal.isNotBlank()) append("\n用户具体目标：").append(cleanGoal)
+            } else {
+                append(cleanGoal)
+            }
+        }
+        val deferred = CompletableDeferred<PhoneAgentRunResult>()
+        startExecution(
+            context = appCtx,
+            displayUserPrompt = display.ifBlank { "手机操控" },
+            goalForModel = goalForModel.ifBlank { "总结当前屏幕" },
+            modeOverride = effectiveMode,
+            initialScript = matchedPreset?.steps.orEmpty(),
+            initialScriptName = matchedPreset?.name.orEmpty(),
+            onComplete = { res -> if (!deferred.isCompleted) deferred.complete(res) },
+        )
+        return withTimeoutOrNull(timeoutMs) { deferred.await() }
+            ?: PhoneAgentRunResult(
+                ok = false,
+                summary = "手机操控任务仍在执行或超时（已运行超过 ${timeoutMs / 1000} 秒），当前进度可在悬浮窗查看。",
+                trace = emptyList(),
+            )
+    }
+
+    private fun startExecution(
+        context: Context,
+        displayUserPrompt: String,
+        goalForModel: String,
+        modeOverride: PhoneAgentMode,
+        initialScript: List<PhoneScriptStep>,
+        initialScriptName: String,
+        onComplete: ((PhoneAgentRunResult) -> Unit)? = null,
+    ) {
+        stop()
+        val appCtx = context.applicationContext ?: context
+        PhoneAgentBus.syncMode(modeOverride)
+        PhoneAgentBus.update { it.copy(lastGeneratedScript = null, stepProgress = "") }
+        PhoneAgentBus.appendMessage("user", displayUserPrompt)
+
         activeJob = scope.launch {
-            PhoneAgentBus.update { it.copy(running = true, statusText = "思考中…") }
+            val trace = mutableListOf<String>()
+            var finalAgentSay = ""
+            var finalOk = true
+            PhoneAgentBus.update { it.copy(running = true, statusText = "准备中…") }
             try {
                 val settings = ModelSettings(appCtx)
                 val config = runCatching { settings.load() }.getOrNull()
                 if (config == null || !config.configured) {
-                    PhoneAgentBus.appendMessage("error", "尚未配置云端模型 API Key，请先在个人助理「设置 → 模型与电脑连接」完成配置。")
+                    val err = "尚未配置云端模型 API Key，请先在个人助理「设置 → 模型与电脑连接」完成配置。"
+                    PhoneAgentBus.appendMessage("error", err)
+                    onComplete?.invoke(PhoneAgentRunResult(false, err, trace, needsSetup = true))
                     return@launch
                 }
                 val svc = ScreenPerceptionBridge.currentService()
                 if (svc == null) {
-                    PhoneAgentBus.appendMessage("error", "无障碍服务尚未连接，请在系统无障碍设置中开启「个人助理屏幕感知（实验）」。")
+                    val err = "无障碍服务尚未连接，请在系统无障碍设置中开启「个人助理屏幕感知（实验）」。"
+                    PhoneAgentBus.appendMessage("error", err)
+                    onComplete?.invoke(PhoneAgentRunResult(false, err, trace, needsSetup = true))
                     return@launch
                 }
                 val cloud = CloudModel(settings)
-                val stepHistory = mutableListOf<String>()
 
-                for (step in 1..MAX_STEPS) {
-                    PhoneAgentBus.update { it.copy(statusText = "观察屏幕 ($step/$MAX_STEPS)…") }
-                    val dump = withContext(Dispatchers.Main) { svc.captureStructuredScreen() }
-                    val historyText = if (stepHistory.isEmpty()) "无" else stepHistory.joinToString("\n")
-                    val turnPrompt = buildString {
-                        append("用户指令：").append(clean).append("\n\n")
-                        append("已执行步骤：\n").append(historyText).append("\n\n")
-                        append("当前屏幕状态（第 $step/$MAX_STEPS 步）：\n").append(dump.toPromptText())
-                    }
-                    PhoneAgentBus.update { it.copy(statusText = "推理决策 ($step/$MAX_STEPS)…") }
-                    val raw = cloud.complete(
-                        config = config,
-                        messages = listOf(
-                            CloudModel.Message("system", AGENT_SYSTEM_PROMPT),
-                            CloudModel.Message("user", turnPrompt),
-                        ),
-                        jsonObject = true,
-                    )
-                    val plan = parsePlan(raw)
-                    if (plan.say.isNotBlank()) {
-                        PhoneAgentBus.appendMessage("agent", plan.say)
-                    }
-                    if (plan.action == "done" || plan.action == "none") {
-                        break
+                when (modeOverride) {
+                    PhoneAgentMode.READ_ONLY -> {
+                        if (initialScript.isNotEmpty() && PhoneAgentSafety.containsMutatingSteps(initialScript)) {
+                            val blockedMsg = "当前处于「只读」模式，已阻止包含点击/输入/打开应用的脚本。如需执行请切换到「稳妥」或「脚本」模式。"
+                            PhoneAgentBus.appendMessage("error", blockedMsg)
+                            finalAgentSay = blockedMsg
+                            finalOk = false
+                        } else {
+                            finalAgentSay = runReadOnlyObserve(svc, cloud, config, goalForModel, trace)
+                        }
                     }
 
-                    val targetNode = dump.nodes.firstOrNull { it.id == plan.nodeId }
-                    if (isHighRisk(plan, targetNode)) {
-                        val riskDesc = buildString {
-                            append("即将执行高风险操作：")
-                            when (plan.action) {
-                                "click" -> append("点击「${targetNode?.displayLabel().orEmpty().ifBlank { "#${plan.nodeId}" }}」")
-                                "input" -> append("输入「${plan.text.take(24)}」")
-                                else -> append(plan.action)
+                    PhoneAgentMode.STEP_BY_STEP -> {
+                        if (initialScript.isNotEmpty()) {
+                            val scriptRes = executeScriptSteps(
+                                svc = svc,
+                                steps = initialScript,
+                                goal = goalForModel,
+                                trace = trace,
+                                scriptLabel = initialScriptName.ifBlank { "预设" },
+                            )
+                            if (scriptRes.userCancelled || scriptRes.sensitiveBlocked) {
+                                finalAgentSay = scriptRes.message
+                                finalOk = false
+                            } else if (scriptRes.needsHeal) {
+                                PhoneAgentBus.appendMessage("step", "⚡ ${scriptRes.message}，自动切换 AI 观察继续…")
+                                finalAgentSay = runStepByStepLoop(
+                                    svc = svc,
+                                    cloud = cloud,
+                                    config = config,
+                                    goal = goalForModel,
+                                    trace = trace,
+                                    maxSteps = MAX_HEAL_STEPS,
+                                    healNote = scriptRes.message,
+                                )
+                            } else {
+                                finalAgentSay = runStepByStepLoop(
+                                    svc = svc,
+                                    cloud = cloud,
+                                    config = config,
+                                    goal = goalForModel,
+                                    trace = trace,
+                                    maxSteps = MAX_STEP_BY_STEP - 2,
+                                )
+                            }
+                        } else {
+                            finalAgentSay = runStepByStepLoop(
+                                svc = svc,
+                                cloud = cloud,
+                                config = config,
+                                goal = goalForModel,
+                                trace = trace,
+                                maxSteps = MAX_STEP_BY_STEP,
+                            )
+                        }
+                    }
+
+                    PhoneAgentMode.SCRIPT_AUTO -> {
+                        if (initialScript.isNotEmpty()) {
+                            finalAgentSay = runPresetOrGeneratedScript(
+                                svc = svc,
+                                cloud = cloud,
+                                config = config,
+                                goal = goalForModel,
+                                steps = initialScript,
+                                scriptName = initialScriptName,
+                                isDynamic = false,
+                                trace = trace,
+                            )
+                        } else {
+                            PhoneAgentBus.update { it.copy(statusText = "规划脚本…", stepProgress = "规划中") }
+                            val dump = withContext(Dispatchers.Main) { svc.captureStructuredScreen() }
+                            val plannerPrompt = buildString {
+                                append("用户目标：").append(goalForModel).append("\n\n")
+                                append("当前屏幕：\n").append(dump.toPromptText())
+                            }
+                            val raw = cloud.complete(
+                                config = config,
+                                messages = listOf(
+                                    CloudModel.Message("system", SCRIPT_PLANNER_SYSTEM_PROMPT),
+                                    CloudModel.Message("user", plannerPrompt),
+                                ),
+                                jsonObject = true,
+                            )
+                            val planned = PhoneAgentScriptCodec.parsePlannerResponse(raw)
+                            if (planned.say.isNotBlank()) {
+                                PhoneAgentBus.appendMessage("agent", planned.say)
+                                finalAgentSay = planned.say
+                            }
+                            when {
+                                planned.steps.isNotEmpty() -> {
+                                    finalAgentSay = runPresetOrGeneratedScript(
+                                        svc = svc,
+                                        cloud = cloud,
+                                        config = config,
+                                        goal = goalForModel,
+                                        steps = planned.steps,
+                                        scriptName = planned.scriptName.ifBlank { goalForModel.take(12) },
+                                        isDynamic = true,
+                                        trace = trace,
+                                    )
+                                }
+                                planned.singleAction != null && planned.singleAction.action !in setOf("done", "none") -> {
+                                    finalAgentSay = runStepByStepLoop(
+                                        svc = svc,
+                                        cloud = cloud,
+                                        config = config,
+                                        goal = goalForModel,
+                                        trace = trace,
+                                        maxSteps = MAX_STEP_BY_STEP,
+                                        initialAction = planned.singleAction,
+                                        initialDump = dump,
+                                    )
+                                }
                             }
                         }
-                        val approved = PhoneAgentBus.awaitUserConfirmation(PendingHighRiskConfirm(riskDesc, plan))
-                        if (!approved) {
-                            PhoneAgentBus.appendMessage("step", "用户已取消该高风险操作。")
-                            break
-                        }
-                    }
-
-                    PhoneAgentBus.update { it.copy(statusText = "执行操作 ($step/$MAX_STEPS)…") }
-                    val outcome = executeAction(svc, plan, targetNode)
-                    stepHistory += "步骤$step: ${plan.action}(${plan.nodeId}, ${plan.text.take(20)}) -> $outcome"
-                    PhoneAgentBus.appendMessage("step", "⚡ $outcome")
-                    if (step == MAX_STEPS) {
-                        PhoneAgentBus.appendMessage("agent", "已达到单次最大步数（$MAX_STEPS 步），如需继续请再告诉我。")
-                    } else {
-                        delay(if (plan.action == "wait") 1200L else 950L)
                     }
                 }
+                val summary = buildString {
+                    if (finalAgentSay.isNotBlank()) append(finalAgentSay)
+                    else if (trace.isNotEmpty()) append(trace.last())
+                    else append("已完成当前手机操作。")
+                }
+                onComplete?.invoke(PhoneAgentRunResult(finalOk, summary, trace.toList()))
             } catch (e: CancellationException) {
+                onComplete?.invoke(PhoneAgentRunResult(false, "已停止手机操控。", trace.toList()))
                 throw e
             } catch (e: Exception) {
-                PhoneAgentBus.appendMessage("error", "执行出错：${e.message ?: "请检查网络或模型配置"}")
+                val err = "执行出错：${e.message ?: "请检查网络或模型配置"}"
+                PhoneAgentBus.appendMessage("error", err)
+                onComplete?.invoke(PhoneAgentRunResult(false, err, trace.toList()))
             } finally {
-                PhoneAgentBus.update { it.copy(running = false, statusText = "就绪", pendingConfirm = null) }
+                PhoneAgentBus.update { it.copy(running = false, statusText = "就绪", stepProgress = "", pendingConfirm = null) }
             }
         }
     }
 
-    private suspend fun executeAction(
+    private suspend fun runReadOnlyObserve(
         svc: PaAccessibilityService,
-        plan: PhoneAgentActionPlan,
-        targetNode: CapturedUiNode?,
+        cloud: CloudModel,
+        config: ModelConfig,
+        goal: String,
+        trace: MutableList<String>,
     ): String {
-        return when (plan.action) {
+        PhoneAgentBus.update { it.copy(statusText = "只读观察…", stepProgress = "只读观察") }
+        val dump = withContext(Dispatchers.Main) { svc.captureStructuredScreen() }
+        val useVision = dump.nodes.size < 5 && config.visionConfigured && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+        val screenshot = if (useVision) {
+            PhoneAgentBus.update { it.copy(statusText = "视觉读屏…", stepProgress = "视觉读屏") }
+            svc.captureScreenshotDataUrl()
+        } else null
+
+        val userPrompt = "用户请求（只读模式，严禁执行任何操作）：$goal\n\n当前屏幕结构：\n${dump.toPromptText()}"
+        val reply = if (screenshot != null) {
+            runCatching {
+                val raw = cloud.complete(
+                    config = config.copy(model = config.visionModel),
+                    messages = listOf(
+                        CloudModel.Message("system", READ_ONLY_SYSTEM_PROMPT),
+                        CloudModel.Message("user", userPrompt, listOf(CloudModel.Image(screenshot))),
+                    ),
+                    jsonObject = false,
+                )
+                PhoneAgentScriptCodec.parsePlannerResponse(raw).say.ifBlank { raw.trim() }
+            }.getOrElse {
+                PhoneAgentBus.appendMessage("step", "⚡ 视觉模型暂不可用，降级为控件文本读屏")
+                val raw = cloud.complete(
+                    config = config,
+                    messages = listOf(
+                        CloudModel.Message("system", READ_ONLY_SYSTEM_PROMPT),
+                        CloudModel.Message("user", userPrompt),
+                    ),
+                    jsonObject = true,
+                )
+                PhoneAgentScriptCodec.parsePlannerResponse(raw).say.ifBlank { raw.trim() }
+            }
+        } else {
+            val raw = cloud.complete(
+                config = config,
+                messages = listOf(
+                    CloudModel.Message("system", READ_ONLY_SYSTEM_PROMPT),
+                    CloudModel.Message("user", userPrompt),
+                ),
+                jsonObject = true,
+            )
+            PhoneAgentScriptCodec.parsePlannerResponse(raw).say.ifBlank { raw.trim() }
+        }
+        trace += "只读观察 ${dump.appName} -> ${reply.take(80)}"
+        PhoneAgentBus.appendMessage("agent", reply)
+        return reply
+    }
+
+    private data class ScriptRunOutcome(
+        val success: Boolean,
+        val needsHeal: Boolean = false,
+        val userCancelled: Boolean = false,
+        val sensitiveBlocked: Boolean = false,
+        val message: String = "",
+        val collectedReads: List<String> = emptyList(),
+        val executedMutatingOrDone: Int = 0,
+    )
+
+    private suspend fun runPresetOrGeneratedScript(
+        svc: PaAccessibilityService,
+        cloud: CloudModel,
+        config: ModelConfig,
+        goal: String,
+        steps: List<PhoneScriptStep>,
+        scriptName: String,
+        isDynamic: Boolean,
+        trace: MutableList<String>,
+    ): String {
+        val outcome = executeScriptSteps(svc, steps, goal, trace, scriptName.ifBlank { "脚本" })
+        if (outcome.userCancelled || outcome.sensitiveBlocked) {
+            return outcome.message
+        }
+        if (outcome.needsHeal) {
+            PhoneAgentBus.appendMessage("step", "⚡ ${outcome.message}，自动切换 AI 自愈观察…")
+            return runStepByStepLoop(
+                svc = svc,
+                cloud = cloud,
+                config = config,
+                goal = goal,
+                trace = trace,
+                maxSteps = MAX_HEAL_STEPS,
+                healNote = outcome.message,
+            )
+        }
+        if (isDynamic && outcome.executedMutatingOrDone >= 1) {
+            val saveCandidate = PhoneAgentPreset(
+                id = "custom_" + UUID.randomUUID().toString().take(8),
+                name = scriptName.ifBlank { goal.take(12) },
+                description = goal.take(80),
+                category = "自定义",
+                mode = PhoneAgentMode.SCRIPT_AUTO,
+                prompt = goal,
+                steps = steps,
+                builtIn = false,
+                createdAt = System.currentTimeMillis(),
+            )
+            PhoneAgentBus.update { it.copy(lastGeneratedScript = saveCandidate) }
+        }
+        if (outcome.collectedReads.isNotEmpty()) {
+            PhoneAgentBus.update { it.copy(statusText = "整理结果…", stepProgress = "汇总中") }
+            val joinedReads = outcome.collectedReads.joinToString("\n\n---\n\n").take(6000)
+            val raw = cloud.complete(
+                config = config,
+                messages = listOf(
+                    CloudModel.Message("system", READ_ONLY_SYSTEM_PROMPT),
+                    CloudModel.Message("user", "用户目标：$goal\n\n脚本已采集到以下屏幕内容：\n$joinedReads"),
+                ),
+                jsonObject = true,
+            )
+            val say = PhoneAgentScriptCodec.parsePlannerResponse(raw).say.ifBlank { raw.trim() }
+            PhoneAgentBus.appendMessage("agent", say)
+            return say
+        }
+        val msg = if (outcome.message.isNotBlank()) outcome.message else "脚本「${scriptName.ifBlank { "操控" }}」已执行完毕。"
+        PhoneAgentBus.appendMessage("agent", msg)
+        return msg
+    }
+
+    private suspend fun executeScriptSteps(
+        svc: PaAccessibilityService,
+        steps: List<PhoneScriptStep>,
+        goal: String,
+        trace: MutableList<String>,
+        scriptLabel: String,
+    ): ScriptRunOutcome {
+        val reads = mutableListOf<String>()
+        var executedCount = 0
+        var prevFp: String? = null
+        var unchangedStreak = 0
+
+        suspend fun runStepList(list: List<PhoneScriptStep>, prefix: String): ScriptRunOutcome? {
+            val total = list.size
+            for ((idx, step) in list.withIndex()) {
+                val progress = if (prefix.isEmpty()) "$scriptLabel ${idx + 1}/$total" else "$scriptLabel $prefix${idx + 1}/$total"
+                PhoneAgentBus.update { it.copy(statusText = "执行脚本 ($progress)…", stepProgress = progress) }
+                val canon = PhoneAgentSafety.canonicalAction(step.action)
+                val dumpBefore = withContext(Dispatchers.Main) { svc.captureStructuredScreen() }
+                if (prevFp == null) prevFp = dumpBefore.fingerprint()
+
+                // Privacy & CAPTCHA hard guard
+                val sensitiveHay = listOf(step.text, step.targetText, step.note).joinToString(" ")
+                val currentScreenHasSensitive = dumpBefore.nodes.any {
+                    it.editable && PhoneAgentSafety.isSensitiveBlocked(it.displayLabel())
+                }
+                if (PhoneAgentSafety.isSensitiveBlocked(sensitiveHay) || (canon == "input_text" && currentScreenHasSensitive)) {
+                    val stopMsg = "检测到密码/验证码/人机核验场景，已自动暂停，请您本人操作完成后再继续。"
+                    PhoneAgentBus.appendMessage("agent", stopMsg)
+                    return ScriptRunOutcome(success = false, sensitiveBlocked = true, message = stopMsg, collectedReads = reads, executedMutatingOrDone = executedCount)
+                }
+
+                when (canon) {
+                    "done" -> return ScriptRunOutcome(success = true, message = step.note.ifBlank { "脚本已完成。" }, collectedReads = reads, executedMutatingOrDone = executedCount)
+                    "read_screen" -> {
+                        val header = if (step.note.isNotBlank()) "[${step.note}] " else ""
+                        val block = "$header${dumpBefore.toPromptText()}"
+                        reads += block
+                        val stepMsg = "⚡ 已读取屏幕（${dumpBefore.appName}，${dumpBefore.nodes.size} 项）"
+                        trace += stepMsg
+                        PhoneAgentBus.appendMessage("step", stepMsg)
+                        executedCount++
+                        continue
+                    }
+                    "wait" -> {
+                        val ms = step.durationMs.takeIf { it > 0L } ?: 800L
+                        delay(ms.coerceIn(200L, 6_000L))
+                        trace += "等待 ${ms}ms"
+                        PhoneAgentBus.appendMessage("step", "⚡ 等待 ${ms}ms")
+                        continue
+                    }
+                    "wait_for_text" -> {
+                        val q = step.targetText.ifBlank { step.text }
+                        val found = svc.waitForText(q, step.timeoutMs)
+                        val msg = if (found) "已出现「$q」" else "等待「$q」超时"
+                        trace += msg
+                        PhoneAgentBus.appendMessage("step", "⚡ $msg")
+                        if (!found) {
+                            return ScriptRunOutcome(success = false, needsHeal = true, message = msg, collectedReads = reads, executedMutatingOrDone = executedCount)
+                        }
+                        prevFp = withContext(Dispatchers.Main) { svc.captureStructuredScreen().fingerprint() }
+                        unchangedStreak = 0
+                        continue
+                    }
+                    "if_exists" -> {
+                        val q = step.targetText.ifBlank { step.text }
+                        val vid = step.viewId
+                        val exists = dumpBefore.nodes.any { n ->
+                            (q.isNotBlank() && n.displayLabel().contains(q, ignoreCase = true)) ||
+                                (vid.isNotBlank() && n.viewId.contains(vid, ignoreCase = true))
+                        }
+                        if (exists && step.thenSteps.isNotEmpty()) {
+                            PhoneAgentBus.appendMessage("step", "⚡ 条件命中（${q.ifBlank { vid }}），执行分支")
+                            val sub = runStepList(step.thenSteps, "分支 ")
+                            if (sub != null) return sub
+                        } else {
+                            PhoneAgentBus.appendMessage("step", "⚡ 条件未出现（${q.ifBlank { vid }}），跳过分支")
+                        }
+                        continue
+                    }
+                    "repeat" -> {
+                        val count = step.repeatCount.coerceIn(1, 5)
+                        repeat(count) { round ->
+                            val sub = runStepList(step.thenSteps, "循环${round + 1}/$count ")
+                            if (sub != null) return sub
+                        }
+                        continue
+                    }
+                }
+
+                // Resolve target node for nodeId / click_text / click_id checks and high-risk guard
+                val targetNode = when {
+                    step.nodeId >= 1 -> dumpBefore.nodes.firstOrNull { it.id == step.nodeId }
+                    step.viewId.isNotBlank() -> dumpBefore.nodes.firstOrNull { it.viewId.contains(step.viewId, ignoreCase = true) }
+                    step.targetText.isNotBlank() -> dumpBefore.nodes.firstOrNull { it.displayLabel().contains(step.targetText, ignoreCase = true) }
+                    else -> null
+                }
+
+                if (PhoneAgentSafety.isStepHighRisk(step, targetNode)) {
+                    val actionPlan = PhoneAgentActionPlan(
+                        say = step.note.ifBlank { "脚本即将执行敏感操作" },
+                        action = canon,
+                        nodeId = step.nodeId,
+                        text = step.text.ifBlank { step.targetText },
+                        needsConfirm = true,
+                    )
+                    val summary = "即将执行高风险操作：${step.note.ifBlank { targetNode?.displayLabel().orEmpty().ifBlank { step.targetText.ifBlank { step.text.ifBlank { canon } } } }}"
+                    val approved = PhoneAgentBus.awaitUserConfirmation(PendingHighRiskConfirm(summary, actionPlan))
+                    if (!approved) {
+                        val cMsg = "用户已取消该高风险操作。"
+                        PhoneAgentBus.appendMessage("step", cMsg)
+                        return ScriptRunOutcome(success = false, userCancelled = true, message = cMsg, collectedReads = reads, executedMutatingOrDone = executedCount)
+                    }
+                }
+
+                val (ok, desc) = executeSingleStepPrimitive(svc, step, dumpBefore)
+                trace += desc
+                PhoneAgentBus.appendMessage("step", "⚡ $desc")
+                if (!ok) {
+                    return ScriptRunOutcome(success = false, needsHeal = true, message = desc, collectedReads = reads, executedMutatingOrDone = executedCount)
+                }
+                executedCount++
+                delay(if (canon in setOf("open_app", "open_uri")) 900L else 380L)
+
+                if (canon !in setOf("back", "home", "recents", "notifications")) {
+                    val afterFp = withContext(Dispatchers.Main) { svc.captureStructuredScreen().fingerprint() }
+                    if (afterFp == prevFp) {
+                        unchangedStreak++
+                        if (unchangedStreak >= 2) {
+                            return ScriptRunOutcome(
+                                success = false,
+                                needsHeal = true,
+                                message = "连续 $unchangedStreak 步界面无变化",
+                                collectedReads = reads,
+                                executedMutatingOrDone = executedCount,
+                            )
+                        }
+                    } else {
+                        unchangedStreak = 0
+                    }
+                    prevFp = afterFp
+                }
+            }
+            return null
+        }
+
+        val early = runStepList(steps, "")
+        return early ?: ScriptRunOutcome(
+            success = true,
+            message = "脚本「$scriptLabel」已完成（共 ${trace.size} 步）。",
+            collectedReads = reads,
+            executedMutatingOrDone = executedCount,
+        )
+    }
+
+    private suspend fun runStepByStepLoop(
+        svc: PaAccessibilityService,
+        cloud: CloudModel,
+        config: ModelConfig,
+        goal: String,
+        trace: MutableList<String>,
+        maxSteps: Int,
+        healNote: String = "",
+        initialAction: PhoneAgentActionPlan? = null,
+        initialDump: StructuredScreenDump? = null,
+    ): String {
+        var lastSay = ""
+        var prevFingerprint: String? = null
+        var unchangedStreak = if (healNote.isNotBlank()) 1 else 0
+
+        for (step in 1..maxSteps) {
+            PhoneAgentBus.update { it.copy(statusText = "观察屏幕 ($step/$maxSteps)…", stepProgress = "稳妥 $step/$maxSteps") }
+            val dump = if (step == 1 && initialDump != null) initialDump else withContext(Dispatchers.Main) { svc.captureStructuredScreen() }
+            val curFp = dump.fingerprint()
+            if (prevFingerprint != null && curFp == prevFingerprint) {
+                unchangedStreak++
+            } else if (prevFingerprint != null) {
+                unchangedStreak = 0
+            }
+            prevFingerprint = curFp
+
+            val plan: PhoneAgentActionPlan = if (step == 1 && initialAction != null) {
+                initialAction
+            } else {
+                val historyText = if (trace.isEmpty()) "无" else trace.takeLast(8).joinToString("\n")
+                val turnPrompt = buildString {
+                    append("用户指令：").append(goal).append("\n\n")
+                    if (healNote.isNotBlank() && step == 1) {
+                        append("【脚本自愈接管原因】").append(healNote).append("\n\n")
+                    }
+                    if (unchangedStreak >= 1) {
+                        append("【界面未变化提示】上一操作后屏幕指纹未变化（连续 $unchangedStreak 次）。请勿重复同一无效控件，改用其他入口、坐标 tap_xy、swipe 翻屏或 back。\n\n")
+                    }
+                    append("已执行步骤：\n").append(historyText).append("\n\n")
+                    append("当前屏幕状态（第 $step/$maxSteps 步）：\n").append(dump.toPromptText())
+                }
+
+                val tryVision = (dump.nodes.size < 5 || unchangedStreak >= 1) &&
+                    config.visionConfigured &&
+                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+                val screenshot = if (tryVision) {
+                    PhoneAgentBus.update { it.copy(statusText = "视觉定位中 ($step/$maxSteps)…", stepProgress = "视觉 $step/$maxSteps") }
+                    svc.captureScreenshotDataUrl()
+                } else null
+
+                PhoneAgentBus.update { it.copy(statusText = "推理决策 ($step/$maxSteps)…", stepProgress = "稳妥 $step/$maxSteps") }
+                val raw = if (screenshot != null) {
+                    runCatching {
+                        cloud.complete(
+                            config = config.copy(model = config.visionModel),
+                            messages = listOf(
+                                CloudModel.Message("system", STEP_SYSTEM_PROMPT),
+                                CloudModel.Message(
+                                    "user",
+                                    "$turnPrompt\n\n【视觉截图已附带】若控件树缺失或无效，可直接估算图中目标元素的归一化坐标 x,y (0..1000) 使用 action=\"tap_xy\" 点击，并仅输出单个合法 JSON 对象。",
+                                    listOf(CloudModel.Image(screenshot)),
+                                ),
+                            ),
+                            jsonObject = false,
+                        )
+                    }.getOrElse {
+                        PhoneAgentBus.appendMessage("step", "⚡ 视觉模型调用受限，已切回纯控件树继续决策")
+                        cloud.complete(
+                            config = config,
+                            messages = listOf(
+                                CloudModel.Message("system", STEP_SYSTEM_PROMPT),
+                                CloudModel.Message("user", turnPrompt),
+                            ),
+                            jsonObject = true,
+                        )
+                    }
+                } else {
+                    cloud.complete(
+                        config = config,
+                        messages = listOf(
+                            CloudModel.Message("system", STEP_SYSTEM_PROMPT),
+                            CloudModel.Message("user", turnPrompt),
+                        ),
+                        jsonObject = true,
+                    )
+                }
+                parsePlan(raw)
+            }
+
+            if (plan.say.isNotBlank()) {
+                lastSay = plan.say
+                PhoneAgentBus.appendMessage("agent", plan.say)
+            }
+            val canon = PhoneAgentSafety.canonicalAction(plan.action)
+            if (canon in setOf("done", "none")) {
+                return lastSay.ifBlank { "已完成。" }
+            }
+
+            val targetNode = when {
+                plan.nodeId >= 1 -> dump.nodes.firstOrNull { it.id == plan.nodeId }
+                plan.viewId.isNotBlank() -> dump.nodes.firstOrNull { it.viewId.contains(plan.viewId, ignoreCase = true) }
+                plan.targetText.isNotBlank() -> dump.nodes.firstOrNull { it.displayLabel().contains(plan.targetText, ignoreCase = true) }
+                else -> null
+            }
+
+            if (PhoneAgentSafety.isSensitiveBlocked(plan.text) ||
+                (canon == "input_text" && dump.nodes.any { it.editable && PhoneAgentSafety.isSensitiveBlocked(it.displayLabel()) })
+            ) {
+                val stopMsg = "检测到密码或验证码输入框，已停止代操作，请您本人填写后继续。"
+                PhoneAgentBus.appendMessage("agent", stopMsg)
+                return stopMsg
+            }
+
+            if (isHighRisk(plan, targetNode)) {
+                val riskDesc = buildString {
+                    append("即将执行高风险操作：")
+                    when (canon) {
+                        "click_node", "click_text", "click_id" -> append("点击「${targetNode?.displayLabel().orEmpty().ifBlank { plan.targetText.ifBlank { "#${plan.nodeId}" } }}」")
+                        "input_text" -> append("输入「${plan.text.take(24)}」")
+                        "tap_xy" -> append("点击屏幕坐标 (${plan.x},${plan.y})")
+                        else -> append(plan.say.ifBlank { canon })
+                    }
+                }
+                val approved = PhoneAgentBus.awaitUserConfirmation(PendingHighRiskConfirm(riskDesc, plan))
+                if (!approved) {
+                    val cancelMsg = "用户已取消该高风险操作。"
+                    PhoneAgentBus.appendMessage("step", cancelMsg)
+                    return cancelMsg
+                }
+            }
+
+            PhoneAgentBus.update { it.copy(statusText = "执行操作 ($step/$maxSteps)…") }
+            val (ok, outcome) = executeSingleStepPrimitive(svc, plan.toScriptStep(), dump)
+            trace += "步骤$step: $canon -> $outcome"
+            PhoneAgentBus.appendMessage("step", "⚡ $outcome")
+            if (step == maxSteps) {
+                val limitMsg = "已达到本轮最大步数（$maxSteps 步），如需继续请再告诉我。"
+                PhoneAgentBus.appendMessage("agent", limitMsg)
+                return lastSay.ifBlank { limitMsg }
+            } else {
+                val waitMs = when {
+                    canon in setOf("open_app", "open_uri") -> 1050L
+                    canon == "wait" -> (plan.durationMs.takeIf { it > 0L } ?: 1200L).coerceIn(300L, 5000L)
+                    !ok -> 500L
+                    else -> 800L
+                }
+                delay(waitMs)
+            }
+        }
+        return lastSay.ifBlank { "已完成操控。" }
+    }
+
+    private suspend fun executeSingleStepPrimitive(
+        svc: PaAccessibilityService,
+        step: PhoneScriptStep,
+        dump: StructuredScreenDump,
+    ): Pair<Boolean, String> {
+        val canon = PhoneAgentSafety.canonicalAction(step.action)
+        return when (canon) {
             "back" -> {
                 val ok = withContext(Dispatchers.Main) { svc.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK) }
-                if (ok) "已执行系统返回" else "返回失败"
+                ok to if (ok) "已执行系统返回" else "返回失败"
             }
             "home" -> {
                 val ok = withContext(Dispatchers.Main) { svc.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME) }
-                if (ok) "已返回桌面" else "返回桌面失败"
+                ok to if (ok) "已返回桌面" else "返回桌面失败"
             }
-            "wait" -> "等待页面加载"
-            "open_app" -> launchAppByName(svc, plan.text)
-            "scroll_down" -> {
-                val ok = svc.performScreenSwipe(down = true)
-                if (ok) "已向下滚动页面" else "向下滚动失败"
+            "recents" -> {
+                val ok = withContext(Dispatchers.Main) { svc.performGlobalAction(AccessibilityService.GLOBAL_ACTION_RECENTS) }
+                ok to if (ok) "已打开最近任务" else "打开最近任务失败"
             }
-            "scroll_up" -> {
-                val ok = svc.performScreenSwipe(down = false)
-                if (ok) "已向上滚动页面" else "向上滚动失败"
+            "notifications" -> {
+                val ok = withContext(Dispatchers.Main) { svc.performGlobalAction(AccessibilityService.GLOBAL_ACTION_NOTIFICATIONS) }
+                ok to if (ok) "已下拉通知栏" else "下拉通知栏失败"
             }
-            "click" -> {
-                if (targetNode == null) return "未找到编号 [${plan.nodeId}] 的控件"
+            "wait" -> true to "等待页面加载"
+            "open_app" -> {
+                val msg = launchAppByName(svc, step.text)
+                (!msg.startsWith("未") && !msg.startsWith("无法") && !msg.startsWith("打开「")) to msg
+            }
+            "open_uri" -> {
+                val ok = svc.openUriSafely(step.text)
+                ok to if (ok) "已打开链接 ${step.text.take(40)}" else "无法打开链接（协议受限或未安装对应应用）"
+            }
+            "swipe" -> {
+                val dir = when (step.action.trim().lowercase()) {
+                    "scroll_down" -> "down"
+                    "scroll_up" -> "up"
+                    else -> step.direction.ifBlank { "down" }
+                }
+                val ok = svc.performDirectionalSwipe(
+                    direction = dir,
+                    startX = step.x,
+                    startY = step.y,
+                    endX = step.endX,
+                    endY = step.endY,
+                    durationMs = step.durationMs.takeIf { it > 0L } ?: 320L,
+                )
+                val dirLabel = when (dir) {
+                    "up" -> "向上"
+                    "left" -> "向左"
+                    "right" -> "向右"
+                    else -> "向下"
+                }
+                ok to if (ok) "已${dirLabel}滑动页面" else "${dirLabel}滑动失败"
+            }
+            "click_node" -> {
+                val targetNode = dump.nodes.firstOrNull { it.id == step.nodeId }
+                    ?: return false to "未找到编号 [${step.nodeId}] 的控件"
                 val ok = svc.performNodeClickOrTap(targetNode)
                 val label = targetNode.displayLabel().ifBlank { "#${targetNode.id}" }.take(24)
-                if (ok) "已点击「$label」" else "点击「$label」失败"
+                ok to if (ok) "已点击「$label」" else "点击「$label」失败"
             }
-            "input" -> {
-                val ok = svc.performNodeInput(targetNode, plan.text)
-                if (ok) "已输入「${plan.text.take(24)}」" else "未能向目标输入框写入文本"
+            "click_text" -> {
+                val q = step.targetText.ifBlank { step.text }
+                val ok = svc.performClickByText(q)
+                ok to if (ok) "已点击文本「${q.take(24)}」" else "屏幕上未找到可点击文本「${q.take(24)}」"
             }
-            else -> "跳过未知操作：${plan.action}"
+            "click_id" -> {
+                val ok = svc.performClickByViewId(step.viewId)
+                ok to if (ok) "已点击控件 ${step.viewId}" else "未找到控件 ID：${step.viewId}"
+            }
+            "tap_xy" -> {
+                val ok = svc.performNormalizedTap(step.x, step.y)
+                ok to if (ok) "已点击屏幕位置 (${step.x},${step.y})" else "坐标点击 (${step.x},${step.y}) 失败"
+            }
+            "long_press" -> {
+                val targetNode = if (step.nodeId >= 1) dump.nodes.firstOrNull { it.id == step.nodeId }
+                else if (step.targetText.isNotBlank()) dump.nodes.firstOrNull { it.displayLabel().contains(step.targetText, ignoreCase = true) }
+                else if (step.viewId.isNotBlank()) dump.nodes.firstOrNull { it.viewId.contains(step.viewId, ignoreCase = true) }
+                else null
+                val ok = svc.performLongPress(targetNode, step.x, step.y, step.durationMs.takeIf { it > 0L } ?: 650L)
+                ok to if (ok) "已执行长按" else "长按目标失败"
+            }
+            "input_text" -> {
+                val targetNode = if (step.nodeId >= 1) dump.nodes.firstOrNull { it.id == step.nodeId }
+                else if (step.viewId.isNotBlank()) dump.nodes.firstOrNull { it.viewId.contains(step.viewId, ignoreCase = true) }
+                else dump.nodes.firstOrNull { it.editable }
+                val ok = svc.performNodeInput(targetNode, step.text)
+                ok to if (ok) "已输入「${step.text.take(24)}」" else "未能向目标输入框写入文本"
+            }
+            "submit_ime" -> {
+                val ok = svc.performImeSubmit()
+                ok to if (ok) "已提交输入/搜索" else "未能触发输入法提交"
+            }
+            "wait_for_text" -> {
+                val q = step.targetText.ifBlank { step.text }
+                val ok = svc.waitForText(q, step.timeoutMs)
+                ok to if (ok) "已等到「$q」" else "等待「$q」超时"
+            }
+            "read_screen" -> true to "已读取屏幕（${dump.appName}）"
+            else -> false to "未知操作：${step.action}"
         }
     }
 
@@ -359,6 +1133,31 @@ internal object PhoneAgentEngine {
             "xiaohongshu" to "小红书",
             "meituan" to "美团",
             "calendar" to "日历",
+            "cainiao" to "菜鸟",
+            "菜鸟裹裹" to "菜鸟",
+            "amap" to "高德地图",
+            "高德" to "高德地图",
+            "百度地图" to "百度地图",
+            "jd" to "京东",
+            "京东" to "京东",
+            "pinduoduo" to "拼多多",
+            "携程" to "携程旅行",
+            "饿了么" to "饿了么",
+            "qq" to "QQ",
+            "dingtalk" to "钉钉",
+            "钉钉" to "钉钉",
+            "feishu" to "飞书",
+            "飞书" to "飞书",
+            "企业微信" to "企业微信",
+            "网易云" to "网易云音乐",
+            "qq音乐" to "QQ音乐",
+            "zhihu" to "知乎",
+            "weibo" to "微博",
+            "豆瓣" to "豆瓣",
+            "闲鱼" to "闲鱼",
+            "浏览器" to "浏览器",
+            "相册" to "相册",
+            "时钟" to "时钟",
         )
         val normalized = aliases[query] ?: query
         val pm = context.packageManager
@@ -369,7 +1168,7 @@ internal object PhoneAgentEngine {
             label == normalized || label == query
         } ?: resolved.firstOrNull { ri ->
             val label = ri.loadLabel(pm)?.toString().orEmpty().trim().lowercase()
-            label.contains(normalized) || normalized.contains(label) && label.length >= 2
+            label.contains(normalized) || (normalized.contains(label) && label.length >= 2)
         } ?: return "未在手机上找到应用「$rawName」"
         val pkg = match.activityInfo.packageName
         val label = match.loadLabel(pm)?.toString().orEmpty().ifBlank { rawName }
@@ -383,9 +1182,10 @@ internal object PhoneAgentEngine {
 }
 
 /**
- * Native Android System Overlay floating window for the Phone Agent (DSH-style):
+ * Native Android System Overlay floating window for the Phone Agent:
  * - Collapsed: draggable sleek orb (FLAG_NOT_FOCUSABLE, zero interference with underlying apps).
- * - Expanded: interactive mini-console with live agent replies, step trace, risk confirmation & EditText keyboard input.
+ * - Expanded: interactive mini-console with mode pills, scrollable preset chips, live step trace,
+ *   one-tap "Save as Preset", risk confirmation & EditText keyboard input.
  */
 internal class PhoneAgentOverlayWindow(private val service: PaAccessibilityService) {
     private val wm = service.getSystemService(Context.WINDOW_SERVICE) as WindowManager
@@ -398,6 +1198,10 @@ internal class PhoneAgentOverlayWindow(private val service: PaAccessibilityServi
     private var orbView: TextView? = null
     private var panelView: LinearLayout? = null
     private var statusBadge: TextView? = null
+    private var modeButtons: Map<PhoneAgentMode, TextView> = emptyMap()
+    private var savePresetBtn: TextView? = null
+    private var presetContainer: LinearLayout? = null
+    private var lastPresetsVersion: Int = -1
     private var messagesContainer: LinearLayout? = null
     private var messagesScroll: ScrollView? = null
     private var confirmBar: LinearLayout? = null
@@ -423,6 +1227,8 @@ internal class PhoneAgentOverlayWindow(private val service: PaAccessibilityServi
             if (startExpanded && !expanded) setExpanded(true)
             return true
         }
+        PhoneAgentBus.syncMode(PhoneAgentPresetStore(service).getMode())
+        lastPresetsVersion = -1
         val root = FrameLayout(service)
         val orb = buildOrbView()
         val panel = buildPanelView()
@@ -468,6 +1274,8 @@ internal class PhoneAgentOverlayWindow(private val service: PaAccessibilityServi
         layoutParams = null
         orbView = null
         panelView = null
+        modeButtons = emptyMap()
+        presetContainer = null
         expanded = false
         if (v != null) runCatching { wm.removeView(v) }
         PhoneAgentBus.update { it.copy(overlayVisible = false, expanded = false) }
@@ -490,7 +1298,6 @@ internal class PhoneAgentOverlayWindow(private val service: PaAccessibilityServi
                 withContext(Dispatchers.Main) {
                     rootView?.visibility = View.VISIBLE
                     if (wasExpanded && rootView != null) {
-                        // Keep panel expanded if user had it open
                         panelView?.visibility = View.VISIBLE
                     }
                 }
@@ -508,17 +1315,31 @@ internal class PhoneAgentOverlayWindow(private val service: PaAccessibilityServi
     }
 
     private fun renderState(st: PhoneAgentUiState) {
-        statusBadge?.text = st.statusText
+        statusBadge?.text = st.stepProgress.ifBlank { st.statusText }
         val orb = orbView
         if (orb != null) {
             orb.text = if (st.running) "⚡" else "AI"
-            val bg = GradientDrawable().apply {
+            orb.background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
                 setColor(if (st.running) Color.parseColor("#2E8B63") else Color.parseColor("#1F6FEB"))
                 setStroke(dp(2), Color.WHITE)
             }
-            orb.background = bg
         }
+        modeButtons.forEach { (mode, tv) ->
+            val selected = mode == st.mode
+            tv.setTextColor(Color.parseColor(if (selected) "#FFFFFF" else "#475467"))
+            tv.background = GradientDrawable().apply {
+                cornerRadius = dp(10).toFloat()
+                setColor(Color.parseColor(if (selected) "#1F6FEB" else "#EEF2F7"))
+            }
+        }
+        savePresetBtn?.visibility = if (!st.running && st.lastGeneratedScript != null) View.VISIBLE else View.GONE
+
+        if (lastPresetsVersion != st.presetsVersion) {
+            lastPresetsVersion = st.presetsVersion
+            rebuildPresetChips()
+        }
+
         stopOrClearBtn?.text = if (st.running) "停止" else "清空"
         sendBtn?.alpha = if (st.running) 0.55f else 1f
 
@@ -537,7 +1358,7 @@ internal class PhoneAgentOverlayWindow(private val service: PaAccessibilityServi
         container.removeAllViews()
         if (st.messages.isEmpty()) {
             val emptyTv = TextView(service).apply {
-                text = "已就绪。输入想让助理在手机上执行的操作（如「打开微信」「总结当前页面」「向下翻页并点进第一条」）。"
+                text = "已就绪（${st.mode.label}模式）。点击上方预设一键执行，或输入操控指令（如「打开菜鸟查待取快递」）。"
                 setTextColor(Color.parseColor("#66768A"))
                 textSize = 12f
                 setPadding(dp(4), dp(8), dp(4), dp(8))
@@ -549,6 +1370,34 @@ internal class PhoneAgentOverlayWindow(private val service: PaAccessibilityServi
             }
         }
         messagesScroll?.post { messagesScroll?.fullScroll(View.FOCUS_DOWN) }
+    }
+
+    private fun rebuildPresetChips() {
+        val row = presetContainer ?: return
+        row.removeAllViews()
+        val store = PhoneAgentPresetStore(service)
+        store.listAll().forEach { preset ->
+            val chip = TextView(service).apply {
+                text = preset.name
+                setTextColor(Color.parseColor("#1F6FEB"))
+                textSize = 11.5f
+                setPadding(dp(9), dp(4), dp(9), dp(4))
+                background = GradientDrawable().apply {
+                    cornerRadius = dp(10).toFloat()
+                    setColor(Color.parseColor("#EAF2FE"))
+                    setStroke(dp(1), Color.parseColor("#C5DCFC"))
+                }
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ).apply { setMargins(0, 0, dp(5), 0) }
+                setOnClickListener {
+                    hideKeyboard()
+                    PhoneAgentEngine.runPreset(service, preset)
+                }
+            }
+            row.addView(chip)
+        }
     }
 
     private fun buildMessageRow(msg: PhoneAgentLogItem): View {
@@ -643,7 +1492,7 @@ internal class PhoneAgentOverlayWindow(private val service: PaAccessibilityServi
                 setStroke(dp(2), Color.WHITE)
             }
             setOnTouchListener { _, event ->
-                val lp = layoutParams ?: return@setOnTouchListener false
+                layoutParams ?: return@setOnTouchListener false
                 when (event.action) {
                     MotionEvent.ACTION_DOWN -> {
                         downRawX = event.rawX
@@ -731,12 +1580,64 @@ internal class PhoneAgentOverlayWindow(private val service: PaAccessibilityServi
         header.addView(closeBtn)
         panel.addView(header)
 
+        // Mode switcher row + optional "Save as Preset" chip
+        val modeRow = LinearLayout(service).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { setMargins(0, dp(6), 0, 0) }
+        }
+        val modeBtnMap = mutableMapOf<PhoneAgentMode, TextView>()
+        PhoneAgentMode.entries.forEachIndexed { i, mode ->
+            val btn = TextView(service).apply {
+                text = mode.label
+                textSize = 11.5f
+                setPadding(dp(9), dp(3), dp(9), dp(3))
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ).apply { if (i > 0) setMargins(dp(5), 0, 0, 0) }
+                setOnClickListener { PhoneAgentEngine.setMode(service, mode) }
+            }
+            modeBtnMap[mode] = btn
+            modeRow.addView(btn)
+        }
+        modeButtons = modeBtnMap
+
+        val saveBtn = TextView(service).apply {
+            text = "★ 存为预设"
+            setTextColor(Color.parseColor("#1D6F4B"))
+            textSize = 11.5f
+            visibility = View.GONE
+            setPadding(dp(9), dp(3), dp(9), dp(3))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(10).toFloat()
+                setColor(Color.parseColor("#E7F5EE"))
+                setStroke(dp(1), Color.parseColor("#A6D9BE"))
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { setMargins(dp(8), 0, 0, 0) }
+            setOnClickListener {
+                val candidate = PhoneAgentBus.state.value.lastGeneratedScript ?: return@setOnClickListener
+                val saved = PhoneAgentPresetStore(service).saveCustomPreset(candidate)
+                PhoneAgentBus.update { it.copy(lastGeneratedScript = null) }
+                PhoneAgentBus.appendMessage("step", "⚡ 已保存为预设「${saved.name}」，可随时一键复用")
+            }
+        }
+        savePresetBtn = saveBtn
+        modeRow.addView(saveBtn)
+        panel.addView(modeRow)
+
         // Messages ScrollView
         val scroll = ScrollView(service).apply {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
-                dp(190),
-            ).apply { setMargins(0, dp(8), 0, dp(6)) }
+                dp(168),
+            ).apply { setMargins(0, dp(6), 0, dp(6)) }
             isVerticalScrollBarEnabled = true
         }
         val msgList = LinearLayout(service).apply {
@@ -783,6 +1684,22 @@ internal class PhoneAgentOverlayWindow(private val service: PaAccessibilityServi
         confirmBar = cBar
         panel.addView(cBar)
 
+        // Horizontal scrollable preset chips bar
+        val presetScroll = HorizontalScrollView(service).apply {
+            isHorizontalScrollBarEnabled = false
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { setMargins(0, 0, 0, dp(5)) }
+        }
+        val presetRow = LinearLayout(service).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        presetScroll.addView(presetRow)
+        presetContainer = presetRow
+        panel.addView(presetScroll)
+
         // Quick action chips
         val quickRow = LinearLayout(service).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -792,16 +1709,17 @@ internal class PhoneAgentOverlayWindow(private val service: PaAccessibilityServi
                 LinearLayout.LayoutParams.WRAP_CONTENT,
             ).apply { setMargins(0, 0, 0, dp(6)) }
         }
-        quickRow.addView(makeMiniButton("读当前屏", "#1F6FEB", "#EAF2FE") {
-            PhoneAgentEngine.runUserPrompt(service, "请读取并简洁总结当前屏幕显示的核心内容，不需要点击任何按钮。")
-        })
-        quickRow.addView(makeMiniButton("返回", "#344054", "#F2F4F7") {
+        quickRow.addView(makeMiniButton("返回", "#344054", "#F2F4F7", leftMargin = false) {
             service.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
             PhoneAgentBus.appendMessage("step", "⚡ 已执行返回")
         })
         quickRow.addView(makeMiniButton("桌面", "#344054", "#F2F4F7") {
             service.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)
             PhoneAgentBus.appendMessage("step", "⚡ 已返回桌面")
+        })
+        quickRow.addView(makeMiniButton("最近", "#344054", "#F2F4F7") {
+            service.performGlobalAction(AccessibilityService.GLOBAL_ACTION_RECENTS)
+            PhoneAgentBus.appendMessage("step", "⚡ 已打开最近任务")
         })
         val stopClear = makeMiniButton("清空", "#667085", "#F2F4F7") {
             if (PhoneAgentBus.state.value.running) PhoneAgentEngine.stop() else PhoneAgentBus.clearMessages()
@@ -816,7 +1734,7 @@ internal class PhoneAgentOverlayWindow(private val service: PaAccessibilityServi
             gravity = Gravity.CENTER_VERTICAL
         }
         val edit = EditText(service).apply {
-            hint = "发指令给助理（如：打开微信 / 帮我点…）"
+            hint = "发指令给助理（如：打开菜鸟 / 总结屏幕）"
             setHintTextColor(Color.parseColor("#98A2B3"))
             setTextColor(Color.parseColor("#182230"))
             textSize = 13f
@@ -870,22 +1788,27 @@ internal class PhoneAgentOverlayWindow(private val service: PaAccessibilityServi
         PhoneAgentEngine.runUserPrompt(service, text)
     }
 
-    private fun makeMiniButton(label: String, textColorHex: String, bgHex: String, onClick: () -> Unit): TextView =
-        TextView(service).apply {
-            text = label
-            setTextColor(Color.parseColor(textColorHex))
-            textSize = 11.5f
-            setPadding(dp(9), dp(4), dp(9), dp(4))
-            background = GradientDrawable().apply {
-                cornerRadius = dp(10).toFloat()
-                setColor(Color.parseColor(bgHex))
-            }
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply { setMargins(dp(5), 0, 0, 0) }
-            setOnClickListener { onClick() }
+    private fun makeMiniButton(
+        label: String,
+        textColorHex: String,
+        bgHex: String,
+        leftMargin: Boolean = true,
+        onClick: () -> Unit,
+    ): TextView = TextView(service).apply {
+        text = label
+        setTextColor(Color.parseColor(textColorHex))
+        textSize = 11.5f
+        setPadding(dp(9), dp(4), dp(9), dp(4))
+        background = GradientDrawable().apply {
+            cornerRadius = dp(10).toFloat()
+            setColor(Color.parseColor(bgHex))
         }
+        layoutParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+        ).apply { if (leftMargin) setMargins(dp(5), 0, 0, 0) }
+        setOnClickListener { onClick() }
+    }
 
     fun runOnMain(block: () -> Unit) {
         if (Looper.myLooper() == Looper.getMainLooper()) block() else mainHandler.post(block)
@@ -913,33 +1836,78 @@ internal suspend fun PaAccessibilityService.dispatchTapGesture(x: Float, y: Floa
         if (!dispatched && cont.isActive) cont.resume(false)
     }
 
-internal suspend fun PaAccessibilityService.dispatchSwipeGesture(down: Boolean): Boolean =
-    suspendCancellableCoroutine { cont ->
-        val dm = resources.displayMetrics
-        val cx = dm.widthPixels * 0.5f
-        val startY = if (down) dm.heightPixels * 0.72f else dm.heightPixels * 0.30f
-        val endY = if (down) dm.heightPixels * 0.28f else dm.heightPixels * 0.74f
-        val path = Path().apply {
-            moveTo(cx, startY)
-            lineTo(cx, endY)
-        }
-        val stroke = GestureDescription.StrokeDescription(path, 0L, 320L)
-        val desc = GestureDescription.Builder().addStroke(stroke).build()
-        val dispatched = dispatchGesture(
-            desc,
-            object : AccessibilityService.GestureResultCallback() {
-                override fun onCompleted(gestureDescription: GestureDescription?) {
-                    if (cont.isActive) cont.resume(true)
-                }
+internal suspend fun PaAccessibilityService.dispatchLongPressGesture(
+    x: Float,
+    y: Float,
+    durationMs: Long = 650L,
+): Boolean = suspendCancellableCoroutine { cont ->
+    val path = Path().apply { moveTo(x, y) }
+    val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs.coerceIn(450L, 1500L))
+    val desc = GestureDescription.Builder().addStroke(stroke).build()
+    val dispatched = dispatchGesture(
+        desc,
+        object : AccessibilityService.GestureResultCallback() {
+            override fun onCompleted(gestureDescription: GestureDescription?) {
+                if (cont.isActive) cont.resume(true)
+            }
 
-                override fun onCancelled(gestureDescription: GestureDescription?) {
-                    if (cont.isActive) cont.resume(false)
-                }
-            },
-            null,
+            override fun onCancelled(gestureDescription: GestureDescription?) {
+                if (cont.isActive) cont.resume(false)
+            }
+        },
+        null,
+    )
+    if (!dispatched && cont.isActive) cont.resume(false)
+}
+
+internal suspend fun PaAccessibilityService.dispatchSwipeGesture(down: Boolean): Boolean =
+    dispatchCustomSwipeGesture(if (down) "down" else "up")
+
+internal suspend fun PaAccessibilityService.dispatchCustomSwipeGesture(
+    direction: String,
+    startNormX: Int = -1,
+    startNormY: Int = -1,
+    endNormX: Int = -1,
+    endNormY: Int = -1,
+    durationMs: Long = 320L,
+): Boolean = suspendCancellableCoroutine { cont ->
+    val dm = resources.displayMetrics
+    val w = dm.widthPixels.toFloat()
+    val h = dm.heightPixels.toFloat()
+    val hasCustom = startNormX in 0..1000 && startNormY in 0..1000 && endNormX in 0..1000 && endNormY in 0..1000
+    val (sx, sy, ex, ey) = when {
+        hasCustom -> listOf(
+            (w * (startNormX / 1000f)).coerceIn(4f, w - 4f),
+            (h * (startNormY / 1000f)).coerceIn(4f, h - 4f),
+            (w * (endNormX / 1000f)).coerceIn(4f, w - 4f),
+            (h * (endNormY / 1000f)).coerceIn(4f, h - 4f),
         )
-        if (!dispatched && cont.isActive) cont.resume(false)
+        direction == "up" -> listOf(w * 0.5f, h * 0.30f, w * 0.5f, h * 0.74f)
+        direction == "left" -> listOf(w * 0.80f, h * 0.50f, w * 0.18f, h * 0.50f)
+        direction == "right" -> listOf(w * 0.20f, h * 0.50f, w * 0.82f, h * 0.50f)
+        else -> listOf(w * 0.5f, h * 0.72f, w * 0.5f, h * 0.28f) // down = finger drags bottom->top to scroll down
     }
+    val path = Path().apply {
+        moveTo(sx, sy)
+        lineTo(ex, ey)
+    }
+    val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs.coerceIn(180L, 1200L))
+    val desc = GestureDescription.Builder().addStroke(stroke).build()
+    val dispatched = dispatchGesture(
+        desc,
+        object : AccessibilityService.GestureResultCallback() {
+            override fun onCompleted(gestureDescription: GestureDescription?) {
+                if (cont.isActive) cont.resume(true)
+            }
+
+            override fun onCancelled(gestureDescription: GestureDescription?) {
+                if (cont.isActive) cont.resume(false)
+            }
+        },
+        null,
+    )
+    if (!dispatched && cont.isActive) cont.resume(false)
+}
 
 internal fun openOverlayPermissionSettings(context: Context): Boolean = runCatching {
     val intent = Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:${context.packageName}"))

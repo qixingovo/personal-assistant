@@ -4,13 +4,19 @@ import android.accessibilityservice.AccessibilityService
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
 import android.graphics.Rect
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.util.Base64
+import android.view.Display
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -20,25 +26,31 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import java.io.ByteArrayOutputStream
 import java.lang.ref.WeakReference
 import java.util.concurrent.CopyOnWriteArrayList
+import kotlin.coroutines.resume
 import kotlin.math.abs
 
 /**
- * #14 Opt-in Experimental Android Accessibility Screen Perception & DSH-style Floating Phone Agent.
+ * #14 Opt-in Experimental Android Accessibility Screen Perception & Floating Phone Agent.
  *
  * Strict privacy & safety guarantees:
  * - OFF by default; requires explicit in-app toggle + Android System Accessibility permission (+ Overlay for floating console).
  * - Automatically skips password fields (isPassword == true).
  * - Keeps at most 5 recent screen text snapshots purely in RAM; turning OFF wipes RAM & closes overlay immediately.
- * - High-risk actions (payment / transfer / order / delete / uninstall) always pause for explicit confirmation in the overlay.
+ * - Screenshots for vision fallback (Android 11+) stay strictly in RAM (never written to disk) and hide the overlay first.
+ * - High-risk actions (payment / transfer / order / send / delete / uninstall) always pause for explicit confirmation.
  */
 internal data class ScreenSnapshot(
     val packageName: String,
@@ -88,6 +100,7 @@ internal object ScreenPerceptionBridge {
     fun attach(service: PaAccessibilityService) {
         serviceRef = WeakReference(service)
         val prefs = AccessibilityAgentPrefs(service.applicationContext)
+        PhoneAgentBus.syncMode(PhoneAgentPresetStore(service.applicationContext).getMode())
         if (prefs.isEnabled() && prefs.isOverlayEnabled() && Settings.canDrawOverlays(service)) {
             service.showAgentOverlay(startExpanded = false)
         }
@@ -187,24 +200,37 @@ class PaAccessibilityService : AccessibilityService() {
     internal fun captureStructuredScreen(): StructuredScreenDump {
         val (pkg, root) = findTargetAppRoot()
         if (root == null) return StructuredScreenDump(pkg, pkg.ifBlank { "未知界面" }, emptyList())
+        val dm = resources.displayMetrics
+        val sw = dm.widthPixels.coerceAtLeast(1)
+        val sh = dm.heightPixels.coerceAtLeast(1)
         val out = mutableListOf<CapturedUiNode>()
-        collectStructuredNodes(root, out, depth = 0)
+        collectStructuredNodes(root, out, depth = 0, screenWidth = sw, screenHeight = sh)
         val appName = if (pkg.isNotBlank()) AppUsageConnector.resolveAppLabel(packageManager, pkg) else "当前页面"
         return StructuredScreenDump(packageName = pkg, appName = appName, nodes = out)
     }
 
-    private fun collectStructuredNodes(node: AccessibilityNodeInfo?, out: MutableList<CapturedUiNode>, depth: Int) {
-        if (node == null || depth > 14 || out.size >= 55) return
+    private fun collectStructuredNodes(
+        node: AccessibilityNodeInfo?,
+        out: MutableList<CapturedUiNode>,
+        depth: Int,
+        screenWidth: Int,
+        screenHeight: Int,
+    ) {
+        if (node == null || depth > 18 || out.size >= 110) return
         if (node.isPassword || !node.isVisibleToUser) return
         val text = node.text?.toString()?.trim().orEmpty()
         val desc = node.contentDescription?.toString()?.trim().orEmpty()
+        val viewId = node.viewIdResourceName?.substringAfterLast('/')?.trim().orEmpty().take(48)
         val editable = node.isEditable
         val clickable = node.isClickable
+        val checked = node.isChecked
+        val selected = node.isSelected
+        val scrollable = node.isScrollable
         val rect = Rect()
         node.getBoundsInScreen(rect)
         val hasBounds = rect.width() > 4 && rect.height() > 4
 
-        if (hasBounds && (text.isNotBlank() || desc.isNotBlank() || editable)) {
+        if (hasBounds && (text.isNotBlank() || desc.isNotBlank() || editable || (clickable && viewId.isNotBlank()))) {
             val cls = node.className?.toString().orEmpty().substringAfterLast('.')
             val role = when {
                 editable -> "输入框"
@@ -215,6 +241,8 @@ class PaAccessibilityService : AccessibilityService() {
             }
             val dup = out.lastOrNull()?.let { it.text == text && it.desc == desc && it.bounds == rect } == true
             if (!dup) {
+                val nx = ((rect.centerX() * 1000f) / screenWidth).toInt().coerceIn(0, 1000)
+                val ny = ((rect.centerY() * 1000f) / screenHeight).toInt().coerceIn(0, 1000)
                 out += CapturedUiNode(
                     id = out.size + 1,
                     role = role,
@@ -223,11 +251,17 @@ class PaAccessibilityService : AccessibilityService() {
                     clickable = clickable,
                     editable = editable,
                     bounds = rect,
+                    viewId = viewId,
+                    checked = checked,
+                    selected = selected,
+                    scrollable = scrollable,
+                    normX = nx,
+                    normY = ny,
                 )
             }
         }
         for (i in 0 until node.childCount) {
-            collectStructuredNodes(node.getChild(i), out, depth + 1)
+            collectStructuredNodes(node.getChild(i), out, depth + 1, screenWidth, screenHeight)
         }
     }
 
@@ -241,13 +275,13 @@ class PaAccessibilityService : AccessibilityService() {
                     root.findAccessibilityNodeInfosByText(label)?.firstOrNull { n ->
                         val r = Rect()
                         n.getBoundsInScreen(r)
-                        abs(r.centerX() - target.bounds.centerX()) <= 40 && abs(r.centerY() - target.bounds.centerY()) <= 40
+                        abs(r.centerX() - target.bounds.centerX()) <= 45 && abs(r.centerY() - target.bounds.centerY()) <= 45
                     }
                 } else null
                 var cur = matched
                 var depth = 0
                 var ok = false
-                while (cur != null && depth < 5) {
+                while (cur != null && depth < 6) {
                     if (cur.isClickable) {
                         ok = cur.performAction(AccessibilityNodeInfo.ACTION_CLICK)
                         if (ok) break
@@ -264,6 +298,71 @@ class PaAccessibilityService : AccessibilityService() {
             }
         }
         return if (w != null && w.isShowing()) w.withTemporarilyHidden(runClick) else runClick()
+    }
+
+    internal suspend fun performClickByText(query: String): Boolean {
+        val clean = query.trim()
+        if (clean.isBlank()) return false
+        val dump = withContext(Dispatchers.Main) { captureStructuredScreen() }
+        val match = dump.nodes.firstOrNull { it.clickable && (it.text.equals(clean, ignoreCase = true) || it.desc.equals(clean, ignoreCase = true)) }
+            ?: dump.nodes.firstOrNull { it.clickable && (it.text.contains(clean, ignoreCase = true) || it.desc.contains(clean, ignoreCase = true)) }
+            ?: dump.nodes.firstOrNull { it.text.equals(clean, ignoreCase = true) || it.desc.equals(clean, ignoreCase = true) }
+            ?: dump.nodes.firstOrNull { it.text.contains(clean, ignoreCase = true) || it.desc.contains(clean, ignoreCase = true) }
+            ?: return false
+        return performNodeClickOrTap(match)
+    }
+
+    internal suspend fun performClickByViewId(viewIdQuery: String): Boolean {
+        val clean = viewIdQuery.trim()
+        if (clean.isBlank()) return false
+        val dump = withContext(Dispatchers.Main) { captureStructuredScreen() }
+        val match = dump.nodes.firstOrNull { it.clickable && it.viewId.equals(clean, ignoreCase = true) }
+            ?: dump.nodes.firstOrNull { it.viewId.equals(clean, ignoreCase = true) }
+            ?: dump.nodes.firstOrNull { it.clickable && it.viewId.contains(clean, ignoreCase = true) }
+            ?: dump.nodes.firstOrNull { it.viewId.contains(clean, ignoreCase = true) }
+            ?: return false
+        return performNodeClickOrTap(match)
+    }
+
+    internal suspend fun performNormalizedTap(normX: Int, normY: Int): Boolean {
+        if (normX !in 0..1000 || normY !in 0..1000) return false
+        val w = overlay
+        val runTap: suspend () -> Boolean = {
+            withContext(Dispatchers.Main) {
+                val dm = resources.displayMetrics
+                val px = (dm.widthPixels * (normX / 1000f)).coerceIn(2f, (dm.widthPixels - 2).toFloat())
+                val py = (dm.heightPixels * (normY / 1000f)).coerceIn(2f, (dm.heightPixels - 2).toFloat())
+                dispatchTapGesture(px, py)
+            }
+        }
+        return if (w != null && w.isShowing()) w.withTemporarilyHidden(runTap) else runTap()
+    }
+
+    internal suspend fun performLongPress(
+        target: CapturedUiNode?,
+        normX: Int,
+        normY: Int,
+        durationMs: Long = 650L,
+    ): Boolean {
+        val w = overlay
+        val dur = durationMs.coerceIn(450L, 1500L)
+        val runPress: suspend () -> Boolean = {
+            withContext(Dispatchers.Main) {
+                val dm = resources.displayMetrics
+                val px = when {
+                    target != null && target.bounds.centerX() > 0 -> target.bounds.centerX().toFloat()
+                    normX in 0..1000 -> (dm.widthPixels * (normX / 1000f)).coerceIn(2f, (dm.widthPixels - 2).toFloat())
+                    else -> -1f
+                }
+                val py = when {
+                    target != null && target.bounds.centerY() > 0 -> target.bounds.centerY().toFloat()
+                    normY in 0..1000 -> (dm.heightPixels * (normY / 1000f)).coerceIn(2f, (dm.heightPixels - 2).toFloat())
+                    else -> -1f
+                }
+                if (px > 0f && py > 0f) dispatchLongPressGesture(px, py, dur) else false
+            }
+        }
+        return if (w != null && w.isShowing()) w.withTemporarilyHidden(runPress) else runPress()
     }
 
     internal suspend fun performNodeInput(target: CapturedUiNode?, text: String): Boolean {
@@ -294,6 +393,27 @@ class PaAccessibilityService : AccessibilityService() {
         return if (w != null && w.isShowing()) w.withTemporarilyHidden(runInput) else runInput()
     }
 
+    internal suspend fun performImeSubmit(): Boolean {
+        val w = overlay
+        val runSubmit: suspend () -> Boolean = {
+            val imeOk = withContext(Dispatchers.Main) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    val (_, root) = findTargetAppRoot()
+                    val editable = root?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+                        ?: findFirstEditableNode(root, null)
+                    editable?.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id) == true
+                } else false
+            }
+            if (imeOk) true else {
+                val dump = withContext(Dispatchers.Main) { captureStructuredScreen() }
+                val btnRe = Regex("^(搜索|搜一下|搜一搜|发送|前往|完成|确定|查询|Search|Send|Go)$", RegexOption.IGNORE_CASE)
+                val btn = dump.nodes.firstOrNull { btnRe.matches(it.text.ifBlank { it.desc }.trim()) }
+                if (btn != null) performNodeClickOrTap(btn) else false
+            }
+        }
+        return if (w != null && w.isShowing()) w.withTemporarilyHidden(runSubmit) else runSubmit()
+    }
+
     private fun findFirstEditableNode(root: AccessibilityNodeInfo?, target: CapturedUiNode?): AccessibilityNodeInfo? {
         if (root == null || root.isPassword) return null
         if (root.isEditable && root.isVisibleToUser) {
@@ -311,12 +431,105 @@ class PaAccessibilityService : AccessibilityService() {
         return null
     }
 
-    internal suspend fun performScreenSwipe(down: Boolean): Boolean {
+    internal suspend fun performScreenSwipe(down: Boolean): Boolean =
+        performDirectionalSwipe(if (down) "down" else "up")
+
+    internal suspend fun performDirectionalSwipe(
+        direction: String,
+        startX: Int = -1,
+        startY: Int = -1,
+        endX: Int = -1,
+        endY: Int = -1,
+        durationMs: Long = 320L,
+    ): Boolean {
         val w = overlay
         val runSwipe: suspend () -> Boolean = {
-            withContext(Dispatchers.Main) { dispatchSwipeGesture(down) }
+            withContext(Dispatchers.Main) {
+                dispatchCustomSwipeGesture(direction, startX, startY, endX, endY, durationMs)
+            }
         }
         return if (w != null && w.isShowing()) w.withTemporarilyHidden(runSwipe) else runSwipe()
+    }
+
+    internal suspend fun waitForText(query: String, timeoutMs: Long = 5000L): Boolean {
+        val clean = query.trim()
+        if (clean.isBlank()) return false
+        val deadline = System.currentTimeMillis() + timeoutMs.coerceIn(500L, 20_000L)
+        while (System.currentTimeMillis() <= deadline) {
+            val dump = withContext(Dispatchers.Main) { captureStructuredScreen() }
+            if (dump.nodes.any { it.displayLabel().contains(clean, ignoreCase = true) }) {
+                return true
+            }
+            delay(350L)
+        }
+        return false
+    }
+
+    internal fun openUriSafely(uri: String): Boolean {
+        if (!PhoneAgentSafety.isAllowedUri(uri)) return false
+        return runCatching {
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(uri.trim())).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            true
+        }.getOrDefault(false)
+    }
+
+    internal suspend fun captureScreenshotDataUrl(): String? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
+        val w = overlay
+        val captureBlock: suspend () -> String? = {
+            withTimeoutOrNull(3_500L) {
+                suspendCancellableCoroutine { cont ->
+                    runCatching {
+                        takeScreenshot(
+                            Display.DEFAULT_DISPLAY,
+                            mainExecutor,
+                            object : TakeScreenshotCallback {
+                                override fun onSuccess(screenshot: ScreenshotResult) {
+                                    val encoded = runCatching {
+                                        val hw = screenshot.hardwareBuffer
+                                        try {
+                                            val hwBmp = Bitmap.wrapHardwareBuffer(hw, screenshot.colorSpace)
+                                                ?: return@runCatching null
+                                            val soft = try {
+                                                hwBmp.copy(Bitmap.Config.ARGB_8888, false)
+                                            } finally {
+                                                hwBmp.recycle()
+                                            } ?: return@runCatching null
+                                            val maxDim = maxOf(soft.width, soft.height)
+                                            val scaled = if (maxDim > 768) {
+                                                val ratio = 768f / maxDim
+                                                val outW = (soft.width * ratio).toInt().coerceAtLeast(1)
+                                                val outH = (soft.height * ratio).toInt().coerceAtLeast(1)
+                                                val bmp = Bitmap.createScaledBitmap(soft, outW, outH, true)
+                                                if (bmp !== soft) soft.recycle()
+                                                bmp
+                                            } else soft
+                                            try {
+                                                val baos = ByteArrayOutputStream()
+                                                scaled.compress(Bitmap.CompressFormat.JPEG, 72, baos)
+                                                "data:image/jpeg;base64," + Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
+                                            } finally {
+                                                scaled.recycle()
+                                            }
+                                        } finally {
+                                            hw.close()
+                                        }
+                                    }.getOrNull()
+                                    if (cont.isActive) cont.resume(encoded)
+                                }
+
+                                override fun onFailure(errorCode: Int) {
+                                    if (cont.isActive) cont.resume(null)
+                                }
+                            },
+                        )
+                    }.onFailure {
+                        if (cont.isActive) cont.resume(null)
+                    }
+                }
+            }
+        }
+        return if (w != null && w.isShowing()) w.withTemporarilyHidden(captureBlock) else captureBlock()
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -370,13 +583,42 @@ internal fun AccessibilityAgentScreen(
 ) {
     val context = LocalContext.current
     val prefs = remember(context) { AccessibilityAgentPrefs(context) }
+    val presetStore = remember(context) { PhoneAgentPresetStore(context) }
+    val visionModel = remember(context) { runCatching { ModelSettings(context).view().visionModel }.getOrDefault("") }
+
     var enabled by remember { mutableStateOf(prefs.isEnabled()) }
     var overlayEnabled by remember { mutableStateOf(prefs.isOverlayEnabled()) }
     var sysEnabled by remember { mutableStateOf(ScreenPerceptionBridge.isSystemServiceEnabled(context)) }
     var canOverlay by remember { mutableStateOf(Settings.canDrawOverlays(context)) }
     var snapshots by remember { mutableStateOf(ScreenPerceptionBridge.recentSnapshots()) }
     val agentState by PhoneAgentBus.state.collectAsState()
+    var presets by remember(agentState.presetsVersion) { mutableStateOf(presetStore.listAll()) }
     var bannerMsg by remember { mutableStateOf<String?>(null) }
+
+    // Preset Create / Edit dialog state
+    var showPresetEditor by remember { mutableStateOf(false) }
+    var editingPresetId by remember { mutableStateOf("") }
+    var draftName by remember { mutableStateOf("") }
+    var draftDesc by remember { mutableStateOf("") }
+    var draftMode by remember { mutableStateOf(PhoneAgentMode.SCRIPT_AUTO) }
+    var draftPrompt by remember { mutableStateOf("") }
+    var draftStepsJson by remember { mutableStateOf("") }
+    var draftError by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(Unit) {
+        PhoneAgentBus.syncMode(presetStore.getMode())
+    }
+
+    fun openEditor(source: PhoneAgentPreset?, copyAsNew: Boolean) {
+        editingPresetId = if (source == null || copyAsNew || source.builtIn) "" else source.id
+        draftName = if (source == null) "" else if (copyAsNew || source.builtIn) "${source.name} 副本" else source.name
+        draftDesc = source?.description.orEmpty()
+        draftMode = source?.mode ?: agentState.mode
+        draftPrompt = source?.prompt.orEmpty()
+        draftStepsJson = if (source != null && source.steps.isNotEmpty()) PhoneAgentScriptCodec.encodeSteps(source.steps, pretty = true) else ""
+        draftError = null
+        showPresetEditor = true
+    }
 
     BackHandler(onBack = onBack)
     Column(
@@ -392,6 +634,7 @@ internal fun AccessibilityAgentScreen(
                 sysEnabled = ScreenPerceptionBridge.isSystemServiceEnabled(context)
                 canOverlay = Settings.canDrawOverlays(context)
                 snapshots = ScreenPerceptionBridge.recentSnapshots()
+                presets = presetStore.listAll()
             }) { Text("刷新") }
         }
 
@@ -407,7 +650,7 @@ internal fun AccessibilityAgentScreen(
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
                     Column(Modifier.weight(1f)) {
                         Text("启用屏幕感知与 Agent 控制", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, color = TodayPalette.Ink)
-                        Text("自动跳过密码框；支付、转账、删除等高风险操作会先弹窗确认。", style = MaterialTheme.typography.labelSmall, color = TodayPalette.Muted)
+                        Text("自动跳过密码框；支付、转账、外发消息、删除等高风险动作必先确认。", style = MaterialTheme.typography.labelSmall, color = TodayPalette.Muted)
                     }
                     Switch(
                         checked = enabled,
@@ -422,8 +665,8 @@ internal fun AccessibilityAgentScreen(
                 HorizontalDivider(color = TodayPalette.BorderSoft)
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
                     Column(Modifier.weight(1f)) {
-                        Text("开启悬浮窗控制台（类 DSH）", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium, color = TodayPalette.Ink)
-                        Text("在任意 App 顶部悬浮气泡，点开即可输入指令、查看助理回复与操作步骤。", style = MaterialTheme.typography.labelSmall, color = TodayPalette.Muted)
+                        Text("开启悬浮窗控制台", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium, color = TodayPalette.Ink)
+                        Text("悬浮在任意 App 顶部，支持切换执行模式、点击预设脚本或直接发指令。", style = MaterialTheme.typography.labelSmall, color = TodayPalette.Muted)
                     }
                     Switch(
                         checked = overlayEnabled,
@@ -489,7 +732,127 @@ internal fun AccessibilityAgentScreen(
             }
         }
 
-        // 2. Recent Agent Console Logs
+        // 2. Execution Mode & Vision Fallback Status Card
+        Surface(color = TodayPalette.CardPure, shape = RoundedCornerShape(16.dp), border = BorderStroke(1.dp, TodayPalette.BorderSubtle), modifier = Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("默认操控模式", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, color = TodayPalette.Ink)
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    PhoneAgentMode.entries.forEach { mode ->
+                        val selected = agentState.mode == mode
+                        Surface(
+                            color = if (selected) MaterialTheme.colorScheme.primary else TodayPalette.CardSoft,
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, if (selected) MaterialTheme.colorScheme.primary else TodayPalette.BorderSoft),
+                            modifier = Modifier.weight(1f).clickable {
+                                PhoneAgentEngine.setMode(context, mode)
+                                bannerMsg = "已切换为「${mode.label}」模式：${mode.desc}"
+                            },
+                        ) {
+                            Column(Modifier.padding(horizontal = 8.dp, vertical = 8.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                                Text(
+                                    mode.label,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (selected) MaterialTheme.colorScheme.onPrimary else TodayPalette.Ink,
+                                )
+                            }
+                        }
+                    }
+                }
+                Text(agentState.mode.desc, style = MaterialTheme.typography.labelSmall, color = TodayPalette.Muted)
+                HorizontalDivider(color = TodayPalette.BorderSoft)
+                val visionStatus = when {
+                    Build.VERSION.SDK_INT < Build.VERSION_CODES.R -> "视觉截图回退需 Android 11+（当前系统暂不支持，仅使用控件树）"
+                    visionModel.isNotBlank() -> "视觉回退：已就绪（$visionModel）· 无控件页面或卡住时自动截屏坐标点击"
+                    else -> "视觉回退：未配置视觉模型（在「模型服务」填写支持图片的模型后，WebView/无控件页面将自动启用截图坐标点击）"
+                }
+                Text(
+                    visionStatus,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && visionModel.isNotBlank()) TodayPalette.Success.text else TodayPalette.Muted,
+                )
+            }
+        }
+
+        // 3. Preset Script Library Card
+        Surface(color = TodayPalette.CardPure, shape = RoundedCornerShape(16.dp), border = BorderStroke(1.dp, TodayPalette.BorderSubtle), modifier = Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                    Column {
+                        Text("预设脚本库（${presets.size}）", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, color = TodayPalette.Ink)
+                        Text("脚本确定性执行，失败或界面停滞自动由 AI 自愈；可在悬浮窗一键存为预设。", style = MaterialTheme.typography.labelSmall, color = TodayPalette.Muted)
+                    }
+                    TextButton(onClick = { openEditor(null, copyAsNew = false) }, contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)) {
+                        Text("＋ 新建", style = MaterialTheme.typography.labelLarge)
+                    }
+                }
+                presets.forEach { preset ->
+                    Surface(color = TodayPalette.CardSoft, shape = RoundedCornerShape(12.dp), border = BorderStroke(1.dp, TodayPalette.BorderSoft), modifier = Modifier.fillMaxWidth()) {
+                        Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.weight(1f)) {
+                                    Text(preset.name, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold, color = TodayPalette.Ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Surface(color = TodayPalette.CardPure, shape = RoundedCornerShape(8.dp), border = BorderStroke(1.dp, TodayPalette.BorderSoft)) {
+                                        Text(
+                                            if (preset.builtIn) "内置 · ${preset.mode.label}" else "自定义 · ${preset.mode.label}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = TodayPalette.Muted,
+                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                        )
+                                    }
+                                }
+                                Text(
+                                    if (preset.steps.isNotEmpty()) "${preset.steps.size} 步脚本" else "AI 规划",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = TodayPalette.InkSecondary,
+                                )
+                            }
+                            if (preset.description.isNotBlank()) {
+                                Text(preset.description, style = MaterialTheme.typography.labelSmall, color = TodayPalette.Muted, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            }
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End, verticalAlignment = Alignment.CenterVertically) {
+                                if (!preset.builtIn) {
+                                    TextButton(
+                                        onClick = {
+                                            presetStore.deleteCustomPreset(preset.id)
+                                            presets = presetStore.listAll()
+                                            bannerMsg = "已删除预设「${preset.name}」。"
+                                        },
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                        modifier = Modifier.height(28.dp),
+                                    ) { Text("删除", color = TodayPalette.Danger.text, style = MaterialTheme.typography.labelSmall) }
+                                }
+                                TextButton(
+                                    onClick = { openEditor(preset, copyAsNew = preset.builtIn) },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                    modifier = Modifier.height(28.dp),
+                                ) { Text(if (preset.builtIn) "复制编辑" else "编辑", style = MaterialTheme.typography.labelSmall) }
+                                TextButton(
+                                    onClick = {
+                                        val svc = ScreenPerceptionBridge.currentService()
+                                        if (!enabled || svc == null) {
+                                            bannerMsg = "请先启用「屏幕感知与 Agent 控制」及系统无障碍服务，再运行预设。"
+                                        } else {
+                                            if (canOverlay) {
+                                                overlayEnabled = true
+                                                prefs.setOverlayEnabled(true)
+                                                ScreenPerceptionBridge.showOverlay(startExpanded = true)
+                                            }
+                                            PhoneAgentEngine.runPreset(context, preset)
+                                            bannerMsg = "已启动预设「${preset.name}」。"
+                                        }
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                    modifier = Modifier.height(28.dp),
+                                ) { Text("运行 ›", fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.labelSmall) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Recent Agent Console Logs
         if (agentState.messages.isNotEmpty()) {
             Surface(color = TodayPalette.CardPure, shape = RoundedCornerShape(16.dp), border = BorderStroke(1.dp, TodayPalette.BorderSubtle), modifier = Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -518,7 +881,7 @@ internal fun AccessibilityAgentScreen(
             }
         }
 
-        // 3. Recent RAM-only Screen Snapshots
+        // 5. Recent RAM-only Screen Snapshots
         Surface(color = TodayPalette.CardPure, shape = RoundedCornerShape(16.dp), border = BorderStroke(1.dp, TodayPalette.BorderSubtle), modifier = Modifier.fillMaxWidth()) {
             Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
@@ -548,5 +911,105 @@ internal fun AccessibilityAgentScreen(
                 }
             }
         }
+    }
+
+    if (showPresetEditor) {
+        AlertDialog(
+            onDismissRequest = { showPresetEditor = false },
+            title = { Text(if (editingPresetId.isBlank()) "新建预设脚本" else "编辑预设脚本", fontSize = 17.sp, fontWeight = FontWeight.SemiBold) },
+            text = {
+                Column(
+                    Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedTextField(
+                        value = draftName,
+                        onValueChange = { draftName = it; draftError = null },
+                        label = { Text("预设名称") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = draftDesc,
+                        onValueChange = { draftDesc = it },
+                        label = { Text("简要说明") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        PhoneAgentMode.entries.forEach { mode ->
+                            FilterChip(
+                                selected = draftMode == mode,
+                                onClick = { draftMode = mode },
+                                label = { Text(mode.label, fontSize = 12.sp) },
+                            )
+                        }
+                    }
+                    OutlinedTextField(
+                        value = draftPrompt,
+                        onValueChange = { draftPrompt = it; draftError = null },
+                        label = { Text("指令提示词 / 读屏汇总要求") },
+                        minLines = 2,
+                        maxLines = 4,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = draftStepsJson,
+                        onValueChange = { draftStepsJson = it; draftError = null },
+                        label = { Text("脚本步骤 JSON（可选，留空由 AI 动态规划）") },
+                        textStyle = LocalTextStyle.current.copy(fontFamily = FontFamily.Monospace, fontSize = 11.5.sp),
+                        minLines = 4,
+                        maxLines = 8,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    draftError?.let { err ->
+                        Text(err, color = TodayPalette.Danger.text, style = MaterialTheme.typography.labelSmall)
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val name = draftName.trim()
+                        if (name.isBlank()) {
+                            draftError = "请填写预设名称"
+                            return@TextButton
+                        }
+                        val parsedSteps = if (draftStepsJson.isBlank()) {
+                            emptyList()
+                        } else {
+                            val res = PhoneAgentScriptCodec.parseSteps(draftStepsJson)
+                            if (res.isFailure) {
+                                draftError = res.exceptionOrNull()?.message ?: "脚本 JSON 格式不合法"
+                                return@TextButton
+                            }
+                            res.getOrThrow()
+                        }
+                        if (draftPrompt.isBlank() && parsedSteps.isEmpty()) {
+                            draftError = "请至少填写指令提示词或脚本步骤 JSON"
+                            return@TextButton
+                        }
+                        val saved = presetStore.saveCustomPreset(
+                            PhoneAgentPreset(
+                                id = editingPresetId,
+                                name = name,
+                                description = draftDesc.trim(),
+                                category = "自定义",
+                                mode = draftMode,
+                                prompt = draftPrompt.trim(),
+                                steps = parsedSteps,
+                                builtIn = false,
+                            ),
+                        )
+                        presets = presetStore.listAll()
+                        bannerMsg = "已保存预设「${saved.name}」。"
+                        showPresetEditor = false
+                    },
+                ) { Text("保存") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showPresetEditor = false }) { Text("取消") }
+            },
+        )
     }
 }
