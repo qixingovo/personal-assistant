@@ -321,5 +321,31 @@ class ExecutionPolicyTest : InstrumentationTestCase() {
         assertTrue(isSemanticViewId("msg_et"))
         assertTrue(isSemanticViewId("btn_send"))
         assertTrue(isSemanticViewId("searchBar"))
+
+        // 0.19.4: Alias normalization, non-silent script parse errors, and conversation export
+        val aliasSteps = PhoneAgentScriptCodec.parseSteps(
+            """[
+              {"action":"click","target_text":"消息"},
+              {"action":"click","view_id":"btn_send"},
+              {"action":"click","x":500,"y":600},
+              {"action":"long_click","x":500,"y":600}
+            ]""",
+        ).getOrThrow()
+        assertEquals("click_text", aliasSteps[0].action)
+        assertEquals("click_id", aliasSteps[1].action)
+        assertEquals("tap_xy", aliasSteps[2].action)
+        assertEquals("long_press", aliasSteps[3].action)
+
+        val brokenPlan = PhoneAgentScriptCodec.parsePlannerResponse(
+            """{"say":"尝试","mode":"script","steps":[{"action":"tap_xy","x":1999,"y":20}]}""",
+        )
+        assertTrue(brokenPlan.scriptParseError.isNotBlank())
+
+        PhoneAgentBus.clearMessages()
+        PhoneAgentBus.appendMessage("user", "测试导出内容")
+        PhoneAgentBus.appendDebug("TEST", "diag summary", "detail line")
+        assertTrue(PhoneAgentBus.exportMessagesText().contains("测试导出内容"))
+        assertTrue(PhoneAgentBus.exportDebugReport(instrumentation.targetContext).contains("diag summary"))
+        PhoneAgentBus.clearMessages()
     }
 }

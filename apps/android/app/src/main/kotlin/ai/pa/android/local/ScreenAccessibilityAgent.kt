@@ -84,6 +84,7 @@ internal class AccessibilityAgentPrefs(context: Context) {
         if (!enabled) {
             setOverlayEnabled(false)
             PhoneAgentEngine.stop()
+            PhoneAgentBus.clearMessages()
             ScreenPerceptionBridge.clear()
         }
     }
@@ -433,15 +434,18 @@ class PaAccessibilityService : AccessibilityService() {
         return if (w != null && w.isShowing()) w.withTemporarilyHidden(runPress) else runPress()
     }
 
-    internal suspend fun performNodeInput(target: CapturedUiNode?, text: String): Boolean {
+    internal suspend fun performNodeInput(target: CapturedUiNode?, text: String): Boolean =
+        performNodeInputDetailed(target, text).first
+
+    internal suspend fun performNodeInputDetailed(target: CapturedUiNode?, text: String): Pair<Boolean, String> {
         val w = overlay
-        val trySetOrPaste: (AccessibilityNodeInfo) -> Boolean = { node ->
+        val trySetOrPaste: (AccessibilityNodeInfo) -> Pair<Boolean, String> = { node ->
             node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
             val args = Bundle().apply {
                 putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
             }
             if (node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
-                true
+                true to "setText_ok"
             } else {
                 val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                 val prevClip = runCatching { cm?.primaryClip }.getOrNull()
@@ -453,45 +457,43 @@ class PaAccessibilityService : AccessibilityService() {
                 if (prevClip != null) {
                     runCatching { cm?.setPrimaryClip(prevClip) }
                 }
-                pasted
+                if (pasted) (true to "paste_ok") else (false to if (!copied) "clipboard_failed" else "setText_and_paste_failed")
             }
         }
-        val runInput: suspend () -> Boolean = {
-            var ok = withContext(Dispatchers.Main) {
+        val runInput: suspend () -> Pair<Boolean, String> = {
+            var result: Pair<Boolean, String> = false to "no_editable_found"
+            withContext(Dispatchers.Main) {
                 val (_, roots) = findTargetAppRoots()
-                var done = false
                 for (root in roots) {
                     val editableNode = findFirstEditableNode(root, target)
                         ?: root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.takeIf { it.isEditable && !it.isPassword }
-                    if (editableNode != null && trySetOrPaste(editableNode)) {
-                        done = true
-                        break
+                    if (editableNode != null) {
+                        result = trySetOrPaste(editableNode)
+                        if (result.first) break
                     }
                 }
-                done
             }
-            if (!ok && target != null) {
+            if (!result.first && target != null) {
                 val cx = target.bounds.centerX().toFloat()
                 val cy = target.bounds.centerY().toFloat()
                 if (cx > 0f && cy > 0f) {
                     withContext(Dispatchers.Main) { dispatchTapGesture(cx, cy) }
                     delay(300L)
-                    ok = withContext(Dispatchers.Main) {
+                    withContext(Dispatchers.Main) {
                         val (_, roots) = findTargetAppRoots()
-                        var done = false
                         for (root in roots) {
                             val editableNode = findFirstEditableNode(root, target)
                                 ?: root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.takeIf { it.isEditable && !it.isPassword }
-                            if (editableNode != null && trySetOrPaste(editableNode)) {
-                                done = true
-                                break
+                            if (editableNode != null) {
+                                val r2 = trySetOrPaste(editableNode)
+                                result = if (r2.first) (true to "tap_${r2.second}") else (false to "tap_${r2.second}")
+                                if (result.first) break
                             }
                         }
-                        done
                     }
                 }
             }
-            ok
+            result
         }
         return if (w != null && w.isShowing()) w.withTemporarilyHidden(runInput) else runInput()
     }
@@ -717,6 +719,8 @@ internal fun AccessibilityAgentScreen(
     var draftStepsJson by remember { mutableStateOf("") }
     var draftError by remember { mutableStateOf<String?>(null) }
     var generatingDraft by remember { mutableStateOf(false) }
+    var showAllLogs by remember { mutableStateOf(false) }
+    var showDebugDetails by remember { mutableStateOf(false) }
     val uiScope = rememberCoroutineScope()
 
     LaunchedEffect(Unit) {
@@ -966,15 +970,55 @@ internal fun AccessibilityAgentScreen(
             }
         }
 
-        // 4. Recent Agent Console Logs
-        if (agentState.messages.isNotEmpty()) {
+        // 4. Recent Agent Console Logs & Debug Exporter
+        if (agentState.messages.isNotEmpty() || agentState.debugEvents.isNotEmpty()) {
             Surface(color = TodayPalette.CardPure, shape = RoundedCornerShape(16.dp), border = BorderStroke(1.dp, TodayPalette.BorderSubtle), modifier = Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                         Text("悬浮窗 Agent 最近对话（${agentState.messages.size}）", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, color = TodayPalette.Ink)
                         TextButton(onClick = PhoneAgentBus::clearMessages, contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)) { Text("清空", style = MaterialTheme.typography.labelSmall) }
                     }
-                    agentState.messages.takeLast(8).forEach { msg ->
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            onClick = {
+                                val text = PhoneAgentBus.exportMessagesText()
+                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                cm?.setPrimaryClip(ClipData.newPlainText("pa_agent_messages", text))
+                                bannerMsg = if (text.isBlank()) "当前没有可复制的对话记录。" else "已复制全部 ${agentState.messages.size} 条对话到剪贴板。"
+                            },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.height(30.dp),
+                        ) { Text("复制全部对话", style = MaterialTheme.typography.labelSmall) }
+                        OutlinedButton(
+                            onClick = {
+                                val report = PhoneAgentBus.exportDebugReport(context)
+                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                cm?.setPrimaryClip(ClipData.newPlainText("pa_agent_debug", report))
+                                bannerMsg = "已复制完整诊断包（含控件树、模型 JSON 与运行轨迹），可直接粘贴排查。"
+                            },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.height(30.dp),
+                        ) { Text("复制诊断包", style = MaterialTheme.typography.labelSmall) }
+                        OutlinedButton(
+                            onClick = {
+                                val report = PhoneAgentBus.exportDebugReport(context)
+                                runCatching {
+                                    val share = Intent(Intent.ACTION_SEND)
+                                        .setType("text/plain")
+                                        .putExtra(Intent.EXTRA_SUBJECT, "个人助理手机操控诊断日志")
+                                        .putExtra(Intent.EXTRA_TEXT, report)
+                                    context.startActivity(Intent.createChooser(share, "导出手机操控诊断日志").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                                }
+                            },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.height(30.dp),
+                        ) { Text("分享日志", style = MaterialTheme.typography.labelSmall) }
+                    }
+                    val visibleMsgs = if (showAllLogs) agentState.messages else agentState.messages.takeLast(10)
+                    visibleMsgs.forEach { msg ->
                         val prefix = when (msg.role) {
                             "user" -> "你："
                             "step" -> ""
@@ -990,6 +1034,37 @@ internal fun AccessibilityAgentScreen(
                                 else -> TodayPalette.InkSecondary
                             },
                         )
+                    }
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        if (agentState.messages.size > 10) {
+                            TextButton(
+                                onClick = { showAllLogs = !showAllLogs },
+                                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
+                                modifier = Modifier.height(26.dp),
+                            ) { Text(if (showAllLogs) "收起消息 ▲" else "展开全部 ${agentState.messages.size} 条 ▼", style = MaterialTheme.typography.labelSmall) }
+                        } else {
+                            Spacer(Modifier.width(1.dp))
+                        }
+                        if (agentState.debugEvents.isNotEmpty()) {
+                            TextButton(
+                                onClick = { showDebugDetails = !showDebugDetails },
+                                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
+                                modifier = Modifier.height(26.dp),
+                            ) { Text(if (showDebugDetails) "隐藏底层调试 ▲" else "查看底层调试（${agentState.debugEvents.size}）▼", style = MaterialTheme.typography.labelSmall) }
+                        }
+                    }
+                    if (showDebugDetails && agentState.debugEvents.isNotEmpty()) {
+                        Surface(color = TodayPalette.CardSoft, shape = RoundedCornerShape(10.dp), modifier = Modifier.fillMaxWidth()) {
+                            Column(Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                agentState.debugEvents.takeLast(10).forEach { ev ->
+                                    Text(
+                                        "[${ev.time}][${ev.phase}] ${ev.summary}",
+                                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace, fontSize = 11.sp),
+                                        color = TodayPalette.InkSecondary,
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
             }

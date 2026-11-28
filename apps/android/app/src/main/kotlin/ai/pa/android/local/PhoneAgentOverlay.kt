@@ -1,7 +1,10 @@
 package ai.pa.android.local
 
+import ai.pa.android.BuildConfig
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -31,6 +34,7 @@ import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -162,12 +166,20 @@ internal data class PendingHighRiskConfirm(
     val plan: PhoneAgentActionPlan,
 )
 
+internal data class PhoneAgentDebugEvent(
+    val time: String = LocalTime.now().format(DateTimeFormatter.ofPattern("HH:mm:ss")),
+    val phase: String,
+    val summary: String,
+    val detail: String = "",
+)
+
 internal data class PhoneAgentUiState(
     val running: Boolean = false,
     val overlayVisible: Boolean = false,
     val expanded: Boolean = false,
     val statusText: String = "就绪",
     val messages: List<PhoneAgentLogItem> = emptyList(),
+    val debugEvents: List<PhoneAgentDebugEvent> = emptyList(),
     val pendingConfirm: PendingHighRiskConfirm? = null,
     val mode: PhoneAgentMode = PhoneAgentMode.SCRIPT_AUTO,
     val stepProgress: String = "",
@@ -202,20 +214,76 @@ internal object PhoneAgentBus {
     }
 
     fun appendMessage(role: String, text: String) {
-        val clean = text.trim()
+        val clean = sanitizeUtf16(text.trim())
         if (clean.isBlank()) return
         update { cur -> cur.copy(messages = (cur.messages + PhoneAgentLogItem(role = role, text = clean)).takeLast(45)) }
+    }
+
+    fun appendDebug(phase: String, summary: String, detail: String = "") {
+        val cleanSum = sanitizeUtf16(summary.trim(), 240)
+        if (cleanSum.isBlank()) return
+        val cleanDet = sanitizeUtf16(detail.trim(), 1600)
+        val item = PhoneAgentDebugEvent(phase = phase.take(24), summary = cleanSum, detail = cleanDet)
+        update { cur -> cur.copy(debugEvents = (cur.debugEvents + item).takeLast(40)) }
     }
 
     fun clearMessages() {
         update {
             it.copy(
                 messages = emptyList(),
+                debugEvents = emptyList(),
                 pendingConfirm = null,
                 stepProgress = "",
                 lastGeneratedScript = null,
                 statusText = if (it.running) it.statusText else "就绪",
             )
+        }
+    }
+
+    fun exportMessagesText(): String {
+        val msgs = _state.value.messages
+        if (msgs.isEmpty()) return ""
+        return msgs.joinToString("\n") { m ->
+            val roleTag = when (m.role) {
+                "user" -> "你"
+                "step" -> "执行"
+                "error" -> "错误"
+                else -> "助理"
+            }
+            "[${m.time}] $roleTag: ${m.text}"
+        }
+    }
+
+    fun exportDebugReport(context: Context): String {
+        val st = _state.value
+        val modelView = runCatching { ModelSettings(context).view() }.getOrNull()
+        val accEnabled = runCatching { AccessibilityAgentPrefs(context).isEnabled() }.getOrDefault(false)
+        val svcConnected = ScreenPerceptionBridge.currentService() != null
+        return buildString {
+            append("=== 个人助理 · 手机操控 Agent 诊断包 ===\n")
+            append("App: v").append(BuildConfig.VERSION_NAME).append(" (code=").append(BuildConfig.VERSION_CODE).append(")\n")
+            append("Device: ").append(Build.MANUFACTURER).append(' ').append(Build.MODEL).append(" | SDK=").append(Build.VERSION.SDK_INT).append('\n')
+            append("Mode: ").append(st.mode.label).append(" (").append(st.mode.code).append(") | AccessibilityPref=").append(accEnabled).append(" | ServiceConnected=").append(svcConnected).append('\n')
+            if (modelView != null) {
+                append("Model: ").append(modelView.model).append(" | VisionModel: ").append(modelView.visionModel.ifBlank { "<未配置>" }).append('\n')
+            }
+            st.lastGeneratedScript?.let { preset ->
+                append("\n--- 待保存/最近脚本 (${preset.name}) ---\n")
+                append(PhoneAgentScriptCodec.encodeSteps(preset.steps, pretty = true)).append('\n')
+            }
+            append("\n--- 悬浮窗对话记录 (${st.messages.size} 条) ---\n")
+            append(exportMessagesText().ifBlank { "<空>" }).append('\n')
+            append("\n--- 底层飞行记录 (${st.debugEvents.size} 条) ---\n")
+            if (st.debugEvents.isEmpty()) {
+                append("<无>\n")
+            } else {
+                st.debugEvents.forEachIndexed { idx, ev ->
+                    append("#").append(idx + 1).append(" [").append(ev.time).append("][").append(ev.phase).append("] ").append(ev.summary).append('\n')
+                    if (ev.detail.isNotBlank()) {
+                        append(ev.detail).append("\n---\n")
+                    }
+                }
+            }
         }
     }
 
@@ -593,6 +661,21 @@ internal object PhoneAgentEngine {
                                 visionBlocked = visionBlocked,
                             )
                             val planned = PhoneAgentScriptCodec.parsePlannerResponse(raw)
+                            val nodePreview = dump.nodes.take(25).joinToString("\n") { it.toPromptLine() }
+                            if (planned.scriptParseError.isNotBlank()) {
+                                PhoneAgentBus.appendMessage("error", "脚本校验未通过：${planned.scriptParseError}")
+                                PhoneAgentBus.appendDebug(
+                                    "SCRIPT_PLAN_ERR",
+                                    "脚本解析失败: ${planned.scriptParseError}",
+                                    "screen=${dump.appName} (${dump.nodes.size}控件)\n$nodePreview\nraw=$raw",
+                                )
+                            } else {
+                                PhoneAgentBus.appendDebug(
+                                    "SCRIPT_PLAN",
+                                    "mode=${planned.responseMode} name=${planned.scriptName} steps=${planned.steps.size} handoff=${planned.handoffToAi}",
+                                    "screen=${dump.appName} (${dump.nodes.size}控件)\n$nodePreview\nraw=$raw",
+                                )
+                            }
                             if (planned.say.isNotBlank()) {
                                 PhoneAgentBus.appendMessage("agent", planned.say)
                                 finalAgentSay = planned.say
@@ -1004,6 +1087,11 @@ internal object PhoneAgentEngine {
                 val (ok, desc) = executeSingleStepPrimitive(svc, step, dumpBefore)
                 trace += desc
                 PhoneAgentBus.appendMessage("step", "⚡ $desc")
+                PhoneAgentBus.appendDebug(
+                    "SCRIPT_STEP",
+                    "$progress ${step.action} -> $desc",
+                    "screen=${dumpBefore.appName} (${dumpBefore.nodes.size}控件)",
+                )
                 if (!ok) {
                     return ScriptRunOutcome(success = false, needsHeal = true, message = desc, collectedReads = reads, executedMutatingOrDone = executedCount)
                 }
@@ -1115,6 +1203,11 @@ internal object PhoneAgentEngine {
                     screenshotDataUrl = screenshot,
                     visionBlocked = visionBlocked,
                 )
+                PhoneAgentBus.appendDebug(
+                    "STEP_PLAN",
+                    "第$step/${maxSteps}步 ${dump.appName} (${dump.nodes.size}控件, streak=$unchangedStreak)",
+                    "avoid=$avoidTargets\n${dump.nodes.take(25).joinToString("\n") { it.toPromptLine() }}\nraw=$raw",
+                )
                 parsePlan(raw)
             }
 
@@ -1166,6 +1259,7 @@ internal object PhoneAgentEngine {
             val (ok, outcome) = executeSingleStepPrimitive(svc, plan.toScriptStep(), dump)
             trace += "步骤$step: $canon -> $outcome"
             PhoneAgentBus.appendMessage("step", "⚡ $outcome")
+            PhoneAgentBus.appendDebug("STEP_EXEC", "第$step/${maxSteps}步 $canon -> $outcome")
             if (ok && canon == "back" && lastClickTag != null) {
                 avoidTargets.add(lastClickTag!!)
                 lastClickTag = null
@@ -1300,8 +1394,8 @@ internal object PhoneAgentEngine {
                 val targetNode = if (step.nodeId >= 1) dump.nodes.firstOrNull { it.id == step.nodeId }
                 else if (step.viewId.isNotBlank()) dump.nodes.firstOrNull { it.viewId.contains(step.viewId, ignoreCase = true) }
                 else dump.nodes.firstOrNull { it.editable }
-                val ok = svc.performNodeInput(targetNode, step.text)
-                ok to if (ok) "已输入「${step.text.take(24)}」" else "未能向目标输入框写入文本"
+                val (ok, detail) = svc.performNodeInputDetailed(targetNode, step.text)
+                ok to if (ok) "已输入「${step.text.take(24)}」($detail)" else "未能向目标输入框写入文本 ($detail)"
             }
             "submit_ime" -> {
                 val ok = svc.performImeSubmit()
@@ -1919,6 +2013,24 @@ internal class PhoneAgentOverlayWindow(private val service: PaAccessibilityServi
             service.performGlobalAction(AccessibilityService.GLOBAL_ACTION_RECENTS)
             PhoneAgentBus.appendMessage("step", "⚡ 已打开最近任务")
         })
+        val copyBtn = makeMiniButton("复制", "#1F6FEB", "#EAF2FE") {
+            val text = PhoneAgentBus.exportMessagesText()
+            if (text.isBlank()) {
+                Toast.makeText(service, "暂无对话可复制", Toast.LENGTH_SHORT).show()
+            } else {
+                val cm = service.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                cm?.setPrimaryClip(ClipData.newPlainText("pa_agent_messages", text))
+                Toast.makeText(service, "已复制全部对话（长按复制诊断包）", Toast.LENGTH_SHORT).show()
+            }
+        }
+        copyBtn.setOnLongClickListener {
+            val report = PhoneAgentBus.exportDebugReport(service)
+            val cm = service.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            cm?.setPrimaryClip(ClipData.newPlainText("pa_agent_debug", report))
+            Toast.makeText(service, "已复制完整诊断包（含控件树与原始JSON）", Toast.LENGTH_SHORT).show()
+            true
+        }
+        quickRow.addView(copyBtn)
         val stopClear = makeMiniButton("清空", "#667085", "#F2F4F7") {
             if (PhoneAgentBus.state.value.running) PhoneAgentEngine.stop() else PhoneAgentBus.clearMessages()
         }

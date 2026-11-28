@@ -70,6 +70,7 @@ internal data class PhoneAgentPlannerResponse(
     val steps: List<PhoneScriptStep> = emptyList(),
     val singleAction: PhoneAgentActionPlan? = null,
     val handoffToAi: Boolean = false,
+    val scriptParseError: String = "",
 )
 
 internal object PhoneAgentSafety {
@@ -157,11 +158,11 @@ internal object PhoneAgentScriptCodec {
     private val VALID_ACTIONS = setOf(
         "open_app", "open_uri",
         "click_node", "click", "click_text", "click_id",
-        "tap_xy", "long_press",
+        "tap_xy", "long_press", "long_click",
         "input_text", "input", "submit_ime",
-        "swipe", "scroll_down", "scroll_up",
-        "wait", "wait_for_text",
-        "back", "home", "recents", "notifications",
+        "swipe", "scroll", "scroll_down", "scroll_up",
+        "wait", "sleep", "wait_for_text",
+        "back", "press_back", "home", "press_home", "recents", "notifications",
         "read_screen", "if_exists", "repeat", "done",
     )
 
@@ -185,11 +186,6 @@ internal object PhoneAgentScriptCodec {
     private fun parseStepObject(obj: JsonObject, depth: Int, indexLabel: String): PhoneScriptStep {
         val rawAction = obj.str("action").trim().lowercase()
         require(rawAction in VALID_ACTIONS) { "$indexLabel 操作类型无效：$rawAction" }
-        val action = when (rawAction) {
-            "click" -> "click_node"
-            "input" -> "input_text"
-            else -> rawAction
-        }
         val nodeId = obj.int("node_id") ?: obj.int("nodeId") ?: -1
         val text = obj.str("text").trim().take(500)
         val targetText = (obj.str("target_text").ifBlank { obj.str("targetText") }).trim().take(200)
@@ -198,6 +194,22 @@ internal object PhoneAgentScriptCodec {
         val y = obj.int("y") ?: -1
         val endX = obj.int("end_x") ?: obj.int("endX") ?: -1
         val endY = obj.int("end_y") ?: obj.int("endY") ?: -1
+        val action = when (rawAction) {
+            "click" -> when {
+                nodeId >= 1 -> "click_node"
+                targetText.isNotBlank() || text.isNotBlank() -> "click_text"
+                viewId.isNotBlank() -> "click_id"
+                x in 0..1000 && y in 0..1000 -> "tap_xy"
+                else -> "click_node"
+            }
+            "input" -> "input_text"
+            "scroll" -> "swipe"
+            "sleep" -> "wait"
+            "press_back" -> "back"
+            "press_home" -> "home"
+            "long_click" -> "long_press"
+            else -> rawAction
+        }
         val direction = when (rawAction) {
             "scroll_down" -> "down"
             "scroll_up" -> "up"
@@ -313,6 +325,7 @@ internal object PhoneAgentScriptCodec {
         val say = obj.str("say").trim()
         val handoffToAi = obj.bool("handoff_to_ai") ?: obj.bool("handoffToAi") ?: false
         val rawSteps = obj["steps"] as? JsonArray
+        var stepParseErr = ""
         if (rawSteps != null && rawSteps.isNotEmpty()) {
             val parsed = parseSteps(rawSteps.toString())
             if (parsed.isSuccess) {
@@ -326,6 +339,8 @@ internal object PhoneAgentScriptCodec {
                     singleAction = null,
                     handoffToAi = handoffToAi,
                 )
+            } else {
+                stepParseErr = parsed.exceptionOrNull()?.message.orEmpty()
             }
         }
 
@@ -359,6 +374,7 @@ internal object PhoneAgentScriptCodec {
             say = say,
             responseMode = if (action in setOf("done", "none")) "done" else "step",
             singleAction = single,
+            scriptParseError = stepParseErr,
         )
     }
 
