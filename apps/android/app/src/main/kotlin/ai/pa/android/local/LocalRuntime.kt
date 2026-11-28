@@ -970,14 +970,31 @@ class LocalRuntime(context: Context, val store: LocalStore, val settings: ModelS
             ExecutionPolicy.todoAllowed(userMessage) ||
                 (auditVerdict.allowTodo && !BoundaryAuditor.hasHardVeto(userMessage))
             )
-        val priorTodoContext = if (ExecutionPolicy.isTodoFollowupReference(userMessage) || auditVerdict.allowTodo) {
+        val isFollowupRef = ExecutionPolicy.isTodoFollowupReference(userMessage)
+        val hasDeictic = ExecutionPolicy.hasDeicticReference(userMessage)
+        val priorTodoContext = if (isFollowupRef || (auditVerdict.allowTodo && hasDeictic)) {
             priorUsers.takeLast(2).reversed() + priorReplies.reversed()
         } else emptyList()
         val todoGroundingEvidence = (listOf(userMessage) + priorTodoContext).joinToString("\n")
-        val todos = if (suppressComplaintTodo || (alarmOutcome.handled && alarmOutcome.isTimer)) mutableListOf() else plan.todos.toMutableList()
-        // An explicit reminder/todo command must not silently fall back to "我在听" when the model omits `todos`.
-        if (!alarmOutcome.handled && todos.isEmpty() && plan.schedules.isEmpty() && plan.tasks.isEmpty() && todoAuthorized) {
-            ExecutionPolicy.extractDirectTodo(userMessage)?.let { todos.add(it) }
+        val rawTodos = if (suppressComplaintTodo || (alarmOutcome.handled && alarmOutcome.isTimer)) {
+            mutableListOf()
+        } else {
+            val initial = plan.todos.toMutableList()
+            // An explicit reminder/todo command must not silently split wrongly or fall back to "我在听".
+            if (!alarmOutcome.handled && plan.schedules.isEmpty() && plan.tasks.isEmpty() && todoAuthorized) {
+                val directNumbered = ExecutionPolicy.extractDirectNumberedTodos(userMessage)
+                if (ExecutionPolicy.shouldPreferDirectNumberedTodos(initial, directNumbered)) {
+                    initial.clear()
+                    initial.addAll(directNumbered)
+                } else if (initial.isEmpty()) {
+                    ExecutionPolicy.extractDirectTodo(userMessage)?.let { initial.add(it) }
+                }
+            }
+            initial
+        }
+        val seenTodoKeys = HashSet<Pair<String, String>>()
+        val todos = rawTodos.filter { spec ->
+            seenTodoKeys.add(spec.title.trim().lowercase() to spec.due.trim().lowercase())
         }
         val createdTodoIds = mutableListOf<Pair<String, String>>()
         val createdTodoEntries = mutableListOf<TodoSaveEntry>()
@@ -985,12 +1002,13 @@ class LocalRuntime(context: Context, val store: LocalStore, val settings: ModelS
             if(!todoAuthorized) { receipts += "待办未保存：缺少明确记录请求。"; continue }
             if(!ExecutionPolicy.todoGrounded(todo.title, todoGroundingEvidence) && !auditVerdict.allowTodo) { receipts += "待办未保存：事项与本条及紧邻原文不匹配。"; continue }
             try {
+                val groundedInCurrent = ExecutionPolicy.todoGrounded(todo.title, userMessage)
                 var due = ExecutionPolicy.timeEvidence(todo.due, userMessage)
                     .ifBlank { if (todo.due.isNotBlank()) TodoTimeResolver.extractTimeSpan(userMessage) else "" }
-                if (due.isBlank() && priorTodoContext.isNotEmpty()) {
+                if (due.isBlank() && priorTodoContext.isNotEmpty() && (!groundedInCurrent || hasDeictic || todo.due.isNotBlank())) {
                     for (prior in priorTodoContext) {
                         due = ExecutionPolicy.timeEvidence(todo.due, prior)
-                            .ifBlank { TodoTimeResolver.extractTimeSpan(prior) }
+                            .ifBlank { if (!groundedInCurrent || hasDeictic) TodoTimeResolver.extractTimeSpan(prior) else "" }
                         if (due.isNotBlank()) break
                     }
                 }
@@ -1354,7 +1372,8 @@ class LocalRuntime(context: Context, val store: LocalStore, val settings: ModelS
 - 若用户已在纠正“你没有设置闹钟”并要求补设，只填写 alarms，todos 填 []，绝不要把“你没有设置闹钟”当成新待办存进 todos。
 - “今天的/今晚的/明天的 + 闹钟或提醒”：先核对注入的「当前未完成待办」「系统日历」与当前本地时间；今天若无该事件绝不可把明天的事件混为一谈。绝不可仅凭历史回复声称“已设好闹钟”，一切以「当前已真正写入系统时钟的助理闹钟」和本轮本地回执为准。
 - 上下文指代补全：若前文（上一条用户消息或刚刚助手查出的赛程/邮件/快递/日程）已有具体事件名和时间，而用户接着说“记一下到时候提醒我”“给这场定个提前半小时提醒”，必须结合紧邻上下文把【具体事项名称】填入 title、把【具体日期时间原文】填入 due，切勿丢掉时间留空。
-- due 字段严格保留时间原话（如“明天上午9点”“2026-12-01 14:00”），不要自行换算相对日期（本地引擎会结合手机时间精确解析）。
+- due 字段严格保留时间原话（如“明天上午9点”“2026-12-01 14:00”），不要自行换算相对日期（本地引擎会结合手机时间精确解析）；若当前消息未说明时间且不是在指代前文事件，due 必须填 ""，切勿借用上一轮不相干对话的日期。
+- 多条编号待办拆分：严格按用户显式编号（如 `1.`、`2.`）或分句拆分，必须完整保留事项名称里的数字（如 `数电实验3和实验4`、`Lab 3`、`第2章`），严禁把标题内部的数字误判为列表编号或拆分出重复/残缺标题。
 - 只有明确含重复周期（如“每天早8点”“每周日晚上8点”）的安排才放入 schedules。
 
 【6. 数据与指令隔离】

@@ -19,14 +19,20 @@ internal object ExecutionPolicy {
             !Regex("不要(?:记录|提醒|添加|定|设)|别(?:记录|提醒|添加|定|设)|只是举例|测试数据").containsMatchIn(source) &&
             Regex("待办|提醒|记得|记一下|记下|记录|安排|闹钟|定个|定一个|设个|设一个|叫我|喊我|叫醒|倒计时|备忘|todo|remind|alarm|timer|add .*task", RegexOption.IGNORE_CASE).containsMatchIn(source)
 
+    fun hasDeicticReference(source: String): Boolean =
+        Regex("这场|这个|这条|这件事|那场|那个|那条|那件事|刚才|刚刚|上面|前面").containsMatchIn(source)
+
     /** True when the user's message is a short follow-up referring to a just-mentioned event (e.g. "记录这场等会提醒我", "提醒我"). */
     fun isTodoFollowupReference(source: String): Boolean =
         todoAllowed(source) &&
-            (Regex("这场|这个|这条|这件事|那场|那个|刚才|上面|等会|等一下|记下来|记录下|记为待办|记成待办|提醒我|最近|官方|比赛|赛程|时间表").containsMatchIn(source) ||
+            (Regex("这场|这个|这条|这件事|那场|那个|那条|那件事|刚才|刚刚|上面|前面|等会|等一下|最近|官方|比赛|赛程|时间表").containsMatchIn(source) ||
                 isBareTodoConfirmation(source))
 
     fun isBareTodoConfirmation(source: String): Boolean =
-        source.trim().trimEnd('。', '！', '!', ' ', '\t') in setOf("记下", "记一下", "记下来", "记录下", "记录", "记录一下", "记录下来", "记为待办", "记成待办")
+        source.trim().trimEnd('。', '！', '!', ' ', '\t') in setOf(
+            "记下", "记一下", "记下来", "记录下", "记录", "记录一下", "记录下来", "记为待办", "记成待办",
+            "提醒我", "记得提醒我", "帮我提醒", "提醒一下",
+        )
 
     /** Full-turn, colloquial answer to "how early should I remind?"; never used on arbitrary prose. */
     fun normalizeReminderFollowup(source: String): String? {
@@ -107,6 +113,98 @@ internal object ExecutionPolicy {
         if (Regex("^(?:这个|那个|这条|那条|这场|那场|这件事|那件事|事|事情|任务|待办|提醒|它|一下|我|你)$").matches(rest)) return null
         if (!todoGrounded(rest, trimmed)) return null
         return ChatPlanCodec.TodoSpec(title = rest, due = due)
+    }
+
+    /**
+     * Parses explicit multi-item numbered todo commands such as
+     * `记为待办：1.游戏引擎学习2.数电实验3和实验4` without misinterpreting digits
+     * embedded inside an item title (like `实验3和实验4`) as extra list markers.
+     */
+    fun extractDirectNumberedTodos(source: String): List<ChatPlanCodec.TodoSpec> {
+        val trimmed = source.trim()
+        if (trimmed.isEmpty() || isAssistantComplaintOrNegation(trimmed) || !todoAllowed(trimmed) || scheduleAllowed(trimmed) || shortOnly(trimmed)) {
+            return emptyList()
+        }
+        if (Regex("喜欢|口味|偏好|爱吃").containsMatchIn(trimmed)) return emptyList()
+        if (Regex("取消|删除|去掉|不用(?:再)?提醒|有什么|有哪些|几个|几条|看看|查看|列出|帮我查|怎么|如何|能不能|可以吗|吗[？?]?$|呢[？?]?$|[？?]$").containsMatchIn(trimmed)) {
+            return emptyList()
+        }
+        val hasExplicitVerb = Regex("提醒我|记得提醒|记(?:个|一条|一下|下|为|成)?待办|添加待办|加个待办|待办[：:]", RegexOption.IGNORE_CASE).containsMatchIn(trimmed)
+        if (!hasExplicitVerb) return emptyList()
+
+        val body = trimmed.replaceFirst(
+            Regex("^(?:请|麻烦|可以|帮我|帮忙)?(?:(?:记(?:个|一条|一下|下|为|成)?待办|添加待办|加个待办|待办)[：:\\s]*)"),
+            "",
+        ).trim()
+
+        data class MarkerMatch(val start: Int, val end: Int)
+        fun findMarkers(parenthesized: Boolean): List<MarkerMatch> {
+            val found = mutableListOf<MarkerMatch>()
+            var cursor = 0
+            for (n in 1..5) {
+                val pattern = if (parenthesized) {
+                    Regex("[（(]$n[)）]\\s*")
+                } else {
+                    Regex("(?<![0-9A-Za-z第])$n(?:[、．)）]|\\.(?!\\d))\\s*")
+                }
+                val m = pattern.find(body, cursor) ?: break
+                found += MarkerMatch(m.range.first, m.range.last + 1)
+                cursor = m.range.last + 1
+            }
+            return found
+        }
+
+        val markers = findMarkers(parenthesized = false).let { primary ->
+            if (primary.size >= 2) primary else findMarkers(parenthesized = true)
+        }
+        if (markers.size < 2) return emptyList()
+
+        val prefixBeforeFirst = body.substring(0, markers.first().start).trim()
+        val sharedDue = TodoTimeResolver.extractTimeSpan(prefixBeforeFirst)
+
+        val specs = mutableListOf<ChatPlanCodec.TodoSpec>()
+        for (i in markers.indices) {
+            val start = markers[i].end
+            val end = if (i + 1 < markers.size) markers[i + 1].start else body.length
+            if (start >= end) continue
+            val rawItem = body.substring(start, end)
+                .trim()
+                .trim('，', ',', '。', '；', ';', '、', ' ')
+            if (rawItem.isEmpty()) continue
+            val itemDue = TodoTimeResolver.extractTimeSpan(rawItem)
+            var title = rawItem
+            if (itemDue.isNotEmpty()) {
+                val candidate = rawItem.replace(itemDue, " ")
+                    .replace(Regex("\\s+"), " ")
+                    .trim('，', ',', '。', '；', ';', '、', ' ')
+                if (candidate.length >= 2) {
+                    title = candidate
+                }
+            }
+            title = title
+                .trim('，', ',', '。', '；', ';', '、', ' ')
+                .take(120)
+            if (title.length < 2 || !todoGrounded(title, trimmed)) continue
+            specs += ChatPlanCodec.TodoSpec(title = title, due = itemDue.ifBlank { sharedDue })
+        }
+        return if (specs.size >= 2) specs else emptyList()
+    }
+
+    /**
+     * Guards against LLM hallucinating extra splits, dropping embedded digits (like `3`/`4`),
+     * or emitting duplicate placeholder titles when the user wrote an explicit numbered list.
+     */
+    fun shouldPreferDirectNumberedTodos(
+        planned: List<ChatPlanCodec.TodoSpec>,
+        direct: List<ChatPlanCodec.TodoSpec>,
+    ): Boolean {
+        if (direct.size < 2) return false
+        if (planned.isEmpty() || planned.size != direct.size) return true
+        val distinctTitles = planned.map { it.title.trim().lowercase() }.distinct()
+        if (distinctTitles.size < planned.size) return true
+        return planned.zip(direct).any { (p, d) ->
+            Regex("\\d+").findAll(d.title).any { m -> !p.title.contains(m.value) }
+        }
     }
     fun todoGrounded(title: String, source: String): Boolean {
         if (Regex("喜欢|口味|偏好|爱吃").containsMatchIn(title)) return false
@@ -282,17 +380,24 @@ internal object ExecutionPolicy {
         }
     }
 
-    fun todoReply(receipts: List<String>): String = when {
-        receipts.any { it.contains("已安排本地提醒") || it.contains("已按截止时间安排本地提醒") } ->
-            "已记下待办并安排本地提醒，详情可点右下角查看。"
-        receipts.any { it.contains("系统通知权限未开启") } ->
-            "已记下待办，但系统通知权限未开启，可在今日页或设置中开启。"
-        receipts.any { it.startsWith("待办已保存：") } ->
-            "已记下待办，可在今日页查看或补充提醒时间。"
-        receipts.any { it.startsWith("待办未保存：缺少明确记录请求") } ->
-            "如需记为待办并开启提醒，直接回复「提醒我」或「记为待办」即可。"
-        receipts.any { it.startsWith("待办未保存：") } ->
-            "这条待办尚未保存，详情可点右下角查看。"
-        else -> "本次处理结果已更新，详情见下方。"
+    fun todoReply(receipts: List<String>): String {
+        val batchCount = receipts.firstNotNullOfOrNull { receipt ->
+            Regex("^待办已保存\\s+(\\d+)\\s*项：").find(receipt)?.groupValues?.getOrNull(1)?.toIntOrNull()
+        }
+        return when {
+            receipts.any { it.contains("已安排本地提醒") || it.contains("已按截止时间安排本地提醒") } ->
+                "已记下待办并安排本地提醒，详情可点右下角查看。"
+            receipts.any { it.contains("系统通知权限未开启") } ->
+                "已记下待办，但系统通知权限未开启，可在今日页或设置中开启。"
+            batchCount != null ->
+                "已记下这 ${batchCount} 项待办，可在今日页查看或补充提醒时间。"
+            receipts.any { it.startsWith("待办已保存：") } ->
+                "已记下待办，可在今日页查看或补充提醒时间。"
+            receipts.any { it.startsWith("待办未保存：缺少明确记录请求") } ->
+                "如需记为待办并开启提醒，直接回复「提醒我」或「记为待办」即可。"
+            receipts.any { it.startsWith("待办未保存：") } ->
+                "这条待办尚未保存，详情可点右下角查看。"
+            else -> "本次处理结果已更新，详情见下方。"
+        }
     }
 }

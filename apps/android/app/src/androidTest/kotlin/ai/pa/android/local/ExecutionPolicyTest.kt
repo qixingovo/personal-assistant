@@ -142,5 +142,41 @@ class ExecutionPolicyTest : InstrumentationTestCase() {
         val builtHtml = CardSandboxRenderer.buildHtml(extracted[0])
         assertTrue(builtHtml.contains("default-src 'none'"))
         assertTrue(builtHtml.contains("window.PA_CARD"))
+
+        // 0.17.1: Numbered multi-todo parsing preserves embedded digits ("实验3和实验4") & stops cross-turn due bleed
+        val numbered = ExecutionPolicy.extractDirectNumberedTodos("记为待办：1.游戏引擎学习2.数电实验3和实验4")
+        assertEquals(
+            listOf(
+                ChatPlanCodec.TodoSpec("游戏引擎学习", ""),
+                ChatPlanCodec.TodoSpec("数电实验3和实验4", ""),
+            ),
+            numbered,
+        )
+        val mangledModelPlan = listOf(
+            ChatPlanCodec.TodoSpec("游戏引擎学习", "今天"),
+            ChatPlanCodec.TodoSpec("数电实验", "今天"),
+            ChatPlanCodec.TodoSpec("实验", "今天"),
+            ChatPlanCodec.TodoSpec("实验", "今天"),
+        )
+        assertTrue(ExecutionPolicy.shouldPreferDirectNumberedTodos(mangledModelPlan, numbered))
+        assertFalse(ExecutionPolicy.shouldPreferDirectNumberedTodos(numbered, numbered))
+
+        val numberedWithDue = ExecutionPolicy.extractDirectNumberedTodos("记为待办：\n1、明天上午9点开组会\n2、提交数电实验3和实验4报告")
+        assertEquals(
+            listOf(
+                ChatPlanCodec.TodoSpec("开组会", "明天上午9点"),
+                ChatPlanCodec.TodoSpec("提交数电实验3和实验4报告", ""),
+            ),
+            numberedWithDue,
+        )
+
+        assertFalse(ExecutionPolicy.isTodoFollowupReference("记为待办：1.游戏引擎学习2.数电实验3和实验4"))
+        assertTrue(ExecutionPolicy.isTodoFollowupReference("记录这场等会提醒我。"))
+        assertTrue(ExecutionPolicy.isTodoFollowupReference("记为待办：给我做最近cf比赛的提醒"))
+
+        assertEquals(
+            "已记下这 2 项待办，可在今日页查看或补充提醒时间。",
+            ExecutionPolicy.todoReply(listOf("待办已保存 2 项：游戏引擎学习、数电实验3和实验4。\n时间均尚待核对。")),
+        )
     }
 }
