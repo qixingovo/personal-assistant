@@ -228,6 +228,7 @@ internal object PhoneAgentBus {
     }
 
     fun clearMessages() {
+        PhoneAgentEngine.clearGoalMemory()
         update {
             it.copy(
                 messages = emptyList(),
@@ -305,11 +306,24 @@ internal object PhoneAgentBus {
     }
 }
 
+private val CONTINUATION_CMD_RE = Regex("^(继续|接着|下一步|下一个|继续执行|继续转发|继续吧|再试|重试|再试一次|好的|好)[。！!~～]*$")
+
+internal fun isContinuationCommand(text: String): Boolean {
+    val clean = text.trim()
+    return clean.isNotEmpty() && clean.length <= 14 && CONTINUATION_CMD_RE.matches(clean)
+}
+
 internal object PhoneAgentEngine {
-    private const val MAX_STEP_BY_STEP = 16
-    private const val MAX_HEAL_STEPS = 6
+    private const val MAX_STEP_BY_STEP = 20
+    private const val MAX_HEAL_STEPS = 14
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var activeJob: Job? = null
+    @Volatile
+    private var lastSubstantiveGoal: String = ""
+
+    fun clearGoalMemory() {
+        lastSubstantiveGoal = ""
+    }
 
     internal const val READ_ONLY_SYSTEM_PROMPT = """你是运行在用户 Android 手机上的「只读观察 Agent」。
 当前处于【只读模式】：严禁执行任何点击、输入、滑动或应用切换！
@@ -336,13 +350,14 @@ internal object PhoneAgentEngine {
 
 【核心操控策略】
 1. 积极执行、绝不无故拒答：打开应用、点「消息」、识别列表、长按消息、点「转发」、选好友、向输入框填草稿均属安全前置动作，应立即执行，严禁因后续可能发送消息而拒绝任务或让用户自己手动点！
-2. 仅高风险终末动作需确认：只有在真正点击「发送」「确认转账」「支付」「提交订单」「删除」等终末高风险按钮这一步才设 needs_confirm=true，引擎会自动弹出确认条。
-3. 直接输入文字/表情，勿空点输入框：要向聊天或搜索输入框（如 msg_et、「发消息或按住说话...」）发送消息或火花（如 🔥），必须直接用 action="input_text"（填入 node_id 与 text="🔥"），不要先单独 click_id 或 click_node 空点输入框！输入后下一步再点击出现的「发送」按钮（needs_confirm=true）。
-4. 严禁盲点混淆 ID 与避坑：绝不点击无明确文字或描述的陌生短 ID；若【避坑黑名单】列出了刚导致误入弹窗/活动面板并被退回的控件或坐标，严禁再次点击该控件！
-5. 上下文指代解析：当用户说“继续”“下一步”“转发给下一个”等简短指令时，必须结合【近期悬浮窗对话上下文】推进原任务，绝不可反问“继续指什么”。
-6. 抖音续火花/转发参考路径：进聊天页后直接 input_text(text="🔥") → 点「发送」(needs_confirm=true)；若要转发已发送的消息，先 long_press 该消息 → 点「转发」→ 勾选剩余带火花好友 → 点「发送」(needs_confirm=true)。
-7. 精准定位优先级：优先 click_node / click_text / click_id；若控件缺失或自绘按钮，结合视觉截图用 tap_xy (x,y in 0..1000)。若收到【界面未变化提示】，必须换其他控件、swipe 或 back。
-8. 隐私与验证止步：遇到密码、验证码、人脸/指纹或 CAPTCHA 图形滑块，严禁代填或绕过，立即 action="done" 并请用户本人处理。"""
+2. 必须完整达成全部目标才准 done：在返回 action="done" 前，务必逐项对照【原定完整任务目标】（例如若还要求“长按刚发出的火花消息 → 选择转发 → 依此转发给其余有火花标识的好友”，给第1位发完绝不能提前 done，必须继续 long_press 刚才发出的🔥消息气泡并推进转发！）。
+3. 仅高风险终末动作需确认：只有在真正点击「发送」「确认转账」「支付」「提交订单」「删除」等终末高风险按钮这一步才设 needs_confirm=true，引擎会自动弹出确认条。
+4. 直接输入文字/表情，勿空点输入框：要向聊天或搜索输入框（如 msg_et、「发消息或按住说话...」）发送消息或火花（如 🔥），必须直接用 action="input_text"（填入 node_id 与 text="🔥"），不要先单独 click_id 或 click_node 空点输入框！输入完成后，下一步点击界面上的发送图标/按钮（click_node / tap_xy，若无“发送”文字可点对应 node_id 图标并设 needs_confirm=true）。
+5. 严禁盲点混淆 ID 与避坑：绝不点击无明确文字或描述的陌生短 ID；若【避坑黑名单】列出了刚导致误入弹窗/活动面板并被退回的控件或坐标，严禁再次点击该控件！
+6. 滑动方向约定：swipe(direction="down") 表示手指从下往上滑（页面向下翻、桌面底部上拉）；swipe(direction="up") 表示手指从上往下滑（顶部下拉）。
+7. 上下文指代解析：当用户说“继续”“下一步”“转发给下一个”等简短指令时，必须结合【原定完整任务目标】与【近期悬浮窗对话上下文】推进原任务，绝不可反问“继续指什么”。
+8. 精准定位优先级：优先 click_node / click_text / click_id；若控件缺失或自绘按钮，结合视觉截图用 tap_xy (x,y in 0..1000)。若收到【界面未变化提示】，必须换其他控件、swipe 或 back。
+9. 隐私与验证止步：遇到密码、验证码、人脸/指纹或 CAPTCHA 图形滑块，严禁代填或绕过，立即 action="done" 并请用户本人处理。"""
 
     internal const val SCRIPT_PLANNER_SYSTEM_PROMPT = """你是运行在用户 Android 手机上的「极速脚本规划 Agent」。
 当前处于【极速脚本模式】：必须且只能返回一个合法 JSON 对象（严禁输出 JSON 之外的任何解释文字），根据用户指令、近期对话上下文与当前屏幕（含控件或视觉截图），从以下三种 JSON 方案中任选其一：
@@ -355,20 +370,23 @@ internal object PhoneAgentEngine {
   "handoff_to_ai": false,
   "steps": [
     {"action":"open_app","text":"抖音"},
+    {"action":"wait","duration_ms":2500},
     {"action":"wait_for_text","target_text":"消息","timeout_ms":5000},
     {"action":"click_text","target_text":"消息"}
   ]
 }
-提示：打开目标 App 请优先用 open_app（不要用回主页拉抽屉搜应用）；若用户描述中包含动态识别（如识别带火花标记的好友、发送🔥、长按转发给其余火花好友），请把固定导航编成 steps 并设 "handoff_to_ai": true，引擎跑完前置脚本后会自动切 AI 看屏推进，脚本也会保留给用户一键「★ 存为预设」！
+提示：
+- **强制简化应用启动**：哪怕用户口头写了“回到主页→拉抽屉→搜应用→打开抖音”，也一律直接折叠为 {"action":"open_app","text":"抖音"} + {"action":"wait","duration_ms":2500}，禁止规划上滑桌面上抽屉搜应用！
+- **动态任务配额移交**：若后续需要结合实时屏幕识别并操作（如识别带火花标记的好友、发🔥、长按转发给其余火花好友），请把固定导航编成 steps 并设 "handoff_to_ai": true，引擎跑完前置脚本后会自动切 AI 看屏推进。
 
 2) 方式 B — 当前已在目标页面，需要边看屏幕边交互（或用户说“继续”承接上文）：
 直接返回首步单步动作（如 click_text / input_text / long_press / tap_xy / click_node / swipe），引擎会立即进入多步观察循环推进任务，不要返回 action="done" 推回给用户！例如输入框在当前页要发火花时，直接输出：
 {"say":"正在向输入框填入火花","action":"input_text","node_id":12,"text":"🔥"}
 
-3) 方式 C — 纯读屏问答 / 任务已彻底结束：
+3) 方式 C — 纯读屏问答 / 原定所有任务步骤均已彻底结束：
 {"say":"最终总结或回答","action":"done"}
 
-可用步骤 action：
+可用步骤 action（swipe 中 direction="down" 为页面下翻/底部上拉，"up" 为页面上翻）：
 - open_app (text) / open_uri (text: https/http/amapuri/baidumap/tel/mailto)
 - click_node (node_id) / click_text (target_text) / click_id (view_id) / tap_xy (x, y in 0..1000) / long_press (node_id 或 target_text 或 x,y)
 - input_text (node_id 可选, text) / submit_ime
@@ -424,6 +442,7 @@ internal object PhoneAgentEngine {
             if (promptPart.isNotBlank()) append(' ').append(promptPart)
             if (extraGoal.isNotBlank()) append("\n补充要求：").append(extraGoal.trim())
         }
+        lastSubstantiveGoal = goal
         startExecution(
             context = context,
             displayUserPrompt = goal,
@@ -439,10 +458,16 @@ internal object PhoneAgentEngine {
         if (clean.isBlank()) return
         val presetStore = PhoneAgentPresetStore(context)
         val effectiveMode = modeOverride ?: presetStore.getMode()
+        val effectiveGoal = if (isContinuationCommand(clean) && lastSubstantiveGoal.isNotBlank()) {
+            "【原定完整任务目标（必须逐项完成全部要求后才可返回 done）】\n$lastSubstantiveGoal\n\n【用户本轮跟进指令】$clean"
+        } else {
+            lastSubstantiveGoal = clean
+            clean
+        }
         startExecution(
             context = context,
             displayUserPrompt = clean,
-            goalForModel = clean,
+            goalForModel = effectiveGoal,
             modeOverride = effectiveMode,
             initialScript = emptyList(),
             initialScriptName = "",
@@ -930,7 +955,7 @@ internal object PhoneAgentEngine {
                 config = config,
                 goal = goal,
                 trace = trace,
-                maxSteps = if (outcome.needsHeal) MAX_HEAL_STEPS else MAX_STEP_BY_STEP,
+                maxSteps = if (handoffToAi) MAX_STEP_BY_STEP else MAX_HEAL_STEPS,
                 healNote = note,
                 recordedSteps = recordedSteps,
                 recentContext = recentContext,
@@ -1383,9 +1408,13 @@ internal object PhoneAgentEngine {
                 ok to if (ok) "已点击屏幕位置 (${step.x},${step.y})" else "坐标点击 (${step.x},${step.y}) 失败"
             }
             "long_press" -> {
+                val q = step.targetText.ifBlank { step.text }
                 val targetNode = if (step.nodeId >= 1) dump.nodes.firstOrNull { it.id == step.nodeId }
-                else if (step.targetText.isNotBlank()) dump.nodes.firstOrNull { it.displayLabel().contains(step.targetText, ignoreCase = true) }
-                else if (step.viewId.isNotBlank()) dump.nodes.firstOrNull { it.viewId.contains(step.viewId, ignoreCase = true) }
+                else if (q.isNotBlank()) {
+                    dump.nodes.lastOrNull { !it.editable && it.displayLabel().contains(q, ignoreCase = true) }
+                        ?: dump.nodes.lastOrNull { it.displayLabel().contains(q, ignoreCase = true) }
+                }
+                else if (step.viewId.isNotBlank()) dump.nodes.lastOrNull { it.viewId.contains(step.viewId, ignoreCase = true) }
                 else null
                 val ok = svc.performLongPress(targetNode, step.x, step.y, step.durationMs.takeIf { it > 0L } ?: 650L)
                 ok to if (ok) "已执行长按" else "长按目标失败"

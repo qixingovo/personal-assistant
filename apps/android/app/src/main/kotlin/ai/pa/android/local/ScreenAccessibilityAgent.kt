@@ -373,8 +373,11 @@ class PaAccessibilityService : AccessibilityService() {
         val clean = query.trim()
         if (clean.isBlank()) return false
         val dump = captureStructuredScreenReliably()
-        val match = dump.nodes.firstOrNull { it.clickable && (it.text.equals(clean, ignoreCase = true) || it.desc.equals(clean, ignoreCase = true)) }
-            ?: dump.nodes.firstOrNull { it.clickable && (it.text.contains(clean, ignoreCase = true) || it.desc.contains(clean, ignoreCase = true)) }
+        val nonEditable = dump.nodes.filterNot { it.editable }
+        val match = nonEditable.firstOrNull { it.clickable && (it.text.equals(clean, ignoreCase = true) || it.desc.equals(clean, ignoreCase = true)) }
+            ?: nonEditable.firstOrNull { it.clickable && (it.text.contains(clean, ignoreCase = true) || it.desc.contains(clean, ignoreCase = true)) }
+            ?: nonEditable.firstOrNull { it.text.equals(clean, ignoreCase = true) || it.desc.equals(clean, ignoreCase = true) }
+            ?: nonEditable.firstOrNull { it.text.contains(clean, ignoreCase = true) || it.desc.contains(clean, ignoreCase = true) }
             ?: dump.nodes.firstOrNull { it.text.equals(clean, ignoreCase = true) || it.desc.equals(clean, ignoreCase = true) }
             ?: dump.nodes.firstOrNull { it.text.contains(clean, ignoreCase = true) || it.desc.contains(clean, ignoreCase = true) }
             ?: return false

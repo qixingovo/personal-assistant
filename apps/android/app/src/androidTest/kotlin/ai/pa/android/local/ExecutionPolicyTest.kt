@@ -347,5 +347,11 @@ class ExecutionPolicyTest : InstrumentationTestCase() {
         assertTrue(PhoneAgentBus.exportMessagesText().contains("测试导出内容"))
         assertTrue(PhoneAgentBus.exportDebugReport(instrumentation.targetContext).contains("diag summary"))
         PhoneAgentBus.clearMessages()
+
+        // 0.19.5: Sticky goal continuation command detection
+        assertTrue(isContinuationCommand("继续"))
+        assertTrue(isContinuationCommand("下一步。"))
+        assertTrue(isContinuationCommand("继续转发"))
+        assertFalse(isContinuationCommand("打开抖音给张三发火花"))
     }
 }
