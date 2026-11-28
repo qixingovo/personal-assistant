@@ -1,6 +1,8 @@
 package ai.pa.android.local
 
 import android.accessibilityservice.AccessibilityService
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -33,6 +35,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -58,6 +61,17 @@ internal data class ScreenSnapshot(
     val excerpt: String,
     val capturedAtMillis: Long,
 )
+
+private val SEMANTIC_VIEW_ID_WORD_RE = Regex(
+    "btn|send|back|close|search|input|edit|chat|msg|emoji|more|share|forward|add|confirm|cancel|submit|tab|home|menu|clear|delete",
+    RegexOption.IGNORE_CASE,
+)
+private val VALID_VIEW_ID_RE = Regex("^[a-zA-Z][a-zA-Z0-9_]{3,47}$")
+
+internal fun isSemanticViewId(viewId: String): Boolean {
+    if (viewId.length < 4 || !VALID_VIEW_ID_RE.matches(viewId)) return false
+    return viewId.contains('_') || viewId.any { it.isUpperCase() } || SEMANTIC_VIEW_ID_WORD_RE.containsMatchIn(viewId)
+}
 
 internal class AccessibilityAgentPrefs(context: Context) {
     private val prefs = (context.applicationContext ?: context)
@@ -279,7 +293,7 @@ class PaAccessibilityService : AccessibilityService() {
             rect.right > 0 && rect.bottom > 0 && rect.left < screenWidth && rect.top < screenHeight
         val visibleOk = !requireVisible || node.isVisibleToUser
 
-        if (onScreen && visibleOk && (text.isNotBlank() || desc.isNotBlank() || editable || (clickable && viewId.isNotBlank()))) {
+        if (onScreen && visibleOk && (text.isNotBlank() || desc.isNotBlank() || editable || (clickable && isSemanticViewId(viewId)))) {
             val cls = node.className?.toString().orEmpty().substringAfterLast('.')
             val role = when {
                 editable -> "输入框"
@@ -421,32 +435,63 @@ class PaAccessibilityService : AccessibilityService() {
 
     internal suspend fun performNodeInput(target: CapturedUiNode?, text: String): Boolean {
         val w = overlay
+        val trySetOrPaste: (AccessibilityNodeInfo) -> Boolean = { node ->
+            node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+            val args = Bundle().apply {
+                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+            }
+            if (node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
+                true
+            } else {
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                val prevClip = runCatching { cm?.primaryClip }.getOrNull()
+                val copied = runCatching {
+                    cm?.setPrimaryClip(ClipData.newPlainText("pa_input", text))
+                    true
+                }.getOrDefault(false)
+                val pasted = copied && node.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+                if (prevClip != null) {
+                    runCatching { cm?.setPrimaryClip(prevClip) }
+                }
+                pasted
+            }
+        }
         val runInput: suspend () -> Boolean = {
-            if (target != null) {
+            var ok = withContext(Dispatchers.Main) {
+                val (_, roots) = findTargetAppRoots()
+                var done = false
+                for (root in roots) {
+                    val editableNode = findFirstEditableNode(root, target)
+                        ?: root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.takeIf { it.isEditable && !it.isPassword }
+                    if (editableNode != null && trySetOrPaste(editableNode)) {
+                        done = true
+                        break
+                    }
+                }
+                done
+            }
+            if (!ok && target != null) {
                 val cx = target.bounds.centerX().toFloat()
                 val cy = target.bounds.centerY().toFloat()
                 if (cx > 0f && cy > 0f) {
                     withContext(Dispatchers.Main) { dispatchTapGesture(cx, cy) }
-                    delay(260L)
-                }
-            }
-            withContext(Dispatchers.Main) {
-                val (_, roots) = findTargetAppRoots()
-                var ok = false
-                for (root in roots) {
-                    val editableNode = findFirstEditableNode(root, target)
-                        ?: root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-                    if (editableNode != null) {
-                        editableNode.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
-                        val args = Bundle().apply {
-                            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+                    delay(300L)
+                    ok = withContext(Dispatchers.Main) {
+                        val (_, roots) = findTargetAppRoots()
+                        var done = false
+                        for (root in roots) {
+                            val editableNode = findFirstEditableNode(root, target)
+                                ?: root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.takeIf { it.isEditable && !it.isPassword }
+                            if (editableNode != null && trySetOrPaste(editableNode)) {
+                                done = true
+                                break
+                            }
                         }
-                        ok = editableNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
-                        if (ok) break
+                        done
                     }
                 }
-                ok
             }
+            ok
         }
         return if (w != null && w.isShowing()) w.withTemporarilyHidden(runInput) else runInput()
     }
@@ -671,6 +716,8 @@ internal fun AccessibilityAgentScreen(
     var draftPrompt by remember { mutableStateOf("") }
     var draftStepsJson by remember { mutableStateOf("") }
     var draftError by remember { mutableStateOf<String?>(null) }
+    var generatingDraft by remember { mutableStateOf(false) }
+    val uiScope = rememberCoroutineScope()
 
     LaunchedEffect(Unit) {
         PhoneAgentBus.syncMode(presetStore.getMode())
@@ -1020,10 +1067,37 @@ internal fun AccessibilityAgentScreen(
                         maxLines = 4,
                         modifier = Modifier.fillMaxWidth(),
                     )
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("脚本步骤 JSON（可选）", style = MaterialTheme.typography.labelMedium, color = TodayPalette.InkSecondary)
+                        TextButton(
+                            enabled = !generatingDraft,
+                            onClick = {
+                                if (draftPrompt.isBlank()) {
+                                    draftError = "请先在上方填写指令提示词或流程描述，再点击 AI 生成步骤"
+                                    return@TextButton
+                                }
+                                generatingDraft = true
+                                draftError = null
+                                uiScope.launch {
+                                    val res = PhoneAgentEngine.generateScriptDraft(context, draftPrompt, draftMode)
+                                    generatingDraft = false
+                                    res.onSuccess { generated ->
+                                        draftStepsJson = PhoneAgentScriptCodec.encodeSteps(generated.steps, pretty = true)
+                                        if (draftName.isBlank()) draftName = generated.name
+                                        draftMode = generated.mode
+                                    }.onFailure { err ->
+                                        draftError = err.message ?: "生成脚本失败，请检查模型配置"
+                                    }
+                                }
+                            },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                            modifier = Modifier.height(28.dp),
+                        ) { Text(if (generatingDraft) "生成中…" else "✨ AI 生成步骤", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold) }
+                    }
                     OutlinedTextField(
                         value = draftStepsJson,
                         onValueChange = { draftStepsJson = it; draftError = null },
-                        label = { Text("脚本步骤 JSON（可选，留空由 AI 动态规划）") },
+                        label = { Text("留空则由 AI 动态规划") },
                         textStyle = LocalTextStyle.current.copy(fontFamily = FontFamily.Monospace, fontSize = 11.5.sp),
                         minLines = 4,
                         maxLines = 8,

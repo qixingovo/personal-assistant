@@ -238,7 +238,7 @@ internal object PhoneAgentBus {
 }
 
 internal object PhoneAgentEngine {
-    private const val MAX_STEP_BY_STEP = 12
+    private const val MAX_STEP_BY_STEP = 16
     private const val MAX_HEAL_STEPS = 6
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var activeJob: Job? = null
@@ -269,11 +269,11 @@ internal object PhoneAgentEngine {
 【核心操控策略】
 1. 积极执行、绝不无故拒答：打开应用、点「消息」、识别列表、长按消息、点「转发」、选好友、向输入框填草稿均属安全前置动作，应立即执行，严禁因后续可能发送消息而拒绝任务或让用户自己手动点！
 2. 仅高风险终末动作需确认：只有在真正点击「发送」「确认转账」「支付」「提交订单」「删除」等终末高风险按钮这一步才设 needs_confirm=true，引擎会自动弹出确认条。
-3. 上下文指代解析：当用户说“继续”“下一步”“转发给下一个”等简短指令时，必须结合【近期悬浮窗对话上下文】推进原任务，绝不可反问“继续指什么”。
-4. 问答即止：仅当用户明确要求读屏总结，或全部目标步骤已真正完成时才返回 action="done"。
-5. 精准定位优先级：优先 click_node / click_text / click_id；若控件缺失、列表为空或遇到 WebView/自绘按钮（如抖音气泡/表情/转发面板），直接根据视觉截图估算目标中心坐标 x,y (0..1000) 使用 tap_xy 或 long_press！
-6. 搜索与输入两步法：input_text 后若需点击“发送”按钮或 submit_ime，下一步再执行；切勿对同一已填内容的输入框重复 input。
-7. 防死循环与自愈：若收到【界面未变化提示】，严禁重复上一无效动作，应改用其他控件、tap_xy、swipe 翻屏或 back。
+3. 直接输入文字/表情，勿空点输入框：要向聊天或搜索输入框（如 msg_et、「发消息或按住说话...」）发送消息或火花（如 🔥），必须直接用 action="input_text"（填入 node_id 与 text="🔥"），不要先单独 click_id 或 click_node 空点输入框！输入后下一步再点击出现的「发送」按钮（needs_confirm=true）。
+4. 严禁盲点混淆 ID 与避坑：绝不点击无明确文字或描述的陌生短 ID；若【避坑黑名单】列出了刚导致误入弹窗/活动面板并被退回的控件或坐标，严禁再次点击该控件！
+5. 上下文指代解析：当用户说“继续”“下一步”“转发给下一个”等简短指令时，必须结合【近期悬浮窗对话上下文】推进原任务，绝不可反问“继续指什么”。
+6. 抖音续火花/转发参考路径：进聊天页后直接 input_text(text="🔥") → 点「发送」(needs_confirm=true)；若要转发已发送的消息，先 long_press 该消息 → 点「转发」→ 勾选剩余带火花好友 → 点「发送」(needs_confirm=true)。
+7. 精准定位优先级：优先 click_node / click_text / click_id；若控件缺失或自绘按钮，结合视觉截图用 tap_xy (x,y in 0..1000)。若收到【界面未变化提示】，必须换其他控件、swipe 或 back。
 8. 隐私与验证止步：遇到密码、验证码、人脸/指纹或 CAPTCHA 图形滑块，严禁代填或绕过，立即 action="done" 并请用户本人处理。"""
 
     internal const val SCRIPT_PLANNER_SYSTEM_PROMPT = """你是运行在用户 Android 手机上的「极速脚本规划 Agent」。
@@ -291,11 +291,11 @@ internal object PhoneAgentEngine {
     {"action":"click_text","target_text":"消息"}
   ]
 }
-提示：若用户给出了多步流程（例如先回到桌面/打开抖音/进消息页，然后识别带火花标记的好友并发送或长按转发），请把前面确定性的打开/等待/点击/滑动编成 steps（可用 open_app 或按用户要求的步骤），把需要结合实时屏幕寻找好友或逐个转发的动态环节交给 AI——只需加上 "handoff_to_ai": true，引擎跑完前置脚本后会自动切到 AI 看屏继续，且脚本也会保留给用户「存为预设」！
+提示：打开目标 App 请优先用 open_app（不要用回主页拉抽屉搜应用）；若用户描述中包含动态识别（如识别带火花标记的好友、发送🔥、长按转发给其余火花好友），请把固定导航编成 steps 并设 "handoff_to_ai": true，引擎跑完前置脚本后会自动切 AI 看屏推进，脚本也会保留给用户一键「★ 存为预设」！
 
-2) 方式 B — 当前已在目标页面，需要边看屏幕边交互（如在当前聊天中发火花/长按转发，或用户说“继续”承接上文）：
-直接返回首步单步动作（如 click_text / long_press / tap_xy / click_node / input_text / swipe），引擎会立即进入多步观察循环推进任务，不要返回 action="done" 把操作推回给用户！
-{"say":"正在为你操作…","action":"long_press","x":500,"y":620}
+2) 方式 B — 当前已在目标页面，需要边看屏幕边交互（或用户说“继续”承接上文）：
+直接返回首步单步动作（如 click_text / input_text / long_press / tap_xy / click_node / swipe），引擎会立即进入多步观察循环推进任务，不要返回 action="done" 推回给用户！例如输入框在当前页要发火花时，直接输出：
+{"say":"正在向输入框填入火花","action":"input_text","node_id":12,"text":"🔥"}
 
 3) 方式 C — 纯读屏问答 / 任务已彻底结束：
 {"say":"最终总结或回答","action":"done"}
@@ -309,7 +309,26 @@ internal object PhoneAgentEngine {
 - back / home / recents / notifications / read_screen (note)
 - if_exists (target_text 或 view_id, then_steps:[...]) / repeat (repeat_count<=5, then_steps:[...])
 
-安全红线：打开 App、进聊天、长按消息、点转发、填草稿均为安全操作，严禁因此拒答或提前终止；只在真正点击“发送 / 支付 / 转账 / 下单 / 删除 / 卸载”那一步标记 needs_confirm=true。遇到密码/验证码/人脸/图形验证不得规划绕过，直接 done 提示用户。"""
+安全红线：打开 App、进聊天、长按消息、点转发、填草稿均为安全操作，严禁因此拒答；只在真正点击“发送 / 支付 / 转账 / 下单 / 删除 / 卸载”那一步标记 needs_confirm=true。遇到密码/验证码/人脸/图形验证不得规划绕过，直接 done 提示用户。"""
+
+    private const val DRAFT_GENERATOR_SYSTEM_PROMPT = """你是 Android 手机操控预设脚本生成器。
+请根据用户用自然语言描述的操作流程，严格生成一条可保存、可重复执行的 JSON 预设脚本：
+{
+  "say": "简短说明脚本用途",
+  "mode": "script",
+  "script_name": "4~12字预设名称",
+  "handoff_to_ai": true,
+  "steps": [
+    {"action":"open_app","text":"抖音"},
+    {"action":"wait_for_text","target_text":"消息","timeout_ms":5000},
+    {"action":"click_text","target_text":"消息"}
+  ]
+}
+规则：
+1. 必须且只能输出单个合法 JSON 对象。
+2. 优先使用可移植动作（open_app / wait_for_text / wait / click_text / input_text / long_press / swipe / read_screen / if_exists / repeat / back / home），不要写易失效的临时 node_id。
+3. 打开应用一律优先用 open_app("应用名")，比回桌面翻找更快更稳。
+4. 涉及发送/支付/删除等终末步骤必须标记 "needs_confirm": true。"""
 
     fun isHighRisk(plan: PhoneAgentActionPlan, targetNode: CapturedUiNode?): Boolean =
         PhoneAgentSafety.isStepHighRisk(plan.toScriptStep(), targetNode)
@@ -440,12 +459,13 @@ internal object PhoneAgentEngine {
             )
         }
         PhoneAgentBus.syncMode(modeOverride)
-        PhoneAgentBus.update { it.copy(lastGeneratedScript = null, stepProgress = "") }
+        PhoneAgentBus.update { it.copy(stepProgress = "") }
         PhoneAgentBus.appendMessage("user", displayUserPrompt)
 
         activeJob = scope.launch {
             val trace = mutableListOf<String>()
             val recordedSteps = mutableListOf<PhoneScriptStep>()
+            val visionBlocked = BooleanArray(1)
             var finalAgentSay = ""
             var finalOk = true
             PhoneAgentBus.update { it.copy(running = true, statusText = "准备中…") }
@@ -567,9 +587,10 @@ internal object PhoneAgentEngine {
                                 config = config,
                                 systemPrompt = SCRIPT_PLANNER_SYSTEM_PROMPT,
                                 userPrompt = if (screenshot != null) {
-                                    "$plannerPrompt\n\n【已附带屏幕截图】请结合截图画面规划操作脚本，或直接返回一个包含单步动作（如 click_text / long_press / tap_xy）的合法 JSON 对象。"
+                                    "$plannerPrompt\n\n【已附带屏幕截图】请结合截图画面规划操作脚本，或直接返回一个包含单步动作（如 click_text / input_text / long_press / tap_xy）的合法 JSON 对象。"
                                 } else plannerPrompt,
                                 screenshotDataUrl = screenshot,
+                                visionBlocked = visionBlocked,
                             )
                             val planned = PhoneAgentScriptCodec.parsePlannerResponse(raw)
                             if (planned.say.isNotBlank()) {
@@ -604,6 +625,7 @@ internal object PhoneAgentEngine {
                                         handoffToAi = planned.handoffToAi,
                                         recordedSteps = recordedSteps,
                                         recentContext = recentDialogContext,
+                                        visionBlocked = visionBlocked,
                                     )
                                 }
                                 planned.singleAction != null && planned.singleAction.action !in setOf("done", "none") -> {
@@ -618,17 +640,18 @@ internal object PhoneAgentEngine {
                                         initialDump = dump,
                                         recordedSteps = recordedSteps,
                                         recentContext = recentDialogContext,
+                                        visionBlocked = visionBlocked,
                                     )
                                 }
                             }
                         }
                     }
                 }
-                if (initialScript.isEmpty() && recordedSteps.size >= 2 && PhoneAgentBus.state.value.lastGeneratedScript == null) {
+                if (initialScript.isEmpty() && recordedSteps.size >= 2) {
                     val saveCandidate = PhoneAgentPreset(
                         id = "custom_" + UUID.randomUUID().toString().take(8),
-                        name = goalForModel.take(12).ifBlank { "录制的脚本" },
-                        description = goalForModel.take(80),
+                        name = sanitizeUtf16(goalForModel, 12).ifBlank { "录制的脚本" },
+                        description = sanitizeUtf16(goalForModel, 80),
                         category = "自定义",
                         mode = modeOverride,
                         prompt = goalForModel,
@@ -693,16 +716,50 @@ internal object PhoneAgentEngine {
         return reply
     }
 
+    suspend fun generateScriptDraft(
+        context: Context,
+        userPrompt: String,
+        preferredMode: PhoneAgentMode = PhoneAgentMode.SCRIPT_AUTO,
+    ): Result<PhoneAgentPreset> = runCatching {
+        val clean = sanitizeUtf16(userPrompt.trim(), 1200)
+        require(clean.isNotBlank()) { "请先填写指令提示词或步骤说明" }
+        val appCtx = context.applicationContext ?: context
+        val settings = ModelSettings(appCtx)
+        val config = runCatching { settings.load() }.getOrNull()
+        require(config != null && config.configured) { "尚未配置云端模型 API Key，请先在「设置 → 模型与电脑连接」完成配置" }
+        val raw = withContext(Dispatchers.IO) {
+            completeAgentJson(
+                cloud = CloudModel(settings),
+                config = config,
+                systemPrompt = DRAFT_GENERATOR_SYSTEM_PROMPT,
+                userPrompt = "用户需求：\n$clean\n\n期望模式：${preferredMode.label} (${preferredMode.code})",
+            )
+        }
+        val planned = PhoneAgentScriptCodec.parsePlannerResponse(raw)
+        require(planned.steps.isNotEmpty()) { "未能生成有效的脚本步骤，请把动作描述得更具体一些" }
+        PhoneAgentPreset(
+            id = "",
+            name = planned.scriptName.ifBlank { sanitizeUtf16(clean, 12) },
+            description = sanitizeUtf16(planned.say.ifBlank { clean }, 80),
+            category = "自定义",
+            mode = preferredMode,
+            prompt = clean,
+            steps = planned.steps,
+            builtIn = false,
+        )
+    }
+
     private suspend fun completeAgentJson(
         cloud: CloudModel,
         config: ModelConfig,
         systemPrompt: String,
         userPrompt: String,
         screenshotDataUrl: String? = null,
+        visionBlocked: BooleanArray? = null,
     ): String {
         val safeSys = sanitizeUtf16(systemPrompt)
         val safeUser = sanitizeUtf16(userPrompt)
-        if (!screenshotDataUrl.isNullOrBlank() && config.visionConfigured) {
+        if (!screenshotDataUrl.isNullOrBlank() && config.visionConfigured && visionBlocked?.getOrNull(0) != true) {
             val visionResult = runCatching {
                 cloud.complete(
                     config = config.copy(model = config.visionModel),
@@ -714,7 +771,9 @@ internal object PhoneAgentEngine {
                 )
             }
             if (visionResult.isSuccess) return visionResult.getOrThrow()
-            PhoneAgentBus.appendMessage("step", "⚡ 视觉模型调用受限，切回纯文本控件树推理")
+            visionBlocked?.set(0, true)
+            val errHint = sanitizeUtf16(visionResult.exceptionOrNull()?.message.orEmpty(), 48).ifBlank { "调用受限" }
+            PhoneAgentBus.appendMessage("step", "⚡ 视觉模型暂不可用（$errHint），本轮切回纯控件树推理")
         }
         return try {
             cloud.complete(
@@ -765,6 +824,7 @@ internal object PhoneAgentEngine {
         handoffToAi: Boolean = false,
         recordedSteps: MutableList<PhoneScriptStep>? = null,
         recentContext: String = "",
+        visionBlocked: BooleanArray? = null,
     ): String {
         val outcome = executeScriptSteps(svc, steps, goal, trace, scriptName.ifBlank { "脚本" })
         if (outcome.userCancelled || outcome.sensitiveBlocked) {
@@ -791,6 +851,7 @@ internal object PhoneAgentEngine {
                 healNote = note,
                 recordedSteps = recordedSteps,
                 recentContext = recentContext,
+                visionBlocked = visionBlocked,
             )
         }
         if (isDynamic && outcome.executedMutatingOrDone >= 1) {
@@ -992,10 +1053,13 @@ internal object PhoneAgentEngine {
         initialDump: StructuredScreenDump? = null,
         recordedSteps: MutableList<PhoneScriptStep>? = null,
         recentContext: String = "",
+        visionBlocked: BooleanArray? = null,
     ): String {
         var lastSay = ""
         var prevFingerprint: String? = null
         var unchangedStreak = if (healNote.isNotBlank()) 1 else 0
+        val avoidTargets = LinkedHashSet<String>()
+        var lastClickTag: String? = null
 
         for (step in 1..maxSteps) {
             PhoneAgentBus.update { it.copy(statusText = "观察屏幕 ($step/$maxSteps)…", stepProgress = "稳妥 $step/$maxSteps") }
@@ -1020,8 +1084,12 @@ internal object PhoneAgentEngine {
                     if (healNote.isNotBlank() && step == 1) {
                         append("【接管说明】").append(healNote).append("\n\n")
                     }
+                    if (avoidTargets.isNotEmpty()) {
+                        append("【避坑黑名单（刚才误点导致弹错面板被退回，严禁再点）】")
+                            .append(avoidTargets.joinToString("、")).append("\n\n")
+                    }
                     if (unchangedStreak >= 1) {
-                        append("【界面未变化提示】上一操作后屏幕指纹未变化（连续 $unchangedStreak 次）。请勿重复同一无效控件，改用其他入口、坐标 tap_xy、swipe 翻屏或 back。\n\n")
+                        append("【界面未变化提示】上一操作后屏幕指纹未变化（连续 $unchangedStreak 次）。请勿重复同一无效控件，改用 input_text、其他入口、坐标 tap_xy、swipe 翻屏或 back。\n\n")
                     }
                     append("已执行步骤：\n").append(historyText).append("\n\n")
                     append("当前屏幕状态（第 $step/$maxSteps 步）：\n").append(dump.toPromptText())
@@ -1029,6 +1097,7 @@ internal object PhoneAgentEngine {
 
                 val tryVision = (dump.nodes.size < 5 || unchangedStreak >= 1) &&
                     config.visionConfigured &&
+                    visionBlocked?.getOrNull(0) != true &&
                     Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
                 val screenshot = if (tryVision) {
                     PhoneAgentBus.update { it.copy(statusText = "视觉定位中 ($step/$maxSteps)…", stepProgress = "视觉 $step/$maxSteps") }
@@ -1044,13 +1113,16 @@ internal object PhoneAgentEngine {
                         "$turnPrompt\n\n【视觉截图已附带】若控件树缺失或无效，可直接估算图中目标元素的归一化坐标 x,y (0..1000) 使用 action=\"tap_xy\" 点击，并仅输出单个合法 JSON 对象。"
                     } else turnPrompt,
                     screenshotDataUrl = screenshot,
+                    visionBlocked = visionBlocked,
                 )
                 parsePlan(raw)
             }
 
             if (plan.say.isNotBlank()) {
                 lastSay = plan.say
-                PhoneAgentBus.appendMessage("agent", plan.say)
+                if (!(step == 1 && initialAction != null)) {
+                    PhoneAgentBus.appendMessage("agent", plan.say)
+                }
             }
             val canon = PhoneAgentSafety.canonicalAction(plan.action)
             if (canon in setOf("done", "none")) {
@@ -1094,7 +1166,22 @@ internal object PhoneAgentEngine {
             val (ok, outcome) = executeSingleStepPrimitive(svc, plan.toScriptStep(), dump)
             trace += "步骤$step: $canon -> $outcome"
             PhoneAgentBus.appendMessage("step", "⚡ $outcome")
-            if (ok && canon !in setOf("done", "none")) {
+            if (ok && canon == "back" && lastClickTag != null) {
+                avoidTargets.add(lastClickTag!!)
+                lastClickTag = null
+                if (recordedSteps != null && recordedSteps.isNotEmpty() &&
+                    PhoneAgentSafety.canonicalAction(recordedSteps.last().action) in setOf("click_node", "click_text", "click_id", "tap_xy")
+                ) {
+                    recordedSteps.removeAt(recordedSteps.lastIndex)
+                }
+            } else if (ok && canon !in setOf("done", "none")) {
+                lastClickTag = if (canon in setOf("click_node", "click_text", "click_id", "tap_xy")) {
+                    val tagVal = plan.viewId.ifBlank { targetNode?.viewId.orEmpty() }
+                        .ifBlank { plan.targetText.ifBlank { targetNode?.displayLabel().orEmpty() } }
+                        .ifBlank { "${plan.x},${plan.y}" }
+                    "$canon:$tagVal"
+                } else null
+
                 val highRiskStep = isHighRisk(plan, targetNode)
                 val portable = when (canon) {
                     "click_node" -> when {

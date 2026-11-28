@@ -313,5 +313,13 @@ class ExecutionPolicyTest : InstrumentationTestCase() {
         assertEquals("续火花", clippedEmoji)
         assertFalse(Character.isHighSurrogate(clippedEmoji.last()))
         assertEquals("ab", sanitizeUtf16("a\uD83Db"))
+
+        // 0.19.3: Obfuscated view ID filtering (keeps semantic msg_et/btn_send/searchBar, drops mw4/a1b)
+        assertFalse(isSemanticViewId("mw4"))
+        assertFalse(isSemanticViewId("a1b"))
+        assertFalse(isSemanticViewId("k9"))
+        assertTrue(isSemanticViewId("msg_et"))
+        assertTrue(isSemanticViewId("btn_send"))
+        assertTrue(isSemanticViewId("searchBar"))
     }
 }
