@@ -179,34 +179,77 @@ class PaAccessibilityService : AccessibilityService() {
         overlay?.let { w -> w.runOnMain { w.hide() } }
     }
 
-    private fun findTargetAppRoot(): Pair<String, AccessibilityNodeInfo?> {
-        // Prefer the active application window that is NOT our own overlay/app package.
+    private fun findTargetAppRoots(): Pair<String, List<AccessibilityNodeInfo>> {
+        // Collect all windows of the active non-self app (sorted active + top layer first),
+        // so transparent/sub windows in apps like Douyin never hide the main chat window.
         val winList = runCatching { windows }.getOrNull().orEmpty()
-        val candidateWin = winList.firstOrNull { w ->
-            val r = w.root
-            val p = r?.packageName?.toString().orEmpty()
-            w.type == android.view.accessibility.AccessibilityWindowInfo.TYPE_APPLICATION &&
+        val appWindows = winList.mapNotNull { w ->
+            val r = w.root ?: return@mapNotNull null
+            val p = r.packageName?.toString().orEmpty()
+            if (w.type == android.view.accessibility.AccessibilityWindowInfo.TYPE_APPLICATION &&
                 p.isNotBlank() && p != packageName && p != "com.android.systemui"
-        } ?: winList.firstOrNull { w ->
-            val r = w.root
-            val p = r?.packageName?.toString().orEmpty()
-            w.type == android.view.accessibility.AccessibilityWindowInfo.TYPE_APPLICATION && p.isNotBlank()
+            ) {
+                Triple(w, r, p)
+            } else null
+        }.sortedWith(
+            compareByDescending<Triple<android.view.accessibility.AccessibilityWindowInfo, AccessibilityNodeInfo, String>> { it.first.isActive }
+                .thenByDescending { it.first.layer },
+        )
+
+        val activeRoot = runCatching { rootInActiveWindow }.getOrNull()
+        val activePkg = activeRoot?.packageName?.toString().orEmpty()
+        val validActiveRoot = if (activeRoot != null && activePkg.isNotBlank() && activePkg != packageName && activePkg != "com.android.systemui") {
+            activeRoot
+        } else null
+
+        val topPkg = appWindows.firstOrNull()?.third ?: activePkg
+        val roots = mutableListOf<AccessibilityNodeInfo>()
+        appWindows.filter { it.third == topPkg }.forEach { (_, r, _) ->
+            if (roots.none { it == r }) roots += r
         }
-        val root = candidateWin?.root ?: rootInActiveWindow
-        val pkg = root?.packageName?.toString().orEmpty()
-        return pkg to root
+        if (validActiveRoot != null && (topPkg.isBlank() || activePkg == topPkg) && roots.none { it == validActiveRoot }) {
+            roots += validActiveRoot
+        }
+        return topPkg to roots
+    }
+
+    private fun findTargetAppRoot(): Pair<String, AccessibilityNodeInfo?> {
+        val (pkg, roots) = findTargetAppRoots()
+        return pkg to roots.firstOrNull()
     }
 
     internal fun captureStructuredScreen(): StructuredScreenDump {
-        val (pkg, root) = findTargetAppRoot()
-        if (root == null) return StructuredScreenDump(pkg, pkg.ifBlank { "未知界面" }, emptyList())
+        val (pkg, roots) = findTargetAppRoots()
+        if (roots.isEmpty()) return StructuredScreenDump(pkg, pkg.ifBlank { "未知界面" }, emptyList())
         val dm = resources.displayMetrics
         val sw = dm.widthPixels.coerceAtLeast(1)
         val sh = dm.heightPixels.coerceAtLeast(1)
         val out = mutableListOf<CapturedUiNode>()
-        collectStructuredNodes(root, out, depth = 0, screenWidth = sw, screenHeight = sh)
+        val visited = IntArray(1)
+        for (root in roots) {
+            collectStructuredNodes(root, out, depth = 0, screenWidth = sw, screenHeight = sh, requireVisible = true, visited = visited)
+        }
+        if (out.size < 5) {
+            // ByteDance/Douyin & custom ViewGroups often mark containers isVisibleToUser=false while overlay is showing.
+            // Re-collect relying on on-screen bounds without pruning children by isVisibleToUser.
+            out.clear()
+            visited[0] = 0
+            for (root in roots) {
+                collectStructuredNodes(root, out, depth = 0, screenWidth = sw, screenHeight = sh, requireVisible = false, visited = visited)
+            }
+        }
         val appName = if (pkg.isNotBlank()) AppUsageConnector.resolveAppLabel(packageManager, pkg) else "当前页面"
         return StructuredScreenDump(packageName = pkg, appName = appName, nodes = out)
+    }
+
+    internal suspend fun captureStructuredScreenReliably(): StructuredScreenDump {
+        val first = withContext(Dispatchers.Main) { captureStructuredScreen() }
+        val w = overlay
+        if (first.nodes.size >= 3 || w == null || !w.isShowing()) return first
+        val retried = w.withTemporarilyHidden {
+            withContext(Dispatchers.Main) { captureStructuredScreen() }
+        }
+        return if (retried.nodes.size > first.nodes.size) retried else first
     }
 
     private fun collectStructuredNodes(
@@ -215,9 +258,13 @@ class PaAccessibilityService : AccessibilityService() {
         depth: Int,
         screenWidth: Int,
         screenHeight: Int,
+        requireVisible: Boolean,
+        visited: IntArray,
     ) {
-        if (node == null || depth > 18 || out.size >= 110) return
-        if (node.isPassword || !node.isVisibleToUser) return
+        if (node == null || depth > 36 || out.size >= 110 || visited[0] >= 1500) return
+        if (node.isPassword) return
+        visited[0]++
+
         val text = node.text?.toString()?.trim().orEmpty()
         val desc = node.contentDescription?.toString()?.trim().orEmpty()
         val viewId = node.viewIdResourceName?.substringAfterLast('/')?.trim().orEmpty().take(48)
@@ -228,9 +275,11 @@ class PaAccessibilityService : AccessibilityService() {
         val scrollable = node.isScrollable
         val rect = Rect()
         node.getBoundsInScreen(rect)
-        val hasBounds = rect.width() > 4 && rect.height() > 4
+        val onScreen = rect.width() > 4 && rect.height() > 4 &&
+            rect.right > 0 && rect.bottom > 0 && rect.left < screenWidth && rect.top < screenHeight
+        val visibleOk = !requireVisible || node.isVisibleToUser
 
-        if (hasBounds && (text.isNotBlank() || desc.isNotBlank() || editable || (clickable && viewId.isNotBlank()))) {
+        if (onScreen && visibleOk && (text.isNotBlank() || desc.isNotBlank() || editable || (clickable && viewId.isNotBlank()))) {
             val cls = node.className?.toString().orEmpty().substringAfterLast('.')
             val role = when {
                 editable -> "输入框"
@@ -239,7 +288,7 @@ class PaAccessibilityService : AccessibilityService() {
                 clickable -> "可点项"
                 else -> "文本"
             }
-            val dup = out.lastOrNull()?.let { it.text == text && it.desc == desc && it.bounds == rect } == true
+            val dup = out.any { it.text == text && it.desc == desc && it.bounds == rect }
             if (!dup) {
                 val nx = ((rect.centerX() * 1000f) / screenWidth).toInt().coerceIn(0, 1000)
                 val ny = ((rect.centerY() * 1000f) / screenHeight).toInt().coerceIn(0, 1000)
@@ -260,8 +309,10 @@ class PaAccessibilityService : AccessibilityService() {
                 )
             }
         }
+        // Always traverse children even when a container reports isVisibleToUser == false.
         for (i in 0 until node.childCount) {
-            collectStructuredNodes(node.getChild(i), out, depth + 1, screenWidth, screenHeight)
+            if (out.size >= 110 || visited[0] >= 1500) break
+            collectStructuredNodes(node.getChild(i), out, depth + 1, screenWidth, screenHeight, requireVisible, visited)
         }
     }
 
@@ -269,25 +320,28 @@ class PaAccessibilityService : AccessibilityService() {
         val w = overlay
         val runClick: suspend () -> Boolean = {
             val clickedByNode = withContext(Dispatchers.Main) {
-                val (_, root) = findTargetAppRoot()
+                val (_, roots) = findTargetAppRoots()
                 val label = target.text.ifBlank { target.desc }
-                val matched = if (root != null && label.isNotBlank()) {
-                    root.findAccessibilityNodeInfosByText(label)?.firstOrNull { n ->
-                        val r = Rect()
-                        n.getBoundsInScreen(r)
-                        abs(r.centerX() - target.bounds.centerX()) <= 45 && abs(r.centerY() - target.bounds.centerY()) <= 45
-                    }
-                } else null
-                var cur = matched
-                var depth = 0
                 var ok = false
-                while (cur != null && depth < 6) {
-                    if (cur.isClickable) {
-                        ok = cur.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-                        if (ok) break
+                for (root in roots) {
+                    val matched = if (label.isNotBlank()) {
+                        root.findAccessibilityNodeInfosByText(label)?.firstOrNull { n ->
+                            val r = Rect()
+                            n.getBoundsInScreen(r)
+                            abs(r.centerX() - target.bounds.centerX()) <= 45 && abs(r.centerY() - target.bounds.centerY()) <= 45
+                        }
+                    } else null
+                    var cur = matched
+                    var depth = 0
+                    while (cur != null && depth < 6) {
+                        if (cur.isClickable) {
+                            ok = cur.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                            if (ok) break
+                        }
+                        cur = cur.parent
+                        depth++
                     }
-                    cur = cur.parent
-                    depth++
+                    if (ok) break
                 }
                 ok
             }
@@ -303,7 +357,7 @@ class PaAccessibilityService : AccessibilityService() {
     internal suspend fun performClickByText(query: String): Boolean {
         val clean = query.trim()
         if (clean.isBlank()) return false
-        val dump = withContext(Dispatchers.Main) { captureStructuredScreen() }
+        val dump = captureStructuredScreenReliably()
         val match = dump.nodes.firstOrNull { it.clickable && (it.text.equals(clean, ignoreCase = true) || it.desc.equals(clean, ignoreCase = true)) }
             ?: dump.nodes.firstOrNull { it.clickable && (it.text.contains(clean, ignoreCase = true) || it.desc.contains(clean, ignoreCase = true)) }
             ?: dump.nodes.firstOrNull { it.text.equals(clean, ignoreCase = true) || it.desc.equals(clean, ignoreCase = true) }
@@ -315,7 +369,7 @@ class PaAccessibilityService : AccessibilityService() {
     internal suspend fun performClickByViewId(viewIdQuery: String): Boolean {
         val clean = viewIdQuery.trim()
         if (clean.isBlank()) return false
-        val dump = withContext(Dispatchers.Main) { captureStructuredScreen() }
+        val dump = captureStructuredScreenReliably()
         val match = dump.nodes.firstOrNull { it.clickable && it.viewId.equals(clean, ignoreCase = true) }
             ?: dump.nodes.firstOrNull { it.viewId.equals(clean, ignoreCase = true) }
             ?: dump.nodes.firstOrNull { it.clickable && it.viewId.contains(clean, ignoreCase = true) }
@@ -377,17 +431,21 @@ class PaAccessibilityService : AccessibilityService() {
                 }
             }
             withContext(Dispatchers.Main) {
-                val (_, root) = findTargetAppRoot()
-                if (root == null) return@withContext false
-                val editableNode = findFirstEditableNode(root, target)
-                    ?: root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-                if (editableNode != null) {
-                    editableNode.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
-                    val args = Bundle().apply {
-                        putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+                val (_, roots) = findTargetAppRoots()
+                var ok = false
+                for (root in roots) {
+                    val editableNode = findFirstEditableNode(root, target)
+                        ?: root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+                    if (editableNode != null) {
+                        editableNode.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+                        val args = Bundle().apply {
+                            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+                        }
+                        ok = editableNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+                        if (ok) break
                     }
-                    editableNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
-                } else false
+                }
+                ok
             }
         }
         return if (w != null && w.isShowing()) w.withTemporarilyHidden(runInput) else runInput()
@@ -398,14 +456,21 @@ class PaAccessibilityService : AccessibilityService() {
         val runSubmit: suspend () -> Boolean = {
             val imeOk = withContext(Dispatchers.Main) {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    val (_, root) = findTargetAppRoot()
-                    val editable = root?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-                        ?: findFirstEditableNode(root, null)
-                    editable?.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id) == true
+                    val (_, roots) = findTargetAppRoots()
+                    var submitted = false
+                    for (root in roots) {
+                        val editable = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+                            ?: findFirstEditableNode(root, null)
+                        if (editable?.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id) == true) {
+                            submitted = true
+                            break
+                        }
+                    }
+                    submitted
                 } else false
             }
             if (imeOk) true else {
-                val dump = withContext(Dispatchers.Main) { captureStructuredScreen() }
+                val dump = captureStructuredScreenReliably()
                 val btnRe = Regex("^(搜索|搜一下|搜一搜|发送|前往|完成|确定|查询|Search|Send|Go)$", RegexOption.IGNORE_CASE)
                 val btn = dump.nodes.firstOrNull { btnRe.matches(it.text.ifBlank { it.desc }.trim()) }
                 if (btn != null) performNodeClickOrTap(btn) else false
@@ -416,12 +481,14 @@ class PaAccessibilityService : AccessibilityService() {
 
     private fun findFirstEditableNode(root: AccessibilityNodeInfo?, target: CapturedUiNode?): AccessibilityNodeInfo? {
         if (root == null || root.isPassword) return null
-        if (root.isEditable && root.isVisibleToUser) {
-            if (target == null) return root
+        if (root.isEditable) {
             val r = Rect()
             root.getBoundsInScreen(r)
-            if (abs(r.centerX() - target.bounds.centerX()) <= 80 && abs(r.centerY() - target.bounds.centerY()) <= 80) {
-                return root
+            if (r.width() > 4 && r.height() > 4) {
+                if (target == null) return root
+                if (abs(r.centerX() - target.bounds.centerX()) <= 80 && abs(r.centerY() - target.bounds.centerY()) <= 80) {
+                    return root
+                }
             }
         }
         for (i in 0 until root.childCount) {

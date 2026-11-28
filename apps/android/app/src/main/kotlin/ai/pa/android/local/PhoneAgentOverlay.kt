@@ -249,7 +249,7 @@ internal object PhoneAgentEngine {
 {"say":"结合当前屏幕控件（如有视觉截图则结合画面文字）给用户的清晰、准确的中文总结或回答","action":"done"}"""
 
     private const val STEP_SYSTEM_PROMPT = """你是运行在用户 Android 手机上的「稳妥单步 GUI 操控 Agent」（观察屏幕 → 精准决策 → 单步执行）。
-每轮你会收到：1) 用户目标指令；2) 已执行步骤与结果轨迹；3) 当前活动窗口编号控件列表（部分元素含 id=资源ID 与 0..1000 归一化中心坐标 (x,y)；无控件页面或卡顿时可能附带当前屏幕视觉截图）。
+每轮你会收到：1) 用户目标指令与近期悬浮窗对话上下文；2) 已执行步骤与结果轨迹；3) 当前活动窗口编号控件列表（含 id=资源ID 与 0..1000 归一化中心坐标 (x,y)；无控件页面或卡顿时可能附带屏幕视觉截图）。
 
 必须且只能返回一个合法 JSON 对象：
 {
@@ -267,46 +267,49 @@ internal object PhoneAgentEngine {
 }
 
 【核心操控策略】
-1. 问答即止：若用户只要读屏总结，或目标页已达成，立即返回 action="done"，在 say 中给出完整结论。
-2. 跨应用启动：优先使用 open_app（text 填精准中文应用名），或 open_uri（仅限 https/http/amapuri/baidumap/tel/mailto）。
-3. 精准定位优先级：优先用列表里的 click_node (node_id)，也可用 click_text (target_text) 或 click_id (view_id)；若控件缺失或 WebView/画布无法识别，直接结合截图或坐标估算使用 tap_xy (x,y 在 0..1000)。
-4. 搜索与输入两步法：先用 input_text (node_id, text) 填入文字，再在下一步使用 submit_ime 或点击搜索/发送按钮，切勿重复向同一已填好文字的输入框输入。
-5. 防死循环与自愈：若收到【界面未变化提示】，严禁重复上一无效动作，应改用其他控件、tap_xy、swipe 翻屏或 back。
-6. 高风险强制确认（红线）：凡涉及【支付、付款、转账、发红包、提交/确认订单、发送消息、发布评论、删除、卸载、退出登录】，必须设 needs_confirm=true。
-7. 隐私与验证止步：遇到密码、验证码、人脸/指纹或 CAPTCHA 图形滑块，严禁尝试代填或绕过，立即 action="done" 并在 say 请用户本人处理。"""
+1. 积极执行、绝不无故拒答：打开应用、点「消息」、识别列表、长按消息、点「转发」、选好友、向输入框填草稿均属安全前置动作，应立即执行，严禁因后续可能发送消息而拒绝任务或让用户自己手动点！
+2. 仅高风险终末动作需确认：只有在真正点击「发送」「确认转账」「支付」「提交订单」「删除」等终末高风险按钮这一步才设 needs_confirm=true，引擎会自动弹出确认条。
+3. 上下文指代解析：当用户说“继续”“下一步”“转发给下一个”等简短指令时，必须结合【近期悬浮窗对话上下文】推进原任务，绝不可反问“继续指什么”。
+4. 问答即止：仅当用户明确要求读屏总结，或全部目标步骤已真正完成时才返回 action="done"。
+5. 精准定位优先级：优先 click_node / click_text / click_id；若控件缺失、列表为空或遇到 WebView/自绘按钮（如抖音气泡/表情/转发面板），直接根据视觉截图估算目标中心坐标 x,y (0..1000) 使用 tap_xy 或 long_press！
+6. 搜索与输入两步法：input_text 后若需点击“发送”按钮或 submit_ime，下一步再执行；切勿对同一已填内容的输入框重复 input。
+7. 防死循环与自愈：若收到【界面未变化提示】，严禁重复上一无效动作，应改用其他控件、tap_xy、swipe 翻屏或 back。
+8. 隐私与验证止步：遇到密码、验证码、人脸/指纹或 CAPTCHA 图形滑块，严禁代填或绕过，立即 action="done" 并请用户本人处理。"""
 
     private const val SCRIPT_PLANNER_SYSTEM_PROMPT = """你是运行在用户 Android 手机上的「极速脚本规划 Agent」。
-当前处于【极速脚本模式】：请先评估目标任务。如果无需操作即可回答当前屏幕，直接返回 action="done"；如果需要多步导航/检索/收集，优先一次性规划 2~10 步声明式 JSON 操作脚本，交给本地高速执行引擎跑完（执行中若页面跳转或步骤失败会自动切换 AI 观察自愈）。
+当前处于【极速脚本模式】：请结合用户指令、近期对话上下文与当前屏幕（含控件或视觉截图）选择最合适的执行方案：
 
-返回以下两种合法 JSON 之一：
-方式 A（生成多步脚本，推荐用于打开 App、搜索、翻页收集、标准路径直达）：
+1) 方式 A — 固定步骤直达脚本（或“前置脚本 + AI 接管动态操作”）：
 {
-  "say": "简短说明即将执行的脚本思路",
+  "say": "简短说明即将执行的方案",
   "mode": "script",
   "script_name": "4~12字简短脚本名",
+  "handoff_to_ai": false,
   "steps": [
-    {"action":"open_app","text":"菜鸟"},
-    {"action":"wait_for_text","target_text":"取件","timeout_ms":5000},
-    {"action":"read_screen","note":"提取待取件信息"}
+    {"action":"open_app","text":"抖音"},
+    {"action":"wait_for_text","target_text":"消息","timeout_ms":5000},
+    {"action":"click_text","target_text":"消息"}
   ]
 }
+提示：如果前几步路径固定（如打开抖音→进消息页），后续需要根据实际屏幕动态寻找（如找出有火花的联系人、逐个发送或长按转发），请设置 "handoff_to_ai": true，引擎跑完前置脚本后会自动切到 AI 看屏继续，用户依然可以一键保存前置/完整步骤为预设！
 
-方式 B（一步结束 / 当前页已直接给出答案）：
-{
-  "say": "最终总结或回答",
-  "action": "done"
-}
+2) 方式 B — 当前已在目标页面，需要边看屏幕边交互（如在当前聊天中发火花/长按转发，或用户说“继续”承接上文）：
+直接返回首步单步动作（如 click_text / long_press / tap_xy / click_node / input_text / swipe），引擎会立即进入多步观察循环推进任务，不要返回 action="done" 把操作推回给用户！
+{"say":"正在为你操作…","action":"long_press","x":500,"y":620}
+
+3) 方式 C — 纯读屏问答 / 任务已彻底结束：
+{"say":"最终总结或回答","action":"done"}
 
 可用步骤 action：
 - open_app (text) / open_uri (text: https/http/amapuri/baidumap/tel/mailto)
-- click_node (node_id) / click_text (target_text) / click_id (view_id) / tap_xy (x, y in 0..1000) / long_press (node_id 或 x,y)
+- click_node (node_id) / click_text (target_text) / click_id (view_id) / tap_xy (x, y in 0..1000) / long_press (node_id 或 target_text 或 x,y)
 - input_text (node_id 可选, text) / submit_ime
 - swipe (direction: down|up|left|right 或 x,y,end_x,end_y in 0..1000)
 - wait (duration_ms) / wait_for_text (target_text, timeout_ms)
 - back / home / recents / notifications / read_screen (note)
 - if_exists (target_text 或 view_id, then_steps:[...]) / repeat (repeat_count<=5, then_steps:[...])
 
-安全红线：涉及支付/付款/转账/确认订单/发消息/删除/卸载必须标记 needs_confirm=true；遇到密码/验证码/人脸/图形验证不得规划绕过，直接 done 提示用户。"""
+安全红线：打开 App、进聊天、长按消息、点转发、填草稿均为安全操作，严禁因此拒答或提前终止；只在真正点击“发送 / 支付 / 转账 / 下单 / 删除 / 卸载”那一步标记 needs_confirm=true。遇到密码/验证码/人脸/图形验证不得规划绕过，直接 done 提示用户。"""
 
     fun isHighRisk(plan: PhoneAgentActionPlan, targetNode: CapturedUiNode?): Boolean =
         PhoneAgentSafety.isStepHighRisk(plan.toScriptStep(), targetNode)
@@ -420,12 +423,26 @@ internal object PhoneAgentEngine {
     ) {
         stop()
         val appCtx = context.applicationContext ?: context
+        val priorMsgs = PhoneAgentBus.state.value.messages
+            .filter { it.role in setOf("user", "agent", "step") }
+            .takeLast(8)
+        val recentDialogContext = if (priorMsgs.isEmpty()) "" else {
+            priorMsgs.joinToString("\n") { m ->
+                val tag = when (m.role) {
+                    "user" -> "用户"
+                    "step" -> "步骤"
+                    else -> "助理"
+                }
+                "$tag：${m.text.take(140)}"
+            }.take(1200)
+        }
         PhoneAgentBus.syncMode(modeOverride)
         PhoneAgentBus.update { it.copy(lastGeneratedScript = null, stepProgress = "") }
         PhoneAgentBus.appendMessage("user", displayUserPrompt)
 
         activeJob = scope.launch {
             val trace = mutableListOf<String>()
+            val recordedSteps = mutableListOf<PhoneScriptStep>()
             var finalAgentSay = ""
             var finalOk = true
             PhoneAgentBus.update { it.copy(running = true, statusText = "准备中…") }
@@ -455,7 +472,7 @@ internal object PhoneAgentEngine {
                             finalAgentSay = blockedMsg
                             finalOk = false
                         } else {
-                            finalAgentSay = runReadOnlyObserve(svc, cloud, config, goalForModel, trace)
+                            finalAgentSay = runReadOnlyObserve(svc, cloud, config, goalForModel, trace, recentDialogContext)
                         }
                     }
 
@@ -481,6 +498,8 @@ internal object PhoneAgentEngine {
                                     trace = trace,
                                     maxSteps = MAX_HEAL_STEPS,
                                     healNote = scriptRes.message,
+                                    recordedSteps = recordedSteps,
+                                    recentContext = recentDialogContext,
                                 )
                             } else {
                                 finalAgentSay = runStepByStepLoop(
@@ -490,6 +509,8 @@ internal object PhoneAgentEngine {
                                     goal = goalForModel,
                                     trace = trace,
                                     maxSteps = MAX_STEP_BY_STEP - 2,
+                                    recordedSteps = recordedSteps,
+                                    recentContext = recentDialogContext,
                                 )
                             }
                         } else {
@@ -500,6 +521,8 @@ internal object PhoneAgentEngine {
                                 goal = goalForModel,
                                 trace = trace,
                                 maxSteps = MAX_STEP_BY_STEP,
+                                recordedSteps = recordedSteps,
+                                recentContext = recentDialogContext,
                             )
                         }
                     }
@@ -515,22 +538,62 @@ internal object PhoneAgentEngine {
                                 scriptName = initialScriptName,
                                 isDynamic = false,
                                 trace = trace,
+                                recordedSteps = recordedSteps,
+                                recentContext = recentDialogContext,
                             )
                         } else {
                             PhoneAgentBus.update { it.copy(statusText = "规划脚本…", stepProgress = "规划中") }
-                            val dump = withContext(Dispatchers.Main) { svc.captureStructuredScreen() }
+                            val dump = svc.captureStructuredScreenReliably()
                             val plannerPrompt = buildString {
                                 append("用户目标：").append(goalForModel).append("\n\n")
+                                if (recentDialogContext.isNotBlank()) {
+                                    append("【悬浮窗近期对话上下文】\n").append(recentDialogContext).append("\n\n")
+                                }
                                 append("当前屏幕：\n").append(dump.toPromptText())
                             }
-                            val raw = cloud.complete(
-                                config = config,
-                                messages = listOf(
-                                    CloudModel.Message("system", SCRIPT_PLANNER_SYSTEM_PROMPT),
-                                    CloudModel.Message("user", plannerPrompt),
-                                ),
-                                jsonObject = true,
-                            )
+                            val needVision = dump.nodes.size < 5 &&
+                                config.visionConfigured &&
+                                Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+                            val screenshot = if (needVision) {
+                                PhoneAgentBus.update { it.copy(statusText = "视觉识别中…", stepProgress = "视觉规划") }
+                                svc.captureScreenshotDataUrl()
+                            } else null
+
+                            val raw = if (screenshot != null) {
+                                runCatching {
+                                    cloud.complete(
+                                        config = config.copy(model = config.visionModel),
+                                        messages = listOf(
+                                            CloudModel.Message("system", SCRIPT_PLANNER_SYSTEM_PROMPT),
+                                            CloudModel.Message(
+                                                "user",
+                                                "$plannerPrompt\n\n【已附带屏幕截图】请结合截图画面规划操作脚本，或直接返回一个包含单步动作（如 click_text / long_press / tap_xy）的合法 JSON 对象。",
+                                                listOf(CloudModel.Image(screenshot)),
+                                            ),
+                                        ),
+                                        jsonObject = false,
+                                    )
+                                }.getOrElse {
+                                    PhoneAgentBus.appendMessage("step", "⚡ 视觉规划受限，切换文本控件规划")
+                                    cloud.complete(
+                                        config = config,
+                                        messages = listOf(
+                                            CloudModel.Message("system", SCRIPT_PLANNER_SYSTEM_PROMPT),
+                                            CloudModel.Message("user", plannerPrompt),
+                                        ),
+                                        jsonObject = true,
+                                    )
+                                }
+                            } else {
+                                cloud.complete(
+                                    config = config,
+                                    messages = listOf(
+                                        CloudModel.Message("system", SCRIPT_PLANNER_SYSTEM_PROMPT),
+                                        CloudModel.Message("user", plannerPrompt),
+                                    ),
+                                    jsonObject = true,
+                                )
+                            }
                             val planned = PhoneAgentScriptCodec.parsePlannerResponse(raw)
                             if (planned.say.isNotBlank()) {
                                 PhoneAgentBus.appendMessage("agent", planned.say)
@@ -547,6 +610,9 @@ internal object PhoneAgentEngine {
                                         scriptName = planned.scriptName.ifBlank { goalForModel.take(12) },
                                         isDynamic = true,
                                         trace = trace,
+                                        handoffToAi = planned.handoffToAi,
+                                        recordedSteps = recordedSteps,
+                                        recentContext = recentDialogContext,
                                     )
                                 }
                                 planned.singleAction != null && planned.singleAction.action !in setOf("done", "none") -> {
@@ -559,11 +625,27 @@ internal object PhoneAgentEngine {
                                         maxSteps = MAX_STEP_BY_STEP,
                                         initialAction = planned.singleAction,
                                         initialDump = dump,
+                                        recordedSteps = recordedSteps,
+                                        recentContext = recentDialogContext,
                                     )
                                 }
                             }
                         }
                     }
+                }
+                if (initialScript.isEmpty() && recordedSteps.size >= 2 && PhoneAgentBus.state.value.lastGeneratedScript == null) {
+                    val saveCandidate = PhoneAgentPreset(
+                        id = "custom_" + UUID.randomUUID().toString().take(8),
+                        name = goalForModel.take(12).ifBlank { "录制的脚本" },
+                        description = goalForModel.take(80),
+                        category = "自定义",
+                        mode = modeOverride,
+                        prompt = goalForModel,
+                        steps = recordedSteps.take(20),
+                        builtIn = false,
+                        createdAt = System.currentTimeMillis(),
+                    )
+                    PhoneAgentBus.update { it.copy(lastGeneratedScript = saveCandidate) }
                 }
                 val summary = buildString {
                     if (finalAgentSay.isNotBlank()) append(finalAgentSay)
@@ -590,16 +672,23 @@ internal object PhoneAgentEngine {
         config: ModelConfig,
         goal: String,
         trace: MutableList<String>,
+        recentContext: String = "",
     ): String {
         PhoneAgentBus.update { it.copy(statusText = "只读观察…", stepProgress = "只读观察") }
-        val dump = withContext(Dispatchers.Main) { svc.captureStructuredScreen() }
+        val dump = svc.captureStructuredScreenReliably()
         val useVision = dump.nodes.size < 5 && config.visionConfigured && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
         val screenshot = if (useVision) {
             PhoneAgentBus.update { it.copy(statusText = "视觉读屏…", stepProgress = "视觉读屏") }
             svc.captureScreenshotDataUrl()
         } else null
 
-        val userPrompt = "用户请求（只读模式，严禁执行任何操作）：$goal\n\n当前屏幕结构：\n${dump.toPromptText()}"
+        val userPrompt = buildString {
+            append("用户请求（只读模式，严禁执行任何操作）：").append(goal).append("\n\n")
+            if (recentContext.isNotBlank()) {
+                append("【近期对话上下文】\n").append(recentContext).append("\n\n")
+            }
+            append("当前屏幕结构：\n").append(dump.toPromptText())
+        }
         val reply = if (screenshot != null) {
             runCatching {
                 val raw = cloud.complete(
@@ -658,21 +747,35 @@ internal object PhoneAgentEngine {
         scriptName: String,
         isDynamic: Boolean,
         trace: MutableList<String>,
+        handoffToAi: Boolean = false,
+        recordedSteps: MutableList<PhoneScriptStep>? = null,
+        recentContext: String = "",
     ): String {
         val outcome = executeScriptSteps(svc, steps, goal, trace, scriptName.ifBlank { "脚本" })
         if (outcome.userCancelled || outcome.sensitiveBlocked) {
             return outcome.message
         }
-        if (outcome.needsHeal) {
-            PhoneAgentBus.appendMessage("step", "⚡ ${outcome.message}，自动切换 AI 自愈观察…")
+        if (handoffToAi) {
+            recordedSteps?.addAll(steps)
+        }
+        if (outcome.needsHeal || handoffToAi) {
+            val note = if (outcome.needsHeal) {
+                PhoneAgentBus.appendMessage("step", "⚡ ${outcome.message}，自动切换 AI 自愈观察…")
+                outcome.message
+            } else {
+                PhoneAgentBus.appendMessage("step", "⚡ 前置脚本已就位，切换 AI 观察动态推进…")
+                "前置脚本已执行完成，请基于当前画面继续完成剩余动态步骤"
+            }
             return runStepByStepLoop(
                 svc = svc,
                 cloud = cloud,
                 config = config,
                 goal = goal,
                 trace = trace,
-                maxSteps = MAX_HEAL_STEPS,
-                healNote = outcome.message,
+                maxSteps = if (outcome.needsHeal) MAX_HEAL_STEPS else MAX_STEP_BY_STEP,
+                healNote = note,
+                recordedSteps = recordedSteps,
+                recentContext = recentContext,
             )
         }
         if (isDynamic && outcome.executedMutatingOrDone >= 1) {
@@ -727,7 +830,7 @@ internal object PhoneAgentEngine {
                 val progress = if (prefix.isEmpty()) "$scriptLabel ${idx + 1}/$total" else "$scriptLabel $prefix${idx + 1}/$total"
                 PhoneAgentBus.update { it.copy(statusText = "执行脚本 ($progress)…", stepProgress = progress) }
                 val canon = PhoneAgentSafety.canonicalAction(step.action)
-                val dumpBefore = withContext(Dispatchers.Main) { svc.captureStructuredScreen() }
+                val dumpBefore = svc.captureStructuredScreenReliably()
                 if (prevFp == null) prevFp = dumpBefore.fingerprint()
 
                 // Privacy & CAPTCHA hard guard
@@ -769,7 +872,7 @@ internal object PhoneAgentEngine {
                         if (!found) {
                             return ScriptRunOutcome(success = false, needsHeal = true, message = msg, collectedReads = reads, executedMutatingOrDone = executedCount)
                         }
-                        prevFp = withContext(Dispatchers.Main) { svc.captureStructuredScreen().fingerprint() }
+                        prevFp = svc.captureStructuredScreenReliably().fingerprint()
                         unchangedStreak = 0
                         continue
                     }
@@ -834,7 +937,7 @@ internal object PhoneAgentEngine {
                 delay(if (canon in setOf("open_app", "open_uri")) 900L else 380L)
 
                 if (canon !in setOf("back", "home", "recents", "notifications")) {
-                    val afterFp = withContext(Dispatchers.Main) { svc.captureStructuredScreen().fingerprint() }
+                    val afterFp = svc.captureStructuredScreenReliably().fingerprint()
                     if (afterFp == prevFp) {
                         unchangedStreak++
                         if (unchangedStreak >= 2) {
@@ -874,6 +977,8 @@ internal object PhoneAgentEngine {
         healNote: String = "",
         initialAction: PhoneAgentActionPlan? = null,
         initialDump: StructuredScreenDump? = null,
+        recordedSteps: MutableList<PhoneScriptStep>? = null,
+        recentContext: String = "",
     ): String {
         var lastSay = ""
         var prevFingerprint: String? = null
@@ -881,7 +986,7 @@ internal object PhoneAgentEngine {
 
         for (step in 1..maxSteps) {
             PhoneAgentBus.update { it.copy(statusText = "观察屏幕 ($step/$maxSteps)…", stepProgress = "稳妥 $step/$maxSteps") }
-            val dump = if (step == 1 && initialDump != null) initialDump else withContext(Dispatchers.Main) { svc.captureStructuredScreen() }
+            val dump = if (step == 1 && initialDump != null) initialDump else svc.captureStructuredScreenReliably()
             val curFp = dump.fingerprint()
             if (prevFingerprint != null && curFp == prevFingerprint) {
                 unchangedStreak++
@@ -896,8 +1001,11 @@ internal object PhoneAgentEngine {
                 val historyText = if (trace.isEmpty()) "无" else trace.takeLast(8).joinToString("\n")
                 val turnPrompt = buildString {
                     append("用户指令：").append(goal).append("\n\n")
+                    if (recentContext.isNotBlank()) {
+                        append("【悬浮窗近期对话上下文】\n").append(recentContext).append("\n\n")
+                    }
                     if (healNote.isNotBlank() && step == 1) {
-                        append("【脚本自愈接管原因】").append(healNote).append("\n\n")
+                        append("【接管说明】").append(healNote).append("\n\n")
                     }
                     if (unchangedStreak >= 1) {
                         append("【界面未变化提示】上一操作后屏幕指纹未变化（连续 $unchangedStreak 次）。请勿重复同一无效控件，改用其他入口、坐标 tap_xy、swipe 翻屏或 back。\n\n")
@@ -999,6 +1107,22 @@ internal object PhoneAgentEngine {
             val (ok, outcome) = executeSingleStepPrimitive(svc, plan.toScriptStep(), dump)
             trace += "步骤$step: $canon -> $outcome"
             PhoneAgentBus.appendMessage("step", "⚡ $outcome")
+            if (ok && canon !in setOf("done", "none")) {
+                val highRiskStep = isHighRisk(plan, targetNode)
+                val portable = when (canon) {
+                    "click_node" -> when {
+                        !targetNode?.text.isNullOrBlank() -> PhoneScriptStep(action = "click_text", targetText = targetNode!!.text, needsConfirm = highRiskStep)
+                        !targetNode?.desc.isNullOrBlank() -> PhoneScriptStep(action = "click_text", targetText = targetNode!!.desc, needsConfirm = highRiskStep)
+                        !targetNode?.viewId.isNullOrBlank() -> PhoneScriptStep(action = "click_id", viewId = targetNode!!.viewId, needsConfirm = highRiskStep)
+                        targetNode != null && targetNode.normX in 0..1000 && targetNode.normY in 0..1000 ->
+                            PhoneScriptStep(action = "tap_xy", x = targetNode.normX, y = targetNode.normY, needsConfirm = highRiskStep)
+                        else -> plan.toScriptStep().copy(needsConfirm = highRiskStep)
+                    }
+                    "input_text" -> plan.toScriptStep().copy(nodeId = -1, needsConfirm = highRiskStep)
+                    else -> plan.toScriptStep().copy(needsConfirm = highRiskStep)
+                }
+                recordedSteps?.add(portable)
+            }
             if (step == maxSteps) {
                 val limitMsg = "已达到本轮最大步数（$maxSteps 步），如需继续请再告诉我。"
                 PhoneAgentBus.appendMessage("agent", limitMsg)

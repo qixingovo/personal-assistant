@@ -69,6 +69,7 @@ internal data class PhoneAgentPlannerResponse(
     val scriptName: String = "",
     val steps: List<PhoneScriptStep> = emptyList(),
     val singleAction: PhoneAgentActionPlan? = null,
+    val handoffToAi: Boolean = false,
 )
 
 internal object PhoneAgentSafety {
@@ -104,6 +105,8 @@ internal object PhoneAgentSafety {
 
     fun isSensitiveBlocked(text: String): Boolean = text.isNotBlank() && SENSITIVE_BLOCK_RE.containsMatchIn(text)
 
+    private val EXACT_SEND_RE = Regex("^(发送|确认发送|发送\\(\\d+\\))$")
+
     fun isStepHighRisk(step: PhoneScriptStep, targetNode: CapturedUiNode? = null): Boolean {
         if (step.needsConfirm) return true
         val norm = canonicalAction(step.action)
@@ -112,6 +115,11 @@ internal object PhoneAgentSafety {
             return step.thenSteps.any { isStepHighRisk(it, null) }
         }
         if (!isMutatingAction(norm)) return false
+        val targetLabel = targetNode?.text?.trim().orEmpty().ifBlank { targetNode?.desc?.trim().orEmpty() }
+        val stepLabel = step.targetText.trim().ifBlank { step.text.trim() }
+        if (canonIsClick(norm) && (EXACT_SEND_RE.matches(targetLabel) || EXACT_SEND_RE.matches(stepLabel))) {
+            return true
+        }
         val hay = listOf(
             targetNode?.displayLabel().orEmpty(),
             step.text,
@@ -121,6 +129,8 @@ internal object PhoneAgentSafety {
         ).filter { it.isNotBlank() }.joinToString(" ")
         return HIGH_RISK_RE.containsMatchIn(hay)
     }
+
+    private fun canonIsClick(canon: String): Boolean = canon in setOf("click_node", "click_text", "click_id")
 
     fun isAllowedUri(uri: String): Boolean {
         val trimmed = uri.trim()
@@ -301,6 +311,7 @@ internal object PhoneAgentScriptCodec {
             )
 
         val say = obj.str("say").trim()
+        val handoffToAi = obj.bool("handoff_to_ai") ?: obj.bool("handoffToAi") ?: false
         val rawSteps = obj["steps"] as? JsonArray
         if (rawSteps != null && rawSteps.isNotEmpty()) {
             val parsed = parseSteps(rawSteps.toString())
@@ -313,6 +324,7 @@ internal object PhoneAgentScriptCodec {
                     scriptName = scriptName,
                     steps = steps,
                     singleAction = null,
+                    handoffToAi = handoffToAi,
                 )
             }
         }

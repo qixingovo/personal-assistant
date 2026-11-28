@@ -294,5 +294,15 @@ class ExecutionPolicyTest : InstrumentationTestCase() {
         assertNotNull(phonePlan.phoneAction)
         assertEquals("查菜鸟快递", phonePlan.phoneAction!!.preset)
         assertEquals("script", phonePlan.phoneAction!!.mode)
+
+        // 0.19.1: Hybrid script handoff_to_ai + Douyin send/forward risk boundaries
+        val handoffPlanner = PhoneAgentScriptCodec.parsePlannerResponse(
+            """{"say":"先打开抖音进消息页，再动态识别火花好友","mode":"script","script_name":"抖音续火花","handoff_to_ai":true,"steps":[{"action":"open_app","text":"抖音"},{"action":"wait_for_text","target_text":"消息"},{"action":"click_text","target_text":"消息"}]}""",
+        )
+        assertTrue(handoffPlanner.handoffToAi)
+        assertEquals(3, handoffPlanner.steps.size)
+        assertTrue(PhoneAgentSafety.isStepHighRisk(PhoneScriptStep(action = "click_text", targetText = "发送")))
+        assertFalse(PhoneAgentSafety.isStepHighRisk(PhoneScriptStep(action = "click_text", targetText = "发消息或按住说话...")))
+        assertFalse(PhoneAgentSafety.isStepHighRisk(PhoneScriptStep(action = "click_text", targetText = "转发")))
     }
 }
