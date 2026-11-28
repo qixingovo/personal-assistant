@@ -115,15 +115,66 @@ internal data class StructuredScreenDump(
         return digest.digest(raw.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
     }
 
+    fun formatPromptLines(): List<String> {
+        val rowActionWords = setOf(
+            "分享", "捎句话", "已分享", "已发送", "发送", "去聊天",
+            "关注", "已关注", "回关", "删除", "移除", "选择", "添加", "领取", "打开", "进入",
+        )
+        val repeatedLabels = nodes
+            .map { it.text.trim() }
+            .filter { it.isNotBlank() && it.length <= 10 }
+            .groupingBy { it }
+            .eachCount()
+            .filterValues { it >= 2 }
+            .keys
+        return nodes.map { node ->
+            val base = node.toPromptLine()
+            val trimmed = node.text.trim()
+            if (trimmed in repeatedLabels && (node.normX >= 550 || trimmed in rowActionWords)) {
+                val siblings = nodes
+                    .filter { other ->
+                        other.id != node.id &&
+                            other.normY in 0..1000 &&
+                            node.normY in 0..1000 &&
+                            kotlin.math.abs(other.normY - node.normY) <= 32 &&
+                            other.normX in 0 until node.normX &&
+                            other.displayLabel().isNotBlank()
+                    }
+                    .sortedBy { it.normX }
+                    .map { sanitizeUtf16(it.displayLabel(), 32) }
+                    .distinct()
+                    .take(3)
+                if (siblings.isNotEmpty()) {
+                    "$base [同行: ${siblings.joinToString(" | ")}]"
+                } else {
+                    base
+                }
+            } else {
+                base
+            }
+        }
+    }
+
     fun toPromptText(): String {
         if (nodes.isEmpty()) return "当前应用：$appName ($packageName)\n（当前界面未检测到可读控件）"
-        val body = nodes.joinToString("\n") { it.toPromptLine() }
+        val rowActionWords = setOf(
+            "分享", "捎句话", "已分享", "已发送", "发送", "去聊天",
+            "关注", "已关注", "回关", "删除", "移除", "选择", "添加", "领取", "打开", "进入",
+        )
+        val repeatedLabels = nodes
+            .map { it.text.trim() }
+            .filter { it.isNotBlank() && it.length <= 10 }
+            .groupingBy { it }
+            .eachCount()
+            .filterValues { it >= 2 }
+            .keys
+        val body = formatPromptLines().joinToString("\n")
         val hasDupButtons = nodes.filter { it.clickable && it.text.isNotBlank() }
             .groupingBy { it.text }
             .eachCount()
-            .any { it.value >= 2 }
+            .any { it.value >= 2 } || repeatedLabels.any { it in rowActionWords }
         val dupHint = if (hasDupButtons) {
-            "\n（提示：多个同名按钮如「分享」请按 y 坐标与左侧好友同行配对，用精确 node_id 执行 click_node，切勿对已变成「捎句话/已分享」的行重复点击）"
+            "\n（提示：多个同名按钮如「分享」请务必核对末尾 [同行: ...] 中的好友名称与 y 坐标，用该行精确 node_id 执行 click_node，切勿跨行误点或重复点击「捎句话/已分享」行）"
         } else ""
         return "当前应用：$appName ($packageName)\n界面元素（共 ${nodes.size} 项，坐标为 0..1000 归一化位置）：\n$body$dupHint"
     }
@@ -518,7 +569,7 @@ internal object PhoneAgentEngine {
 【核心操控策略】
 1. 积极执行、绝不无故拒答：打开应用、点「消息」、识别列表、长按消息、点「转发」、选好友、向输入框填草稿均属安全前置动作，应立即执行，严禁因后续可能发送消息而拒绝任务或让用户自己手动点！
 2. 必须完整达成全部目标才准 done：在返回 action="done" 前，务必逐项对照【原定完整任务目标】（例如若还要求“长按刚发出的火花消息 → 选择转发 → 依此转发给其余有火花标识的好友”，给第1位发完绝不能提前 done，必须继续 long_press 刚才发出的🔥消息气泡并推进转发！）。
-3. 批量转发/分享状态识别（极其重要）：在抖音等转发面板中，某位好友右侧按钮只要从「分享」变成「捎句话 / 已分享 / 已发送 / 去聊天」，就代表该好友已经转发成功！绝对禁止再点「捎句话」或重复点同一行（点「捎句话」会直接关闭转发面板跳回聊天页！）。列表出现多个「分享」按钮时，严禁用模糊 click_text("分享")，必须对照好友姓名与右侧「分享」的 y 坐标（差值 <= 45）使用该行精确的 node_id 执行 click_node！刚发过🔥的第1位好友无需重复转发；逐个点完当前屏剩余带火花且右侧仍为「分享」的好友后，如需继续则 swipe(direction="down") 翻页。
+3. 批量转发/分享状态识别（极其重要）：在抖音等转发面板中，某位好友右侧按钮只要从「分享」变成「捎句话 / 已分享 / 已发送 / 去聊天」，就代表该好友已经转发成功！绝对禁止再点「捎句话」或重复点同一行（点「捎句话」会直接关闭转发面板跳回聊天页！）。列表出现多个「分享」按钮时，严禁用模糊 click_text("分享")，必须核对控件末尾 [同行: 好友名] 标注与 y 坐标（例如跳过像 猎奇(15) 这类群聊行），确认对应目标好友后再用该行精确 node_id 执行 click_node！刚发过🔥的第1位好友无需重复转发；逐个点完当前屏剩余带火花且右侧仍为「分享」的好友后，如需继续则 swipe(direction="down") 翻页；每次滑动已控距约 1/3 屏高且顶部会保留 2~3 行重叠防跳过，翻屏后请跳过已显示「捎句话/已分享」的行并从上往下继续。
 4. 仅高风险终末动作需确认：只有在真正点击「发送」「确认转账」「支付」「提交订单」「删除」等终末高风险按钮这一步才设 needs_confirm=true，引擎会自动弹出确认条。
 4. 直接输入文字/表情，勿空点输入框：要向聊天或搜索输入框（如 msg_et、「发消息或按住说话...」）发送消息或火花（如 🔥），必须直接用 action="input_text"（填入 node_id 与 text="🔥"），不要先单独 click_id 或 click_node 空点输入框！输入完成后，下一步点击界面上的发送图标/按钮（click_node / tap_xy，若无“发送”文字可点对应 node_id 图标并设 needs_confirm=true）。
 5. 严禁盲点混淆 ID 与避坑：绝不点击无明确文字或描述的陌生短 ID；若【避坑黑名单】列出了刚导致误入弹窗/活动面板并被退回的控件或坐标，严禁再次点击该控件！
@@ -1293,7 +1344,11 @@ internal object PhoneAgentEngine {
                     return ScriptRunOutcome(success = false, needsHeal = true, message = desc, collectedReads = reads, executedMutatingOrDone = executedCount)
                 }
                 executedCount++
-                delay(if (canon in setOf("open_app", "open_uri")) 900L else 380L)
+                delay(when {
+                    canon in setOf("open_app", "open_uri") -> 900L
+                    canon == "swipe" -> 650L
+                    else -> 380L
+                })
 
                 if (canon !in setOf("back", "home", "recents", "notifications")) {
                     val afterFp = svc.captureStructuredScreenReliably().fingerprint()
@@ -1403,7 +1458,7 @@ internal object PhoneAgentEngine {
                 PhoneAgentBus.appendDebug(
                     "STEP_PLAN",
                     "第$step/${maxSteps}步 ${dump.appName} (${dump.nodes.size}控件, streak=$unchangedStreak)",
-                    "avoid=$avoidTargets\n${dump.nodes.take(25).joinToString("\n") { it.toPromptLine() }}\nraw=$raw",
+                    "avoid=$avoidTargets\n${dump.formatPromptLines().take(25).joinToString("\n")}\nraw=$raw",
                 )
                 parsePlan(raw)
             }
@@ -1512,6 +1567,7 @@ internal object PhoneAgentEngine {
             } else {
                 val waitMs = when {
                     canon in setOf("open_app", "open_uri") -> 1050L
+                    canon == "swipe" -> 900L
                     canon == "wait" -> (plan.durationMs.takeIf { it > 0L } ?: 1200L).coerceIn(300L, 5000L)
                     !ok -> 500L
                     else -> 800L
@@ -1566,7 +1622,7 @@ internal object PhoneAgentEngine {
                     startY = step.y,
                     endX = step.endX,
                     endY = step.endY,
-                    durationMs = step.durationMs.takeIf { it > 0L } ?: 320L,
+                    durationMs = step.durationMs,
                 )
                 val dirLabel = when (dir) {
                     "up" -> "向上"
@@ -2388,6 +2444,50 @@ internal suspend fun PaAccessibilityService.dispatchLongPressGesture(
     if (!dispatched && cont.isActive) cont.resume(false)
 }
 
+internal data class SwipeGestureSpec(
+    val sx: Float,
+    val sy: Float,
+    val ex: Float,
+    val ey: Float,
+    val dragMs: Long,
+    val holdMs: Long,
+)
+
+internal fun computeSwipeGestureSpec(
+    widthPx: Float,
+    heightPx: Float,
+    direction: String,
+    startNormX: Int = -1,
+    startNormY: Int = -1,
+    endNormX: Int = -1,
+    endNormY: Int = -1,
+    durationMs: Long = 0L,
+): SwipeGestureSpec {
+    val w = widthPx.coerceAtLeast(16f)
+    val h = heightPx.coerceAtLeast(16f)
+    val hasCustom = startNormX in 0..1000 && startNormY in 0..1000 && endNormX in 0..1000 && endNormY in 0..1000
+    val (sx, sy, ex, ey) = when {
+        hasCustom -> listOf(
+            (w * (startNormX / 1000f)).coerceIn(4f, w - 4f),
+            (h * (startNormY / 1000f)).coerceIn(4f, h - 4f),
+            (w * (endNormX / 1000f)).coerceIn(4f, w - 4f),
+            (h * (endNormY / 1000f)).coerceIn(4f, h - 4f),
+        )
+        direction == "up" -> listOf(w * 0.5f, h * 0.42f, w * 0.5f, h * 0.76f)
+        direction == "left" -> listOf(w * 0.80f, h * 0.50f, w * 0.18f, h * 0.50f)
+        direction == "right" -> listOf(w * 0.20f, h * 0.50f, w * 0.82f, h * 0.50f)
+        else -> listOf(w * 0.5f, h * 0.76f, w * 0.5f, h * 0.42f) // down = 34% controlled drag with ~2-3 overlap rows
+    }
+    val isVertical = kotlin.math.abs(ey - sy) >= kotlin.math.abs(ex - sx)
+    val dragMs = if (isVertical) {
+        if (durationMs > 0L) durationMs.coerceIn(260L, 1200L) else 600L
+    } else {
+        if (durationMs > 0L) durationMs.coerceIn(180L, 1200L) else 320L
+    }
+    val holdMs = if (isVertical) 180L else 0L
+    return SwipeGestureSpec(sx = sx, sy = sy, ex = ex, ey = ey, dragMs = dragMs, holdMs = holdMs)
+}
+
 internal suspend fun PaAccessibilityService.dispatchSwipeGesture(down: Boolean): Boolean =
     dispatchCustomSwipeGesture(if (down) "down" else "up")
 
@@ -2397,35 +2497,70 @@ internal suspend fun PaAccessibilityService.dispatchCustomSwipeGesture(
     startNormY: Int = -1,
     endNormX: Int = -1,
     endNormY: Int = -1,
-    durationMs: Long = 320L,
+    durationMs: Long = 0L,
 ): Boolean = suspendCancellableCoroutine { cont ->
     val dm = resources.displayMetrics
-    val w = dm.widthPixels.toFloat()
-    val h = dm.heightPixels.toFloat()
-    val hasCustom = startNormX in 0..1000 && startNormY in 0..1000 && endNormX in 0..1000 && endNormY in 0..1000
-    val (sx, sy, ex, ey) = when {
-        hasCustom -> listOf(
-            (w * (startNormX / 1000f)).coerceIn(4f, w - 4f),
-            (h * (startNormY / 1000f)).coerceIn(4f, h - 4f),
-            (w * (endNormX / 1000f)).coerceIn(4f, w - 4f),
-            (h * (endNormY / 1000f)).coerceIn(4f, h - 4f),
+    val spec = computeSwipeGestureSpec(
+        widthPx = dm.widthPixels.toFloat(),
+        heightPx = dm.heightPixels.toFloat(),
+        direction = direction,
+        startNormX = startNormX,
+        startNormY = startNormY,
+        endNormX = endNormX,
+        endNormY = endNormY,
+        durationMs = durationMs,
+    )
+    val dragPath = Path().apply {
+        moveTo(spec.sx, spec.sy)
+        lineTo(spec.ex, spec.ey)
+    }
+    if (spec.holdMs <= 0L) {
+        val stroke = GestureDescription.StrokeDescription(dragPath, 0L, spec.dragMs)
+        val desc = GestureDescription.Builder().addStroke(stroke).build()
+        val dispatched = dispatchGesture(
+            desc,
+            object : AccessibilityService.GestureResultCallback() {
+                override fun onCompleted(gestureDescription: GestureDescription?) {
+                    if (cont.isActive) cont.resume(true)
+                }
+
+                override fun onCancelled(gestureDescription: GestureDescription?) {
+                    if (cont.isActive) cont.resume(false)
+                }
+            },
+            null,
         )
-        direction == "up" -> listOf(w * 0.5f, h * 0.30f, w * 0.5f, h * 0.74f)
-        direction == "left" -> listOf(w * 0.80f, h * 0.50f, w * 0.18f, h * 0.50f)
-        direction == "right" -> listOf(w * 0.20f, h * 0.50f, w * 0.82f, h * 0.50f)
-        else -> listOf(w * 0.5f, h * 0.72f, w * 0.5f, h * 0.28f) // down = finger drags bottom->top to scroll down
+        if (!dispatched && cont.isActive) cont.resume(false)
+        return@suspendCancellableCoroutine
     }
-    val path = Path().apply {
-        moveTo(sx, sy)
-        lineTo(ex, ey)
-    }
-    val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs.coerceIn(180L, 1200L))
-    val desc = GestureDescription.Builder().addStroke(stroke).build()
+
+    val dragStroke = GestureDescription.StrokeDescription(dragPath, 0L, spec.dragMs, true)
+    val phase1Desc = GestureDescription.Builder().addStroke(dragStroke).build()
     val dispatched = dispatchGesture(
-        desc,
+        phase1Desc,
         object : AccessibilityService.GestureResultCallback() {
             override fun onCompleted(gestureDescription: GestureDescription?) {
-                if (cont.isActive) cont.resume(true)
+                if (!cont.isActive) return
+                val holdPath = Path().apply {
+                    moveTo(spec.ex, spec.ey)
+                    lineTo(spec.ex, spec.ey)
+                }
+                val holdStroke = dragStroke.continueStroke(holdPath, 0L, spec.holdMs, false)
+                val phase2Desc = GestureDescription.Builder().addStroke(holdStroke).build()
+                val holdDispatched = dispatchGesture(
+                    phase2Desc,
+                    object : AccessibilityService.GestureResultCallback() {
+                        override fun onCompleted(gestureDescription: GestureDescription?) {
+                            if (cont.isActive) cont.resume(true)
+                        }
+
+                        override fun onCancelled(gestureDescription: GestureDescription?) {
+                            if (cont.isActive) cont.resume(false)
+                        }
+                    },
+                    null,
+                )
+                if (!holdDispatched && cont.isActive) cont.resume(false)
             }
 
             override fun onCancelled(gestureDescription: GestureDescription?) {

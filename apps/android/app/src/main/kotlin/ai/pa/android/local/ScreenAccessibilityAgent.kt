@@ -557,7 +557,7 @@ class PaAccessibilityService : AccessibilityService() {
         startY: Int = -1,
         endX: Int = -1,
         endY: Int = -1,
-        durationMs: Long = 320L,
+        durationMs: Long = 0L,
     ): Boolean {
         val w = overlay
         val runSwipe: suspend () -> Boolean = {

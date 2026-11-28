@@ -1,5 +1,6 @@
 package ai.pa.android.local
 
+import android.graphics.Rect
 import android.test.InstrumentationTestCase
 
 @Suppress("DEPRECATION")
@@ -400,5 +401,58 @@ class ExecutionPolicyTest : InstrumentationTestCase() {
         } finally {
             PhoneAgentBus.clearMessages()
         }
+    }
+
+    fun testSwipeGestureSpecZeroFlingAndOverlap() {
+        val downSpec = computeSwipeGestureSpec(1080f, 2400f, "down")
+        assertEquals(2400f * 0.76f, downSpec.sy, 0.5f)
+        assertEquals(2400f * 0.42f, downSpec.ey, 0.5f)
+        assertEquals(600L, downSpec.dragMs)
+        assertEquals(180L, downSpec.holdMs)
+
+        val upSpec = computeSwipeGestureSpec(1080f, 2400f, "up")
+        assertEquals(2400f * 0.42f, upSpec.sy, 0.5f)
+        assertEquals(2400f * 0.76f, upSpec.ey, 0.5f)
+        assertEquals(600L, upSpec.dragMs)
+        assertEquals(180L, upSpec.holdMs)
+
+        val leftSpec = computeSwipeGestureSpec(1080f, 2400f, "left")
+        assertEquals(320L, leftSpec.dragMs)
+        assertEquals(0L, leftSpec.holdMs)
+
+        val rightSpec = computeSwipeGestureSpec(1080f, 2400f, "right")
+        assertEquals(320L, rightSpec.dragMs)
+        assertEquals(0L, rightSpec.holdMs)
+
+        val customVertical = computeSwipeGestureSpec(1080f, 2400f, "down", 500, 800, 500, 500)
+        assertEquals(1080f * 0.5f, customVertical.sx, 0.5f)
+        assertEquals(2400f * 0.8f, customVertical.sy, 0.5f)
+        assertEquals(2400f * 0.5f, customVertical.ey, 0.5f)
+        assertEquals(600L, customVertical.dragMs)
+        assertEquals(180L, customVertical.holdMs)
+
+        val customHorizontal = computeSwipeGestureSpec(1080f, 2400f, "left", 800, 500, 200, 500)
+        assertEquals(320L, customHorizontal.dragMs)
+        assertEquals(0L, customHorizontal.holdMs)
+    }
+
+    fun testPromptTextAnnotatesSameRowRepeatedActions() {
+        val dump = StructuredScreenDump(
+            packageName = "com.ss.android.ugc.aweme",
+            appName = "抖音",
+            nodes = listOf(
+                CapturedUiNode(1, "输入框", "搜索", "", clickable = true, editable = true, bounds = Rect(0, 0, 10, 10), normX = 533, normY = 274),
+                CapturedUiNode(2, "文本", "猎奇", "", clickable = false, editable = false, bounds = Rect(0, 0, 10, 10), normX = 261, normY = 333),
+                CapturedUiNode(3, "文本", "(15)", "", clickable = false, editable = false, bounds = Rect(0, 0, 10, 10), normX = 344, normY = 333),
+                CapturedUiNode(4, "文本", "分享", "", clickable = false, editable = false, bounds = Rect(0, 0, 10, 10), normX = 855, normY = 333),
+                CapturedUiNode(5, "文本", "苦瓜不苦", "", clickable = false, editable = false, bounds = Rect(0, 0, 10, 10), normX = 303, normY = 415),
+                CapturedUiNode(6, "文本", "110", "", clickable = false, editable = false, bounds = Rect(0, 0, 10, 10), normX = 491, normY = 416),
+                CapturedUiNode(7, "文本", "分享", "", clickable = false, editable = false, bounds = Rect(0, 0, 10, 10), normX = 855, normY = 416),
+            ),
+        )
+        val prompt = dump.toPromptText()
+        assertTrue(prompt.contains("[4] 文本 \"分享\" (855,333) [同行: 猎奇 | (15)]"))
+        assertTrue(prompt.contains("[7] 文本 \"分享\" (855,416) [同行: 苦瓜不苦 | 110]"))
+        assertTrue(prompt.contains("切勿跨行误点"))
     }
 }
