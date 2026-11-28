@@ -2,6 +2,10 @@ package ai.pa.android.local
 
 import android.graphics.Rect
 import android.test.InstrumentationTestCase
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonObject
 
 @Suppress("DEPRECATION")
 class ExecutionPolicyTest : InstrumentationTestCase() {
@@ -545,5 +549,111 @@ class ExecutionPolicyTest : InstrumentationTestCase() {
         val found = PhoneAgentPresetStore(instrumentation.targetContext).findByNameOrId("抖音续火花")
         assertNotNull(found)
         assertEquals("builtin_douyin_spark", found!!.id)
+    }
+
+    fun testApiUsageStoreBalanceAndChatRouter() {
+        val store = ApiUsageStore(instrumentation.targetContext)
+        store.clearLocalUsage()
+        try {
+            val now = 1_795_866_000_000L
+            val chatRoot = buildJsonObject {
+                putJsonObject("usage") {
+                    put("prompt_tokens", 1200L)
+                    put("completion_tokens", 300L)
+                    put("total_tokens", 1500L)
+                    put("prompt_cache_hit_tokens", 900L)
+                    put("prompt_cache_miss_tokens", 300L)
+                }
+            }
+            val fallbackCacheRoot = buildJsonObject {
+                putJsonObject("usage") {
+                    put("prompt_tokens", 500L)
+                    put("completion_tokens", 100L)
+                    put("total_tokens", 600L)
+                    putJsonObject("prompt_tokens_details") {
+                        put("cached_tokens", 200L)
+                    }
+                }
+            }
+            store.recordUsage("chat", "deepseek-chat", chatRoot, 420L, success = true, httpStatus = 200, nowMs = now)
+            store.recordUsage("phone_agent", "deepseek-flash", fallbackCacheRoot, 180L, success = true, httpStatus = 200, nowMs = now + 1000L)
+            store.recordUsage("task", "deepseek-chat", null, 950L, success = false, httpStatus = 429, nowMs = now + 2000L)
+
+            val overview = store.loadOverview(nowMs = now + 3000L)
+            assertEquals(3, overview.today.calls)
+            assertEquals(1, overview.today.failedCalls)
+            assertEquals(2100L, overview.today.totalTokens)
+            assertEquals(1100L, overview.today.cacheHitTokens)
+            assertEquals(600L, overview.today.cacheMissTokens)
+            assertEquals(64, overview.today.cacheHitRatePercent)
+            assertEquals(3, overview.today.byScene.size)
+            assertEquals(2, overview.today.byModel.size)
+            assertEquals(3, overview.recentRecords.size)
+            assertEquals("task", overview.recentRecords.first().scene)
+
+            repeat(55) { i ->
+                store.recordUsage("chat", "deepseek-chat", chatRoot, 100L, success = true, httpStatus = 200, nowMs = now + 5000L + i)
+            }
+            assertEquals(50, store.loadOverview(nowMs = now + 10_000L).recentRecords.size)
+
+            assertTrue(DeepSeekBalanceClient.isOfficialDeepSeekEndpoint("https://api.deepseek.com/v1"))
+            assertFalse(DeepSeekBalanceClient.isOfficialDeepSeekEndpoint("https://relay.example.com/v1"))
+            assertTrue(DeepSeekBalanceClient.isOfficialDeepSeekEndpoint("http://127.0.0.1:9918/v1", allowLoopbackForTest = true))
+            assertEquals("https://api.deepseek.com/user/balance", DeepSeekBalanceClient.resolveBalanceUrl("https://api.deepseek.com/v1").toString())
+
+            val parsed1 = DeepSeekBalanceClient.parseBalancePayload(
+                buildJsonObject {
+                    put("is_available", true)
+                    put("balance_infos", buildJsonArray {
+                        add(buildJsonObject {
+                            put("currency", "CNY")
+                            put("total_balance", "18.50")
+                            put("granted_balance", "2.00")
+                            put("topped_up_balance", "16.50")
+                        })
+                    })
+                },
+                endpointHost = "api.deepseek.com",
+                fetchedAtMs = now,
+            )
+            val saved1 = store.saveBalanceSnapshot(parsed1)
+            assertFalse(isLowBalance(saved1))
+
+            val parsed2 = DeepSeekBalanceClient.parseBalancePayload(
+                buildJsonObject {
+                    put("is_available", true)
+                    put("balance_infos", buildJsonArray {
+                        add(buildJsonObject {
+                            put("currency", "CNY")
+                            put("total_balance", "4.20")
+                            put("granted_balance", "0.00")
+                            put("topped_up_balance", "4.20")
+                        })
+                    })
+                },
+                endpointHost = "api.deepseek.com",
+                fetchedAtMs = now + 1000L,
+            )
+            val saved2 = store.saveBalanceSnapshot(parsed2)
+            assertTrue(isLowBalance(saved2))
+            assertEquals("18.50", saved2.balances.first().previousTotalBalance)
+
+            store.clearLocalUsage()
+            val afterClear = store.loadOverview(nowMs = now + 2000L)
+            assertEquals(0, afterClear.allTime.calls)
+            assertEquals(0, afterClear.recentRecords.size)
+            assertNotNull(afterClear.cachedBalance)
+            assertEquals("4.20", afterClear.cachedBalance!!.balances.first().totalBalance)
+
+            assertTrue(ApiUsageChatRouter.isApiUsageQuery("查一下 DeepSeek 余额"))
+            assertTrue(ApiUsageChatRouter.isApiUsageQuery("今天 API 用了多少"))
+            assertTrue(ApiUsageChatRouter.isApiUsageQuery("查看 API 使用情况"))
+            assertTrue(ApiUsageChatRouter.isApiUsageQuery("token统计"))
+            assertFalse(ApiUsageChatRouter.isApiUsageQuery("帮我开发一个查看API用量的功能"))
+            assertFalse(ApiUsageChatRouter.isApiUsageQuery("明天提醒我充值"))
+            assertFalse(ApiUsageChatRouter.isApiUsageQuery("打开抖音续火花"))
+        } finally {
+            store.clearLocalUsage()
+        }
     }
 }

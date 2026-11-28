@@ -184,6 +184,7 @@ class ReminderAlarmReceiver : BroadcastReceiver() {
                     CloudModel.Message("user", "定时任务「$title」（触发时间：$stamp）：\n$prompt"),
                 ),
                 taskOutput = true,
+                scene = "briefing",
             )
             val taskId = store.createTask("定时：$title（$stamp）", prompt, "general", domain, status = "completed", source = "schedule:$scheduleId")
             store.updateTask(taskId, "completed", result = result, error = "")
@@ -257,6 +258,7 @@ class ReminderAlarmReceiver : BroadcastReceiver() {
                     CloudModel.Message("user", prompt),
                 ),
                 taskOutput = true,
+                scene = "briefing",
             )
             val taskId = store.createTask("$periodLabel（$stamp）", prompt, "general", "life", status = "completed", source = "briefing:$period")
             store.updateTask(taskId, "completed", result = result, error = "")

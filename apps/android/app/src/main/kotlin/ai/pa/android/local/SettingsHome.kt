@@ -39,9 +39,12 @@ internal fun SettingsHome(
     openMcp: () -> Unit = {},
     openHealthHub: () -> Unit = {},
     openAccessibility: () -> Unit = {},
+    openApiUsage: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val version = runCatching { context.packageManager.getPackageInfo(context.packageName, 0).versionName }.getOrNull().orEmpty()
+    val apiUsageVersion by ApiUsageBus.version.collectAsState()
+    val apiUsageSubtitle = remember(apiUsageVersion) { ApiUsageStore(context).compactSettingsSubtitle() }
     val summary = m.reminderSummary
     val sys = summary.systemStatus
     val cfg = summary.config
@@ -84,6 +87,12 @@ internal fun SettingsHome(
                 title = "模型与电脑连接",
                 subtitle = m.modelName.ifBlank { "尚未配置 API Key" },
                 onClick = model,
+            )
+            HorizontalDivider(color = TodayPalette.BorderSoft)
+            SettingsActionRow(
+                title = "API 用量与余额",
+                subtitle = apiUsageSubtitle,
+                onClick = openApiUsage,
             )
             HorizontalDivider(color = TodayPalette.BorderSoft)
             SettingsActionRow(

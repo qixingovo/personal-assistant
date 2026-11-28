@@ -127,20 +127,40 @@ class CloudModel internal constructor(private val settings: ModelSettings, priva
         jsonObject: Boolean = false,
         taskOutput: Boolean = false,
         extendedTaskBudget: Boolean = false,
+        scene: String = "chat",
     ): String {
+        val startNs = System.nanoTime()
         val budget = cloudOutputBudget(config, jsonObject, taskOutput, extendedTaskBudget)
-        val root = exchange(config, messages, jsonObject, taskOutput, extendedTaskBudget)
+        val root = try {
+            exchange(config, messages, jsonObject, taskOutput, extendedTaskBudget)
+        } catch (e: CloudException) {
+            val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
+            val code = Regex("HTTP\\s+(\\d{3})").find(e.message.orEmpty())?.groupValues?.get(1)?.toIntOrNull() ?: 0
+            runCatching { ApiUsageStore(settings.appContext).recordUsage(scene, config.model, null, elapsedMs, success = false, httpStatus = code) }
+            throw e
+        }
+        val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
         val first = (root["choices"] as? JsonArray)?.firstOrNull() as? JsonObject
         val finish = (first?.get("finish_reason") as? JsonPrimitive)?.contentOrNull
-        if (finish == "length") throw CloudException(if(taskOutput && !jsonObject) {
-            "模型输出被长度上限截断（本次请求上限 $budget tokens，服务商实际限制可能更低）。本次正文未保存为结果；可在原任务里指定先写哪一部分，再手动重试。"
-        } else "模型输出被长度上限截断，本轮操作未执行；请缩短要求后显式重试")
-        if (finish == "content_filter") throw CloudException("模型服务中止了输出（content_filter），本轮操作未执行；请检查服务端状态")
-        if (finish in setOf("aborted", "insufficient_system_resource", "tool_calls"))
+        if (finish == "length") {
+            runCatching { ApiUsageStore(settings.appContext).recordUsage(scene, config.model, root, elapsedMs, success = false, httpStatus = 200) }
+            throw CloudException(if(taskOutput && !jsonObject) {
+                "模型输出被长度上限截断（本次请求上限 $budget tokens，服务商实际限制可能更低）。本次正文未保存为结果；可在原任务里指定先写哪一部分，再手动重试。"
+            } else "模型输出被长度上限截断，本轮操作未执行；请缩短要求后显式重试")
+        }
+        if (finish == "content_filter") {
+            runCatching { ApiUsageStore(settings.appContext).recordUsage(scene, config.model, root, elapsedMs, success = false, httpStatus = 200) }
+            throw CloudException("模型服务中止了输出（content_filter），本轮操作未执行；请检查服务端状态")
+        }
+        if (finish in setOf("aborted", "insufficient_system_resource", "tool_calls")) {
+            runCatching { ApiUsageStore(settings.appContext).recordUsage(scene, config.model, root, elapsedMs, success = false, httpStatus = 200) }
             throw CloudException("模型服务未完成最终输出（$finish），本轮操作未执行；请显式重试")
+        }
         val message = first?.get("message") as? JsonObject
         val content = (message?.get("content") as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
-            ?: throw CloudException(when {
+        if (content == null) {
+            runCatching { ApiUsageStore(settings.appContext).recordUsage(scene, config.model, root, elapsedMs, success = false, httpStatus = 200) }
+            throw CloudException(when {
                 !(message?.get("reasoning_content") as? JsonPrimitive)?.contentOrNull.isNullOrBlank() ->
                     "模型仅返回思考内容，最终答案为空；本轮操作未执行"
                 jsonObject -> "模型返回空白 JSON 正文，未生成可用答案；本轮操作未执行，未自动重发"
@@ -148,6 +168,8 @@ class CloudModel internal constructor(private val settings: ModelSettings, priva
             } + "\n当前请求统计：\n" +
                 "message_count=${messages.size}, system_chars=${messages.filter { it.role == "system" }.sumOf { it.content.length }}, assistant_turns=${messages.count { it.role == "assistant" }}\n" +
                 cloudDiagnosticSummary(root, jsonObject, 0).substringAfter("\n"))
+        }
+        runCatching { ApiUsageStore(settings.appContext).recordUsage(scene, config.model, root, elapsedMs, success = true, httpStatus = 200) }
         return content
     }
 

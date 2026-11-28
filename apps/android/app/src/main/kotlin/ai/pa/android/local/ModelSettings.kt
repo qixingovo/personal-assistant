@@ -46,6 +46,7 @@ data class ModelSettingsView(
 
 class ModelSettings(context: Context) {
     private val app = context.applicationContext
+    internal val appContext: Context get() = app
     private val prefs = app.getSharedPreferences("local_model", Context.MODE_PRIVATE)
     private val lock = Any()
     private val debug = app.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0

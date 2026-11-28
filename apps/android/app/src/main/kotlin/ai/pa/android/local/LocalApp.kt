@@ -94,6 +94,7 @@ internal fun LocalApp(
     var healthHub by rememberSaveable { mutableStateOf(false) }
     var agentProfileHub by rememberSaveable { mutableStateOf(false) }
     var accessibilityHub by rememberSaveable { mutableStateOf(false) }
+    var apiUsageHub by rememberSaveable { mutableStateOf(false) }
     var todayMenu by remember { mutableStateOf(false) }
     var widgetManager by rememberSaveable { mutableStateOf(false) }
     var routineTemplates by rememberSaveable { mutableStateOf(false) }
@@ -106,7 +107,7 @@ internal fun LocalApp(
     var briefingVersion by remember { mutableIntStateOf(0) }
     var taskMenu by remember { mutableStateOf(false) }
     var workTab by rememberSaveable { mutableIntStateOf(0) }
-    val anySubScreen = connectorsHub || skillsHub || mcpHub || healthHub || agentProfileHub || accessibilityHub
+    val anySubScreen = connectorsHub || skillsHub || mcpHub || healthHub || agentProfileHub || accessibilityHub || apiUsageHub
     fun clearSubScreens() {
         settingsHome = false
         connectorsHub = false
@@ -115,6 +116,7 @@ internal fun LocalApp(
         healthHub = false
         agentProfileHub = false
         accessibilityHub = false
+        apiUsageHub = false
     }
     LaunchedEffect(navTarget) {
         if (navTarget != null) {
@@ -485,6 +487,9 @@ internal fun LocalApp(
                         m.send()
                     },
                     onBack = { accessibilityHub = false },
+                ) else if(apiUsageHub) ApiUsageScreen(
+                    onOpenModelSettings = { apiUsageHub = false; settings = true },
+                    onBack = { apiUsageHub = false },
                 ) else if(settingsHome) SettingsHome(
                     m = m,
                     back = { settingsHome = false },
@@ -498,6 +503,7 @@ internal fun LocalApp(
                     openMcp = { mcpHub = true },
                     openHealthHub = { m.refreshConnectors(); healthHub = true },
                     openAccessibility = { accessibilityHub = true },
+                    openApiUsage = { apiUsageHub = true },
                 ) else when(m.tab) {
                     4 -> DiaryPage(m.store) { m.error = it }
                     0 -> Chat(m, { settings = true }, { m.selectedTask = null; workTab = 1; m.tab = 2 }, chatItems, chatList, chatPositioned || chatItems.isEmpty(),
@@ -665,7 +671,7 @@ internal fun LocalApp(
                 onDismissDraft = { m.dismissPersonalDraft(draft.id); reviewingPersonalDraft = null },
                 onClose = { reviewingPersonalDraft = null })
         }
-        if(settings) Settings(m) { settings = false }
+        if(settings) Settings(m, onOpenApiUsage = { settings = false; apiUsageHub = true }) { settings = false }
         if(newItem.isNotBlank()) NewItem(m, newItem) { newItem = "" }
         activeCard?.let { card ->
             val currentCard = m.interactiveCards.firstOrNull { it.id == card.id } ?: card
@@ -2989,7 +2995,10 @@ private fun NewItem(m: LocalViewModel, kind: String, dismiss: () -> Unit) {
 }
 
 @Composable
-private fun Settings(m: LocalViewModel, dismiss: () -> Unit) {
+private fun Settings(m: LocalViewModel, onOpenApiUsage: () -> Unit = {}, dismiss: () -> Unit) {
+    val dlgContext = LocalContext.current
+    val apiUsageVersion by ApiUsageBus.version.collectAsState()
+    val apiUsageSummary = remember(apiUsageVersion) { ApiUsageStore(dlgContext).compactSettingsSubtitle() }
     var endpoint by rememberSaveable { mutableStateOf(m.modelEndpoint.ifBlank { "https://api.deepseek.com/v1" }) }
     var name by rememberSaveable { mutableStateOf(m.modelName.ifBlank { "deepseek-chat" }) }
     var visionName by rememberSaveable { mutableStateOf(m.visionModelName) }
@@ -3010,6 +3019,26 @@ private fun Settings(m: LocalViewModel, dismiss: () -> Unit) {
             Text("Key 使用 Android KeyStore 加密。对话时会把最近对话与相关资料摘要发送到这里配置的服务；明确要求记住的原文事实自动追加，推测先确认。", style = MaterialTheme.typography.bodySmall)
             Text("后台执行受 Android 进程生命周期影响；中断后需确认重试，不盲目重发。编程电脑端仍为可选待接入。", style = MaterialTheme.typography.bodySmall)
             if(endpoint.startsWith("http://")) Text("高级测试模式：HTTP 仅限调试版的本机或私有网络合成测试。", color = MaterialTheme.colorScheme.error)
+            Surface(
+                color = TodayPalette.CardSoft,
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(1.dp, TodayPalette.BorderSoft),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text("API 用量与余额", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold, color = TodayPalette.Ink)
+                        Text(apiUsageSummary, style = MaterialTheme.typography.labelSmall, color = TodayPalette.Muted)
+                    }
+                    TextButton(onClick = { key = ""; onOpenApiUsage() }, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)) {
+                        Text("查看详情 ›")
+                    }
+                }
+            }
             HorizontalDivider()
             Text("模型连通诊断", fontWeight = FontWeight.SemiBold)
             Text("测试使用已保存配置，仅发送固定测试问题，不带聊天、记忆或资料。每次手动点击只发起1次请求，可能产生费用；无自动测试或重发。编辑字段后，请先保存设置，再打开此处测试。", style = MaterialTheme.typography.bodySmall)

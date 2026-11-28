@@ -1273,6 +1273,7 @@ internal object PhoneAgentEngine {
                         CloudModel.Message("user", safeUser, listOf(CloudModel.Image(screenshotDataUrl))),
                     ),
                     jsonObject = false,
+                    scene = "phone_agent",
                 )
             }
             if (visionResult.isSuccess) return visionResult.getOrThrow()
@@ -1288,6 +1289,7 @@ internal object PhoneAgentEngine {
                     CloudModel.Message("user", safeUser),
                 ),
                 jsonObject = true,
+                scene = "phone_agent",
             )
         } catch (e: CloudModel.CloudException) {
             val msg = e.message.orEmpty()
@@ -1300,6 +1302,7 @@ internal object PhoneAgentEngine {
                         CloudModel.Message("user", safeUser),
                     ),
                     jsonObject = false,
+                    scene = "phone_agent",
                 )
             } else {
                 throw e
