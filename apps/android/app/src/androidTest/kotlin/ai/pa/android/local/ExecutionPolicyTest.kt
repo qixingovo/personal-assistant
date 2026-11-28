@@ -451,8 +451,76 @@ class ExecutionPolicyTest : InstrumentationTestCase() {
             ),
         )
         val prompt = dump.toPromptText()
-        assertTrue(prompt.contains("[4] 文本 \"分享\" (855,333) [同行: 猎奇 | (15)]"))
-        assertTrue(prompt.contains("[7] 文本 \"分享\" (855,416) [同行: 苦瓜不苦 | 110]"))
+        assertTrue(prompt.contains("[4] 文本 \"分享\" (855,333) [同行: 猎奇 | (15) | 无火花标识]"))
+        assertTrue(prompt.contains("[7] 文本 \"分享\" (855,416) [同行: 苦瓜不苦 | 火花天数=110]"))
         assertTrue(prompt.contains("切勿跨行误点"))
+    }
+
+    fun testSparkGuardAndMidFlightCorrections() {
+        assertTrue(isMidFlightCorrection("怎么不往下滑？下面万一有人呢？"))
+        assertTrue(isMidFlightCorrection("下面有人没续火花怎么办？"))
+        assertTrue(isMidFlightCorrection("没有火花标识的就不用续"))
+        assertTrue(isMidFlightCorrection("没有火花表示不用续啊，你怎么还点？"))
+        assertFalse(isMidFlightCorrection("打开抖音给张三发火花"))
+
+        val groupNameNode = CapturedUiNode(2, "文本", "猎奇", "", false, false, Rect(0, 0, 10, 10), normX = 261, normY = 333)
+        val groupCountNode = CapturedUiNode(3, "文本", "(15)", "", false, false, Rect(0, 0, 10, 10), normX = 344, normY = 333)
+        val groupShareNode = CapturedUiNode(4, "文本", "分享", "", false, false, Rect(0, 0, 10, 10), normX = 855, normY = 333)
+
+        val friendNameNode = CapturedUiNode(5, "文本", "苦瓜不苦", "", false, false, Rect(0, 0, 10, 10), normX = 303, normY = 415)
+        val sparkDaysNode = CapturedUiNode(6, "文本", "110", "", false, false, Rect(0, 0, 10, 10), normX = 491, normY = 416)
+        val friendShareNode = CapturedUiNode(7, "文本", "分享", "", false, false, Rect(0, 0, 10, 10), normX = 855, normY = 416)
+
+        val plainFriendNode = CapturedUiNode(8, "文本", "久孤", "", false, false, Rect(0, 0, 10, 10), normX = 261, normY = 500)
+        val plainFriendShareNode = CapturedUiNode(9, "文本", "分享", "", false, false, Rect(0, 0, 10, 10), normX = 855, normY = 500)
+
+        val digitNameNode = CapturedUiNode(10, "文本", "12345", "", false, false, Rect(0, 0, 10, 10), normX = 280, normY = 580)
+        val digitNameShareNode = CapturedUiNode(11, "文本", "分享", "", false, false, Rect(0, 0, 10, 10), normX = 855, normY = 580)
+
+        val dump = StructuredScreenDump(
+            packageName = "com.ss.android.ugc.aweme",
+            appName = "抖音",
+            nodes = listOf(
+                CapturedUiNode(1, "输入框", "搜索", "", true, true, Rect(0, 0, 10, 10), normX = 533, normY = 274),
+                groupNameNode, groupCountNode, groupShareNode,
+                friendNameNode, sparkDaysNode, friendShareNode,
+                plainFriendNode, plainFriendShareNode,
+                digitNameNode, digitNameShareNode,
+            ),
+        )
+        val goal = "转发给所有带火花标识的好友，没有火花标识的就不用续"
+        assertTrue(shouldBlockNonSparkShareClick(goal, "click_node", groupShareNode, dump))
+        assertTrue(shouldBlockNonSparkShareClick(goal, "click_node", plainFriendShareNode, dump))
+        assertFalse(shouldBlockNonSparkShareClick(goal, "click_node", friendShareNode, dump))
+        assertFalse(rowHasSparkIndicator(listOf(digitNameNode)))
+        assertTrue(shouldBlockNonSparkShareClick(goal, "click_node", digitNameShareNode, dump))
+
+        val dialogCancelNode = CapturedUiNode(1, "按钮", "取消", "", true, false, Rect(0, 0, 10, 10), normX = 320, normY = 535)
+        val dialogConfirmNode = CapturedUiNode(2, "按钮", "分享", "", true, false, Rect(0, 0, 10, 10), normX = 678, normY = 535)
+        val confirmDump = StructuredScreenDump(
+            packageName = "com.ss.android.ugc.aweme",
+            appName = "抖音",
+            nodes = listOf(dialogCancelNode, dialogConfirmNode),
+        )
+        assertFalse(shouldBlockNonSparkShareClick(goal, "click_node", dialogConfirmNode, confirmDump))
+
+        val pendingGuidance = buildSparkShareGuidance(goal, dump, swipeDownCount = 0, consecutiveNoNewSparkSwipes = 0, unchangedStreak = 0)
+        assertTrue(pendingGuidance.contains("#7 苦瓜不苦"))
+
+        val noPendingDump = StructuredScreenDump(
+            packageName = "com.ss.android.ugc.aweme",
+            appName = "抖音",
+            nodes = listOf(
+                friendNameNode, sparkDaysNode,
+                CapturedUiNode(7, "文本", "捎句话", "", false, false, Rect(0, 0, 10, 10), normX = 855, normY = 416),
+                plainFriendNode, plainFriendShareNode,
+            ),
+        )
+        val mustScrollGuidance = buildSparkShareGuidance(goal, noPendingDump, swipeDownCount = 0, consecutiveNoNewSparkSwipes = 0, unchangedStreak = 0)
+        assertTrue(mustScrollGuidance.contains("swipe(direction=\"down\")"))
+        assertTrue(mustScrollGuidance.contains("严禁直接返回 done"))
+
+        val finishGuidance = buildSparkShareGuidance(goal, noPendingDump, swipeDownCount = 2, consecutiveNoNewSparkSwipes = 2, unchangedStreak = 0)
+        assertTrue(finishGuidance.contains("action=\"done\""))
     }
 }

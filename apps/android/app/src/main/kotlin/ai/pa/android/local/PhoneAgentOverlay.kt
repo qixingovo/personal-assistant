@@ -91,11 +91,118 @@ internal data class CapturedUiNode(
     }
 }
 
+private val SPARK_DAY_NUMBER_RE = Regex("^\\d{1,5}$")
+private val SPARK_ONLY_GOAL_RE = Regex("(?:有火花|带火花|火花标识|续火花|没有火花.{0,8}(?:不用|不续|不要|跳过)|无火花.{0,8}(?:不用|不续|不要|跳过))")
+private val ALL_FRIENDS_OVERRIDE_RE = Regex("所有好友|全部好友|每个人|不管有没有火花|没火花也发|全部转发")
+private val SHARE_ROW_ACTION_WORDS = setOf("分享", "捎句话", "已分享", "已发送", "去聊天")
+
+internal fun rowHasSparkIndicator(siblings: List<CapturedUiNode>): Boolean {
+    if (siblings.any { it.displayLabel().contains("🔥") || it.displayLabel().contains("火花") }) {
+        return true
+    }
+    return siblings.drop(1).any { SPARK_DAY_NUMBER_RE.matches(it.text.trim()) }
+}
+
+internal fun isSparkOnlyGoal(goal: String): Boolean =
+    SPARK_ONLY_GOAL_RE.containsMatchIn(goal) && !ALL_FRIENDS_OVERRIDE_RE.containsMatchIn(goal)
+
+internal data class SparkShareListAnalysis(
+    val isShareList: Boolean,
+    val pendingSparkItems: List<String>,
+    val alreadySharedCount: Int,
+    val nonSparkShareCount: Int,
+    val sparkRowsOnScreen: Int,
+)
+
+internal fun analyzeSparkShareList(dump: StructuredScreenDump): SparkShareListAnalysis {
+    val shareListRows = dump.nodes.filter { it.text.trim() in SHARE_ROW_ACTION_WORDS }
+    if (shareListRows.size < 2) {
+        return SparkShareListAnalysis(false, emptyList(), 0, 0, 0)
+    }
+    val pendingSparkItems = mutableListOf<String>()
+    var alreadySharedCount = 0
+    var nonSparkShareCount = 0
+    var sparkRowsOnScreen = 0
+    for (rowNode in shareListRows) {
+        val siblings = dump.sameRowLeftSiblings(rowNode)
+        if (siblings.isEmpty() || siblings.any { it.text.trim() == "取消" }) continue
+        val hasSpark = rowHasSparkIndicator(siblings)
+        val isPending = rowNode.text.trim() == "分享"
+        if (hasSpark) sparkRowsOnScreen++
+        when {
+            isPending && hasSpark -> {
+                val friendName = sanitizeUtf16(siblings.first().displayLabel(), 16)
+                pendingSparkItems += "#${rowNode.id} $friendName"
+            }
+            isPending && !hasSpark -> nonSparkShareCount++
+            else -> alreadySharedCount++
+        }
+    }
+    return SparkShareListAnalysis(
+        isShareList = true,
+        pendingSparkItems = pendingSparkItems,
+        alreadySharedCount = alreadySharedCount,
+        nonSparkShareCount = nonSparkShareCount,
+        sparkRowsOnScreen = sparkRowsOnScreen,
+    )
+}
+
+internal fun shouldBlockNonSparkShareClick(
+    goal: String,
+    action: String,
+    targetNode: CapturedUiNode?,
+    dump: StructuredScreenDump,
+): Boolean {
+    if (PhoneAgentSafety.canonicalAction(action) != "click_node" || targetNode == null) return false
+    if (targetNode.text.trim() != "分享") return false
+    if (!isSparkOnlyGoal(goal)) return false
+    val shareListCount = dump.nodes.count { it.text.trim() in SHARE_ROW_ACTION_WORDS }
+    if (shareListCount < 2) return false
+    val siblings = dump.sameRowLeftSiblings(targetNode)
+    if (siblings.isEmpty() || siblings.any { it.text.trim() == "取消" }) return false
+    return !rowHasSparkIndicator(siblings)
+}
+
+internal fun buildSparkShareGuidance(
+    goal: String,
+    dump: StructuredScreenDump,
+    swipeDownCount: Int,
+    consecutiveNoNewSparkSwipes: Int,
+    unchangedStreak: Int,
+): String {
+    if (!isSparkOnlyGoal(goal)) return ""
+    val a = analyzeSparkShareList(dump)
+    if (!a.isShareList) return ""
+    return when {
+        a.pendingSparkItems.isNotEmpty() ->
+            "【转发列表自动核验】当前屏有 ${a.pendingSparkItems.size} 位带火花标识且待转发好友：${a.pendingSparkItems.joinToString("、")}。请优先按顺序点击其中首位精确 node_id；严禁点击标注「无火花标识」的行（共 ${a.nonSparkShareCount} 行）！"
+        swipeDownCount == 0 ->
+            "【转发列表自动核验】当前屏带火花好友均已转发完成，但尚未向下翻页核查！好友列表下方常有更多带火花好友（中间会夹杂普通好友或群聊），必须先执行 swipe(direction=\"down\") 查看下方，严禁直接返回 done！"
+        unchangedStreak >= 1 || consecutiveNoNewSparkSwipes >= 2 ->
+            "【转发列表自动核验】已向下翻页核查，连续多屏未发现新的带火花标识待转发好友（或已到达底部），其余均为无火花标识好友无需转发，请立即返回 action=\"done\" 汇报全部带火花好友均已续完！"
+        else ->
+            "【转发列表自动核验】当前屏已无待转发的带火花好友（剩余 ${a.nonSparkShareCount} 行均无火花标识，严禁点击）。请再执行一次 swipe(direction=\"down\") 确认下方是否还有带火花好友；若下一屏仍无带火花好友即可直接 done。"
+    }
+}
+
 internal data class StructuredScreenDump(
     val packageName: String,
     val appName: String,
     val nodes: List<CapturedUiNode>,
 ) {
+    fun sameRowLeftSiblings(node: CapturedUiNode): List<CapturedUiNode> {
+        if (node.normY !in 0..1000 || node.normX !in 1..1000) return emptyList()
+        return nodes
+            .filter { other ->
+                other.id != node.id &&
+                    other.normY in 0..1000 &&
+                    kotlin.math.abs(other.normY - node.normY) <= 32 &&
+                    other.normX in 0 until node.normX &&
+                    other.displayLabel().isNotBlank()
+            }
+            .sortedBy { it.normX }
+    }
+
     fun fingerprint(): String {
         val digest = MessageDigest.getInstance("SHA-256")
         val raw = buildString {
@@ -130,27 +237,30 @@ internal data class StructuredScreenDump(
         return nodes.map { node ->
             val base = node.toPromptLine()
             val trimmed = node.text.trim()
-            if (trimmed in repeatedLabels && (node.normX >= 550 || trimmed in rowActionWords)) {
-                val siblings = nodes
-                    .filter { other ->
-                        other.id != node.id &&
-                            other.normY in 0..1000 &&
-                            node.normY in 0..1000 &&
-                            kotlin.math.abs(other.normY - node.normY) <= 32 &&
-                            other.normX in 0 until node.normX &&
-                            other.displayLabel().isNotBlank()
+            val siblings = sameRowLeftSiblings(node)
+            when {
+                trimmed in SHARE_ROW_ACTION_WORDS && siblings.isNotEmpty() -> {
+                    val labels = siblings.mapIndexed { idx, other ->
+                        val rawText = other.text.trim()
+                        if (idx > 0 && SPARK_DAY_NUMBER_RE.matches(rawText)) {
+                            "火花天数=$rawText"
+                        } else {
+                            sanitizeUtf16(other.displayLabel(), 32)
+                        }
+                    }.distinct().take(3).toMutableList()
+                    if (!rowHasSparkIndicator(siblings) && siblings.none { it.text.trim() == "取消" }) {
+                        labels += "无火花标识"
                     }
-                    .sortedBy { it.normX }
-                    .map { sanitizeUtf16(it.displayLabel(), 32) }
-                    .distinct()
-                    .take(3)
-                if (siblings.isNotEmpty()) {
-                    "$base [同行: ${siblings.joinToString(" | ")}]"
-                } else {
-                    base
+                    "$base [同行: ${labels.joinToString(" | ")}]"
                 }
-            } else {
-                base
+                trimmed in repeatedLabels && (node.normX >= 550 || trimmed in rowActionWords) && siblings.isNotEmpty() -> {
+                    val labels = siblings
+                        .map { sanitizeUtf16(it.displayLabel(), 32) }
+                        .distinct()
+                        .take(3)
+                    "$base [同行: ${labels.joinToString(" | ")}]"
+                }
+                else -> base
             }
         }
     }
@@ -508,7 +618,10 @@ internal object PhoneAgentBus {
 }
 
 private val CONTINUATION_CMD_RE = Regex("^(继续|接着|下一步|下一个|继续执行|继续转发|继续吧|再试|重试|再试一次|好的|好)[。！!~～]*$")
-private val MID_FLIGHT_CORRECTION_RE = Regex("^(?:你)?(?:不要|别|不能|错了|点错了|全乱了|乱了|跳过|换个|别再|停止重复)")
+private val MID_FLIGHT_CORRECTION_RE = Regex(
+    "(?:不要|别再|别点|别续|不能|不用|无需|不该|错了|点错了|全乱了|乱了|跳过|换个|停止|停下|怎么不|为什么不|为啥不|你怎么还|怎么还|万一有人|下面还有|下面有人|往下滑|继续滑|向上滑|往上滑|没有火花|无火花|只给|只要|只续|只转|漏了|划过头|滑过头)"
+)
+private val NEW_TASK_INTENT_RE = Regex("^(?:打开|启动|帮我打开|进入|去|按以下流程|设计脚本|写个脚本|新建脚本|帮我查|搜索|查一下|总结)")
 private val SHARE_TASK_GOAL_RE = Regex("转发|分享|续火花|火花")
 private val EXPLICIT_NOTE_INTENT_RE = Regex("(?:点击|发个|填|用)捎句话|带句话|留言")
 private val ALREADY_SHARED_LABEL_RE = Regex("^(捎句话|已分享|已发送|去聊天|已转发)$")
@@ -520,7 +633,9 @@ internal fun isContinuationCommand(text: String): Boolean {
 
 internal fun isMidFlightCorrection(text: String): Boolean {
     val clean = text.trim()
-    return clean.isNotEmpty() && clean.length <= 80 && MID_FLIGHT_CORRECTION_RE.containsMatchIn(clean)
+    return clean.isNotEmpty() && clean.length <= 100 &&
+        !NEW_TASK_INTENT_RE.containsMatchIn(clean) &&
+        MID_FLIGHT_CORRECTION_RE.containsMatchIn(clean)
 }
 
 internal fun shouldBlockAlreadySharedClick(goal: String, action: String, targetLabel: String): Boolean {
@@ -532,15 +647,19 @@ internal fun shouldBlockAlreadySharedClick(goal: String, action: String, targetL
 }
 
 internal object PhoneAgentEngine {
-    private const val MAX_STEP_BY_STEP = 20
+    private const val MAX_STEP_BY_STEP = 30
     private const val MAX_HEAL_STEPS = 14
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var activeJob: Job? = null
     @Volatile
     private var lastSubstantiveGoal: String = ""
+    private val sessionConstraints = mutableListOf<String>()
 
     fun clearGoalMemory() {
         lastSubstantiveGoal = ""
+        synchronized(sessionConstraints) {
+            sessionConstraints.clear()
+        }
     }
 
     internal const val READ_ONLY_SYSTEM_PROMPT = """你是运行在用户 Android 手机上的「只读观察 Agent」。
@@ -569,7 +688,7 @@ internal object PhoneAgentEngine {
 【核心操控策略】
 1. 积极执行、绝不无故拒答：打开应用、点「消息」、识别列表、长按消息、点「转发」、选好友、向输入框填草稿均属安全前置动作，应立即执行，严禁因后续可能发送消息而拒绝任务或让用户自己手动点！
 2. 必须完整达成全部目标才准 done：在返回 action="done" 前，务必逐项对照【原定完整任务目标】（例如若还要求“长按刚发出的火花消息 → 选择转发 → 依此转发给其余有火花标识的好友”，给第1位发完绝不能提前 done，必须继续 long_press 刚才发出的🔥消息气泡并推进转发！）。
-3. 批量转发/分享状态识别（极其重要）：在抖音等转发面板中，某位好友右侧按钮只要从「分享」变成「捎句话 / 已分享 / 已发送 / 去聊天」，就代表该好友已经转发成功！绝对禁止再点「捎句话」或重复点同一行（点「捎句话」会直接关闭转发面板跳回聊天页！）。列表出现多个「分享」按钮时，严禁用模糊 click_text("分享")，必须核对控件末尾 [同行: 好友名] 标注与 y 坐标（例如跳过像 猎奇(15) 这类群聊行），确认对应目标好友后再用该行精确 node_id 执行 click_node！刚发过🔥的第1位好友无需重复转发；逐个点完当前屏剩余带火花且右侧仍为「分享」的好友后，如需继续则 swipe(direction="down") 翻页；每次滑动已控距约 1/3 屏高且顶部会保留 2~3 行重叠防跳过，翻屏后请跳过已显示「捎句话/已分享」的行并从上往下继续。
+3. 批量转发/分享状态识别（极其重要）：在抖音等转发面板中，某位好友右侧按钮只要从「分享」变成「捎句话 / 已分享 / 已发送 / 去聊天」，就代表该好友已经转发成功！绝对禁止再点「捎句话」或重复点同一行（点「捎句话」会直接关闭转发面板跳回聊天页！）。列表出现多个「分享」按钮时，严禁用模糊 click_text("分享")，必须严格遵守【转发列表自动核验】并核对控件末尾 [同行: ...] 标注与 y 坐标：凡是标注了「无火花标识」的行（包括像 猎奇(15) 这类群聊或普通无火花好友）在续火花任务中严禁点击！仅点击带火花标识/火花天数的目标好友行精确 node_id；刚发过🔥的第1位好友无需重复转发；当前屏带火花行全部转发完成后，必须按【转发列表自动核验】提示先 swipe(direction="down") 翻页排查下方，严禁第1屏就提前 done；当翻页后连续多屏均无新的待转发带火花好友时再返回 action="done"。
 4. 仅高风险终末动作需确认：只有在真正点击「发送」「确认转账」「支付」「提交订单」「删除」等终末高风险按钮这一步才设 needs_confirm=true，引擎会自动弹出确认条。
 4. 直接输入文字/表情，勿空点输入框：要向聊天或搜索输入框（如 msg_et、「发消息或按住说话...」）发送消息或火花（如 🔥），必须直接用 action="input_text"（填入 node_id 与 text="🔥"），不要先单独 click_id 或 click_node 空点输入框！输入完成后，下一步点击界面上的发送图标/按钮（click_node / tap_xy，若无“发送”文字可点对应 node_id 图标并设 needs_confirm=true）。
 5. 严禁盲点混淆 ID 与避坑：绝不点击无明确文字或描述的陌生短 ID；若【避坑黑名单】列出了刚导致误入弹窗/活动面板并被退回的控件或坐标，严禁再次点击该控件！
@@ -598,11 +717,11 @@ internal object PhoneAgentEngine {
 - **强制简化应用启动**：哪怕用户口头写了“回到主页→拉抽屉→搜应用→打开抖音”，也一律直接折叠为 {"action":"open_app","text":"抖音"} + {"action":"wait","duration_ms":2500}，禁止规划上滑桌面上抽屉搜应用！
 - **动态任务配额移交**：若后续需要结合实时屏幕识别并操作（如识别带火花标记的好友、发🔥、长按转发给其余火花好友），请把固定导航编成 steps 并设 "handoff_to_ai": true，引擎跑完前置脚本后会自动切 AI 看屏推进。
 
-2) 方式 B — 当前已在目标页面，需要边看屏幕边交互（或用户说“继续”承接上文）：
-直接返回首步单步动作（如 click_text / input_text / long_press / tap_xy / click_node / swipe），引擎会立即进入多步观察循环推进任务，不要返回 action="done" 推回给用户！例如输入框在当前页要发火花时，直接输出：
-{"say":"正在向输入框填入火花","action":"input_text","node_id":12,"text":"🔥"}
+2) 方式 B — 当前已在目标页面，需要边看屏幕边交互（或用户说“继续”/追问“怎么不往下滑？”/“下面有人没续火花怎么办？”/提出纠正要求如“没有火花标识的就不用续”）：
+只要任务尚未彻底结束（例如尚未下滑排查下方、或画面上仍有待操作项），严禁返回 action="done" 与用户争辩！必须直接返回首步单步动作（如 swipe / click_node / click_text / input_text / long_press / tap_xy），引擎会立即进入多步观察循环推进任务！例如需要下滑核查下方时直接输出：
+{"say":"好的，立即向下滑动排查下方好友","action":"swipe","direction":"down"}
 
-3) 方式 C — 纯读屏问答 / 原定所有任务步骤均已彻底结束：
+3) 方式 C — 纯读屏问答 / 原定所有任务步骤均已彻底结束（且已充分滑动核查或画面确认无任何遗漏）：
 {"say":"最终总结或回答","action":"done"}
 
 可用步骤 action（swipe 中 direction="down" 为页面下翻/底部上拉，"up" 为页面上翻）：
@@ -662,6 +781,9 @@ internal object PhoneAgentEngine {
             if (extraGoal.isNotBlank()) append("\n补充要求：").append(extraGoal.trim())
         }
         lastSubstantiveGoal = goal
+        synchronized(sessionConstraints) {
+            sessionConstraints.clear()
+        }
         startExecution(
             context = context,
             displayUserPrompt = goal,
@@ -678,12 +800,44 @@ internal object PhoneAgentEngine {
         val presetStore = PhoneAgentPresetStore(context)
         val effectiveMode = modeOverride ?: presetStore.getMode()
         val effectiveGoal = when {
-            isContinuationCommand(clean) && lastSubstantiveGoal.isNotBlank() ->
-                "【原定完整任务目标（必须逐项完成全部要求后才可返回 done）】\n$lastSubstantiveGoal\n\n【用户本轮跟进指令】$clean"
-            isMidFlightCorrection(clean) && lastSubstantiveGoal.isNotBlank() ->
-                "【原定完整任务目标（必须逐项完成全部要求后才可返回 done）】\n$lastSubstantiveGoal\n\n【用户中途纠正要求（必须严格遵守）】$clean"
+            isMidFlightCorrection(clean) && lastSubstantiveGoal.isNotBlank() -> {
+                val activeConstraints = synchronized(sessionConstraints) {
+                    if (!sessionConstraints.contains(clean)) {
+                        sessionConstraints.add(clean)
+                        while (sessionConstraints.size > 5) {
+                            sessionConstraints.removeAt(0)
+                        }
+                    }
+                    sessionConstraints.toList()
+                }
+                buildString {
+                    append("【原定完整任务目标（必须逐项完成全部要求后才可返回 done）】\n")
+                    append(lastSubstantiveGoal)
+                    append("\n\n【用户中途纠正/补充约束（必须严格遵守，高于一切默认习惯）】\n")
+                    activeConstraints.forEachIndexed { idx, c ->
+                        append(idx + 1).append(". ").append(c).append('\n')
+                    }
+                }.trimEnd()
+            }
+            isContinuationCommand(clean) && lastSubstantiveGoal.isNotBlank() -> {
+                val activeConstraints = synchronized(sessionConstraints) { sessionConstraints.toList() }
+                buildString {
+                    append("【原定完整任务目标（必须逐项完成全部要求后才可返回 done）】\n")
+                    append(lastSubstantiveGoal)
+                    if (activeConstraints.isNotEmpty()) {
+                        append("\n\n【用户中途纠正/补充约束（必须严格遵守，高于一切默认习惯）】\n")
+                        activeConstraints.forEachIndexed { idx, c ->
+                            append(idx + 1).append(". ").append(c).append('\n')
+                        }
+                    }
+                    append("\n\n【用户本轮跟进指令】").append(clean)
+                }
+            }
             else -> {
                 lastSubstantiveGoal = clean
+                synchronized(sessionConstraints) {
+                    sessionConstraints.clear()
+                }
                 clean
             }
         }
@@ -784,7 +938,9 @@ internal object PhoneAgentEngine {
             val visionBlocked = BooleanArray(1)
             var finalAgentSay = ""
             var finalOk = true
+            var hasPlannedScript = false
             PhoneAgentBus.update { it.copy(running = true, statusText = "准备中…") }
+            delay(350L)
             try {
                 val settings = ModelSettings(appCtx)
                 val config = runCatching { settings.load() }.getOrNull()
@@ -883,10 +1039,20 @@ internal object PhoneAgentEngine {
                         } else {
                             PhoneAgentBus.update { it.copy(statusText = "规划脚本…", stepProgress = "规划中") }
                             val dump = svc.captureStructuredScreenReliably()
+                            val plannerSparkGuidance = buildSparkShareGuidance(
+                                goal = goalForModel,
+                                dump = dump,
+                                swipeDownCount = 0,
+                                consecutiveNoNewSparkSwipes = 0,
+                                unchangedStreak = 0,
+                            )
                             val plannerPrompt = buildString {
                                 append("用户目标：").append(goalForModel).append("\n\n")
                                 if (recentDialogContext.isNotBlank()) {
                                     append("【悬浮窗近期对话上下文】\n").append(recentDialogContext).append("\n\n")
+                                }
+                                if (plannerSparkGuidance.isNotBlank()) {
+                                    append(plannerSparkGuidance).append("\n\n")
                                 }
                                 append("当前屏幕：\n").append(dump.toPromptText())
                             }
@@ -909,7 +1075,7 @@ internal object PhoneAgentEngine {
                                 visionBlocked = visionBlocked,
                             )
                             val planned = PhoneAgentScriptCodec.parsePlannerResponse(raw)
-                            val nodePreview = dump.nodes.take(25).joinToString("\n") { it.toPromptLine() }
+                            val nodePreview = dump.formatPromptLines().take(25).joinToString("\n")
                             if (planned.scriptParseError.isNotBlank()) {
                                 PhoneAgentBus.appendMessage("error", "脚本校验未通过：${planned.scriptParseError}")
                                 PhoneAgentBus.appendDebug(
@@ -943,6 +1109,7 @@ internal object PhoneAgentEngine {
                                         createdAt = System.currentTimeMillis(),
                                     )
                                     PhoneAgentBus.update { it.copy(lastGeneratedScript = immediatePreset) }
+                                    hasPlannedScript = true
                                     PhoneAgentBus.appendMessage("step", "⚡ 已设计脚本「$plannedName」（共 ${planned.steps.size} 步）")
                                     finalAgentSay = runPresetOrGeneratedScript(
                                         svc = svc,
@@ -978,10 +1145,10 @@ internal object PhoneAgentEngine {
                         }
                     }
                 }
-                if (initialScript.isEmpty() && recordedSteps.size >= 2) {
+                if (initialScript.isEmpty() && !hasPlannedScript && recordedSteps.size >= 2) {
                     val saveCandidate = PhoneAgentPreset(
                         id = "custom_" + UUID.randomUUID().toString().take(8),
-                        name = sanitizeUtf16(goalForModel, 12).ifBlank { "录制的脚本" },
+                        name = sanitizeUtf16(goalForModel.replace(Regex("\\s+"), " "), 12).ifBlank { "录制的脚本" },
                         description = sanitizeUtf16(goalForModel, 80),
                         category = "自定义",
                         mode = modeOverride,
@@ -1400,6 +1567,9 @@ internal object PhoneAgentEngine {
         var unchangedStreak = if (healNote.isNotBlank()) 1 else 0
         val avoidTargets = LinkedHashSet<String>()
         var lastClickTag: String? = null
+        var swipeDownCount = 0
+        var consecutiveNoNewSparkSwipes = 0
+        var lastActionWasSwipeDown = false
 
         for (step in 1..maxSteps) {
             PhoneAgentBus.update { it.copy(statusText = "观察屏幕 ($step/$maxSteps)…", stepProgress = "稳妥 $step/$maxSteps") }
@@ -1411,6 +1581,25 @@ internal object PhoneAgentEngine {
                 unchangedStreak = 0
             }
             prevFingerprint = curFp
+
+            val sparkAnalysis = analyzeSparkShareList(dump)
+            if (lastActionWasSwipeDown) {
+                lastActionWasSwipeDown = false
+                if (sparkAnalysis.isShareList) {
+                    if (sparkAnalysis.pendingSparkItems.isEmpty()) {
+                        consecutiveNoNewSparkSwipes++
+                    } else {
+                        consecutiveNoNewSparkSwipes = 0
+                    }
+                }
+            }
+            val sparkGuidance = buildSparkShareGuidance(
+                goal = goal,
+                dump = dump,
+                swipeDownCount = swipeDownCount,
+                consecutiveNoNewSparkSwipes = consecutiveNoNewSparkSwipes,
+                unchangedStreak = unchangedStreak,
+            )
 
             val plan: PhoneAgentActionPlan = if (step == 1 && initialAction != null) {
                 initialAction
@@ -1430,6 +1619,9 @@ internal object PhoneAgentEngine {
                     }
                     if (unchangedStreak >= 1) {
                         append("【界面未变化提示】上一操作后屏幕指纹未变化（连续 $unchangedStreak 次）。请勿重复同一无效控件，改用 input_text、其他入口、坐标 tap_xy、swipe 翻屏或 back。\n\n")
+                    }
+                    if (sparkGuidance.isNotBlank()) {
+                        append(sparkGuidance).append("\n\n")
                     }
                     append("已执行步骤：\n").append(historyText).append("\n\n")
                     append("当前屏幕状态（第 $step/$maxSteps 步）：\n").append(dump.toPromptText())
@@ -1502,6 +1694,17 @@ internal object PhoneAgentEngine {
                 delay(300L)
                 continue
             }
+            if (shouldBlockNonSparkShareClick(goal, canon, targetNode, dump)) {
+                val rowName = targetNode?.let { dump.sameRowLeftSiblings(it).firstOrNull()?.displayLabel() }.orEmpty().ifBlank { "#${plan.nodeId}" }
+                val skipCoord = targetNode?.let { "(${it.normX},${it.normY})" } ?: "(${plan.x},${plan.y})"
+                val skipMsg = "已拦截无火花行「$rowName」$skipCoord（无火花标识不转发，请改点带火花标识的行或按提示翻页/结束）"
+                avoidTargets.add("$canon:non_spark:$rowName$skipCoord")
+                trace += "步骤$step: 已拦截无火花行「$rowName」$skipCoord"
+                PhoneAgentBus.appendMessage("step", "⚡ $skipMsg")
+                PhoneAgentBus.appendDebug("STEP_INTERCEPT", "第$step/${maxSteps}步 $skipMsg")
+                delay(250L)
+                continue
+            }
 
             if (isHighRisk(plan, targetNode)) {
                 val riskDesc = buildString {
@@ -1529,6 +1732,12 @@ internal object PhoneAgentEngine {
             trace += "步骤$step: $canon$loc [$hint] -> $outcome"
             PhoneAgentBus.appendMessage("step", "⚡ $outcome")
             PhoneAgentBus.appendDebug("STEP_EXEC", "第$step/${maxSteps}步 $canon$loc -> $outcome")
+            if (ok && canon == "swipe" && (plan.direction.isBlank() || plan.direction.equals("down", ignoreCase = true))) {
+                swipeDownCount++
+                lastActionWasSwipeDown = true
+            } else if (ok) {
+                lastActionWasSwipeDown = false
+            }
             if (ok && canon == "back" && lastClickTag != null) {
                 avoidTargets.add(lastClickTag!!)
                 lastClickTag = null
