@@ -147,6 +147,32 @@
                 android:name="android.accessibilityservice"
                 android:resource="@xml/pa_accessibility_service" />
         </service>
+
+        <receiver
+            android:name=".local.TimetableTodayWidgetProvider"
+            android:exported="true"
+            android:label="@string/widget_timetable_today_label">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+                <action android:name="ai.pa.android.local.ACTION_REFRESH_TIMETABLE_WIDGET" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_timetable_today_info" />
+        </receiver>
+
+        <receiver
+            android:name=".local.TimetableWeekWidgetProvider"
+            android:exported="true"
+            android:label="@string/widget_timetable_week_label">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+                <action android:name="ai.pa.android.local.ACTION_REFRESH_TIMETABLE_WIDGET" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_timetable_week_info" />
+        </receiver>
     </application>
 
 </manifest>

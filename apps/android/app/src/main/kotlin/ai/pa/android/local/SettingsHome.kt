@@ -40,11 +40,14 @@ internal fun SettingsHome(
     openHealthHub: () -> Unit = {},
     openAccessibility: () -> Unit = {},
     openApiUsage: () -> Unit = {},
+    openTimetable: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val version = runCatching { context.packageManager.getPackageInfo(context.packageName, 0).versionName }.getOrNull().orEmpty()
     val apiUsageVersion by ApiUsageBus.version.collectAsState()
     val apiUsageSubtitle = remember(apiUsageVersion) { ApiUsageStore(context).compactSettingsSubtitle() }
+    val timetableVersion by TimetableBus.version.collectAsState()
+    val timetableSubtitle = remember(timetableVersion) { TimetableStore(context).compactSubtitle() }
     val summary = m.reminderSummary
     val sys = summary.systemStatus
     val cfg = summary.config
@@ -128,6 +131,12 @@ internal fun SettingsHome(
                 title = "无障碍屏幕感知与悬浮窗操控",
                 subtitle = "默认关闭 · 悬浮窗直连助理控制手机操作",
                 onClick = openAccessibility,
+            )
+            HorizontalDivider(color = TodayPalette.BorderSoft)
+            SettingsActionRow(
+                title = "课程表与桌面组件",
+                subtitle = timetableSubtitle,
+                onClick = openTimetable,
             )
         }
 

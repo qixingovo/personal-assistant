@@ -9,7 +9,7 @@ import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 import java.time.temporal.TemporalAdjusters
 
-internal enum class ReminderKind { TODO, SCHEDULE, BRIEFING }
+internal enum class ReminderKind { TODO, SCHEDULE, BRIEFING, COURSE }
 
 internal data class QuietHoursConfig(
     val enabled: Boolean = false,

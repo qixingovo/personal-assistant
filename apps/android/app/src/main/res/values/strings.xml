@@ -2,4 +2,8 @@
 <resources>
     <string name="app_name">个人助理</string>
     <string name="accessibility_service_description">可选屏幕内容感知，用于辅助个人助理理解当前页面内容（默认关闭，仅在内存保留非密码文本，绝不自动点击）。</string>
+    <string name="widget_timetable_today_label">今日课表</string>
+    <string name="widget_timetable_today_desc">展示今日课程、时间与教室，高亮下一节课，课后自动预告明日课程</string>
+    <string name="widget_timetable_week_label">本周课表</string>
+    <string name="widget_timetable_week_desc">在手机桌面展示整周彩色课程表，自动按周次与单双周刷新</string>
 </resources>

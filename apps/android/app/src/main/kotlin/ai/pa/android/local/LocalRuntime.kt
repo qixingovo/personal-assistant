@@ -126,6 +126,8 @@ class LocalRuntime(context: Context, val store: LocalStore, val settings: ModelS
                 startAttachmentChatLocked(sourceEvent)
             } else if(routeApiUsageQueryLocked(sourceEvent)) {
                 // Zero-token local API usage summary & live DeepSeek balance check.
+            } else if(routeTimetableQueryLocked(sourceEvent)) {
+                // Zero-token local course timetable lookup.
             } else if(routeGitHubSkillImportLocked(sourceEvent)) {
                 // Direct safe download of GitHub SKILL.md into local SkillsStore.
             } else if(routeWebToolChatLocked(sourceEvent, forceWebSearch)) {
@@ -163,6 +165,35 @@ class LocalRuntime(context: Context, val store: LocalStore, val settings: ModelS
                     store.appendChat("reply", reply)
                     store.setChatStatus("idle")
                 }
+            } finally {
+                synchronized(gate) { if (chatGeneration == generation) chatJob = null }
+            }
+        }
+        chatJob = job
+        job.start()
+        return true
+    }
+
+    private fun routeTimetableQueryLocked(sourceEvent: JsonObject): Boolean {
+        val message = sourceEvent.text("content")
+        if (!TimetableChatHelper.isTimetableDirectQuery(message)) return false
+        val generation = ++sequence
+        chatGeneration = generation
+        store.setChatStatus("running")
+        val job = scope.launch(start = CoroutineStart.LAZY) {
+            try {
+                chatMutex.withLock {
+                    coroutineContext.ensureActive()
+                    val cfg = TimetableStore(appContext).load()
+                    val reply = TimetableChatHelper.answerDirectQuery(cfg, message)
+                    synchronized(gate) {
+                        if (!chatCurrent(generation)) return@synchronized
+                        store.appendChat("reply", reply)
+                        store.setChatStatus("idle")
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
             } finally {
                 synchronized(gate) { if (chatGeneration == generation) chatJob = null }
             }
@@ -627,7 +658,7 @@ class LocalRuntime(context: Context, val store: LocalStore, val settings: ModelS
         val userAssets = AttachmentAsset.fromEvent(user)
         if(!routePersonalChatLocked(user, userAssets)) {
             if(userAssets.isNotEmpty()) startAttachmentChatLocked(user)
-            else if(!routeApiUsageQueryLocked(user) && !routeWebToolChatLocked(user, forceWebSearch = false)) startChatLocked(user.text("content"))
+            else if(!routeApiUsageQueryLocked(user) && !routeTimetableQueryLocked(user) && !routeWebToolChatLocked(user, forceWebSearch = false)) startChatLocked(user.text("content"))
         }
     }
 
@@ -765,7 +796,8 @@ class LocalRuntime(context: Context, val store: LocalStore, val settings: ModelS
                         }
                     }.getOrDefault("")
                     val screenContext = ScreenPerceptionBridge.chatContextIfEnabled(appContext, userMessage)
-                    val combinedReadonlyContext = listOf(connectorContext, screenContext).filter { it.isNotBlank() }.joinToString("\n\n")
+                    val timetableContext = TimetableChatHelper.chatScheduleContextIfRelevant(appContext, userMessage)
+                    val combinedReadonlyContext = listOf(connectorContext, screenContext, timetableContext).filter { it.isNotBlank() }.joinToString("\n\n")
                     val phoneEnabled = AccessibilityAgentPrefs(appContext).isEnabled()
                     val phoneConnected = ScreenPerceptionBridge.currentService() != null
                     val phonePresets = PhoneAgentPresetStore(appContext).listAll().joinToString("、") { it.name }

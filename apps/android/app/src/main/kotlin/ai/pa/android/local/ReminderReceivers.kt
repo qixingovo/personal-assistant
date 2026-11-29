@@ -61,7 +61,11 @@ class ReminderAlarmReceiver : BroadcastReceiver() {
         // Quiet hours apply to non-urgent periodic reminders (schedules & briefings).
         if (kind != ReminderKind.TODO && ReminderEngine.isCurrentlyInQuietHours(now, config.quietHours)) {
             reminderSettings.appendLog(
-                kind = if (kind == ReminderKind.SCHEDULE) "定时任务" else "早晚报",
+                kind = when (kind) {
+                    ReminderKind.SCHEDULE -> "定时任务"
+                    ReminderKind.COURSE -> "课前提醒"
+                    else -> "早晚报"
+                },
                 title = title.ifBlank { itemId },
                 outcome = "安静时段顺延",
                 detail = "触发时间落在安静时段（${config.quietHours.start}–${config.quietHours.end}），已顺延到结束后提醒",
@@ -127,8 +131,10 @@ class ReminderAlarmReceiver : BroadcastReceiver() {
                 val periodLabel = if (itemId == "morning") "早间简报" else "晚间简报"
                 if (!config.briefingAutoExecute) {
                     val pendingCount = store.snapshot().rows("todos").count { it.str("status") != "done" }
+                    val coursePart = TimetableChatHelper.briefingSummary(appContext, itemId)
                     val summary = buildString {
                         append("未完成待办 $pendingCount 项")
+                        if (coursePart.isNotBlank()) append(" · $coursePart")
                         if (pref.content.isNotBlank()) append(" · 关注：${pref.content.replace('\n', ' ').take(60)}")
                     }
                     LocalReminderScheduler.postScheduleOrBriefingNotification(
@@ -142,6 +148,18 @@ class ReminderAlarmReceiver : BroadcastReceiver() {
                 } else {
                     executeBriefingCloudRun(appContext, store, reminderSettings, itemId, periodLabel, pref.content, stamp)
                 }
+                LocalReminderScheduler.syncAll(appContext, store, now.plusMinutes(1))
+            }
+
+            ReminderKind.COURSE -> {
+                LocalReminderScheduler.postScheduleOrBriefingNotification(
+                    context = appContext,
+                    key = "${ReminderKind.COURSE.name}:$itemId",
+                    title = title.ifBlank { "课前提醒" },
+                    body = body,
+                    navTarget = ReminderNavTarget(tab = 1, subScreen = "timetable"),
+                )
+                reminderSettings.appendLog("课前提醒", title.ifBlank { itemId }, "已提醒", body)
                 LocalReminderScheduler.syncAll(appContext, store, now.plusMinutes(1))
             }
         }
@@ -246,7 +264,16 @@ class ReminderAlarmReceiver : BroadcastReceiver() {
             } else {
                 "温和梳理今日未完事项的轻重缓急（哪些可安心放到明天、哪些需明早优先收尾），帮助用户卸下睡前焦虑并明确明日第一件事。"
             }
-            val prompt = "请为我生成今日的$periodLabel（触发时间：$stamp）。\n时段定位：$rhythmGuide\n我的关注偏好：\n${preferenceContent.ifBlank { "梳理待办重点与节奏建议" }}\n\n当前未完成待办清单：\n$todosSummary"
+            val courseSummary = TimetableChatHelper.briefingSummary(appContext, period)
+            val prompt = buildString {
+                append("请为我生成今日的$periodLabel（触发时间：$stamp）。\n")
+                append("时段定位：$rhythmGuide\n")
+                append("我的关注偏好：\n${preferenceContent.ifBlank { "梳理待办重点与节奏建议" }}\n\n")
+                if (courseSummary.isNotBlank()) {
+                    append("课程表信息：\n$courseSummary\n\n")
+                }
+                append("当前未完成待办清单：\n$todosSummary")
+            }
             val localTime = TodoTimeResolver.formatDeviceTimeContext()
             val result = CloudModel(modelSettings).complete(
                 config = modelConfig,
@@ -345,6 +372,7 @@ class ReminderBootReceiver : BroadcastReceiver() {
         val pendingResult = goAsync()
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
             try {
+                TimetableWidgets.refreshAll(appContext)
                 val summary = LocalReminderScheduler.syncAll(appContext)
                 ReminderSettings(appContext).appendLog(
                     kind = "系统恢复",

@@ -95,6 +95,7 @@ internal fun LocalApp(
     var agentProfileHub by rememberSaveable { mutableStateOf(false) }
     var accessibilityHub by rememberSaveable { mutableStateOf(false) }
     var apiUsageHub by rememberSaveable { mutableStateOf(false) }
+    var timetableHub by rememberSaveable { mutableStateOf(false) }
     var todayMenu by remember { mutableStateOf(false) }
     var widgetManager by rememberSaveable { mutableStateOf(false) }
     var routineTemplates by rememberSaveable { mutableStateOf(false) }
@@ -107,7 +108,7 @@ internal fun LocalApp(
     var briefingVersion by remember { mutableIntStateOf(0) }
     var taskMenu by remember { mutableStateOf(false) }
     var workTab by rememberSaveable { mutableIntStateOf(0) }
-    val anySubScreen = connectorsHub || skillsHub || mcpHub || healthHub || agentProfileHub || accessibilityHub || apiUsageHub
+    val anySubScreen = connectorsHub || skillsHub || mcpHub || healthHub || agentProfileHub || accessibilityHub || apiUsageHub || timetableHub
     fun clearSubScreens() {
         settingsHome = false
         connectorsHub = false
@@ -117,6 +118,7 @@ internal fun LocalApp(
         agentProfileHub = false
         accessibilityHub = false
         apiUsageHub = false
+        timetableHub = false
     }
     LaunchedEffect(navTarget) {
         if (navTarget != null) {
@@ -126,6 +128,9 @@ internal fun LocalApp(
             if (navTarget.tab == 2) {
                 workTab = navTarget.workTab
                 m.selectedTask = navTarget.taskId
+            }
+            if (navTarget.subScreen == "timetable") {
+                timetableHub = true
             }
             m.refresh()
             onNavConsumed()
@@ -487,6 +492,8 @@ internal fun LocalApp(
                         m.send()
                     },
                     onBack = { accessibilityHub = false },
+                ) else if(timetableHub) TimetableScreen(
+                    onBack = { timetableHub = false },
                 ) else if(apiUsageHub) ApiUsageScreen(
                     onOpenModelSettings = { apiUsageHub = false; settings = true },
                     onBack = { apiUsageHub = false },
@@ -504,12 +511,13 @@ internal fun LocalApp(
                     openHealthHub = { m.refreshConnectors(); healthHub = true },
                     openAccessibility = { accessibilityHub = true },
                     openApiUsage = { apiUsageHub = true },
+                    openTimetable = { timetableHub = true },
                 ) else when(m.tab) {
                     4 -> DiaryPage(m.store) { m.error = it }
                     0 -> Chat(m, { settings = true }, { m.selectedTask = null; workTab = 1; m.tab = 2 }, chatItems, chatList, chatPositioned || chatItems.isEmpty(),
                         onOpenAttachment = { viewingAttachment = it }, onViewportHeight = { chatViewportHeight = it },
                         onPreviewHtml = { raw -> m.cardBridgeNotice = ""; activeCard = InteractiveCardExtractor.extractPrimaryCard(raw) }, onQuoteReply = { m.replyQuote = it }) { revealBottomToken++ }
-                    1 -> Today(m, { newItem = "todo" }, { briefingEditor = true }, briefingVersion, requestNotificationPermission, { connectorsHub = true }, { widgetManager = true }, { card -> m.cardBridgeNotice = ""; activeCard = card })
+                    1 -> Today(m, { newItem = "todo" }, { briefingEditor = true }, briefingVersion, requestNotificationPermission, { connectorsHub = true }, { widgetManager = true }, { card -> m.cardBridgeNotice = ""; activeCard = card }, { timetableHub = true })
                     2 -> Work(m, workTab, { workTab = it }, requestNotificationPermission, { routineTemplates = true })
                     else -> Library(m, { newItem = "file" }, { export.launch("personal-assistant-backup.zip") }, { if(m.dirty) discard = { m.closeFile() } else m.closeFile() }, { move -> if(m.dirty) discard = move else move() }, { searching = true }, { reviewingPersonalDraft = it }, { m.tab = 0 }, { connectorsHub = true })
                 }
@@ -911,6 +919,7 @@ private fun InAppReminderBubble(
         alert.isTest -> "通知气泡自检"
         alert.kind == ReminderKind.TODO -> "待办到期提醒"
         alert.kind == ReminderKind.BRIEFING -> "早晚报提醒"
+        alert.kind == ReminderKind.COURSE -> "课前提醒"
         else -> "定时任务提醒"
     }
     Surface(
@@ -1010,6 +1019,7 @@ private fun Today(
     onOpenConnectors: () -> Unit = {},
     onOpenWidgetManager: () -> Unit = {},
     onOpenInteractiveCard: (InteractiveCard) -> Unit = {},
+    onOpenTimetable: () -> Unit = {},
 ) {
     val allTodos = m.data.rows("todos")
     val orderedTodos = TodoDates.currentTodos(allTodos)
@@ -1140,6 +1150,9 @@ private fun Today(
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
+            item(key = "today_timetable") {
+                TodayTimetableCard(onOpenTimetable = onOpenTimetable)
+            }
             if (m.connectorsSnapshot.alarmClock.savedAlarms.isNotEmpty()) {
                 item(key = "today_alarms") {
                     TodayAlarmsCard(

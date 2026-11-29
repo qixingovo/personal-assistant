@@ -52,6 +52,7 @@ internal data class ReminderNavTarget(
     val tab: Int,
     val workTab: Int = 0,
     val taskId: String? = null,
+    val subScreen: String? = null,
 )
 
 internal data class InAppReminderAlert(
@@ -138,6 +139,7 @@ internal object LocalReminderScheduler {
     const val EXTRA_OPEN_TAB = "open_tab"
     const val EXTRA_OPEN_WORK_TAB = "open_work_tab"
     const val EXTRA_OPEN_TASK_ID = "open_task_id"
+    const val EXTRA_OPEN_SUBSCREEN = "open_subscreen"
 
     fun ensureChannels(context: Context) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
@@ -351,6 +353,14 @@ internal object LocalReminderScheduler {
             reasons["${ReminderKind.BRIEFING.name}:evening"] = "早晚报总开关已关闭"
         }
 
+        // 4. Pre-class Timetable Reminder (opt-in, default off)
+        val timetableConfig = runCatching { TimetableStore(appContext).load() }.getOrNull()
+        if (timetableConfig != null && timetableConfig.preClassReminderEnabled) {
+            TimetableCalculator.findNextClassTrigger(timetableConfig, now, config.quietHours)?.let { classPlan ->
+                candidates[classPlan.registryKey] = classPlan
+            }
+        }
+
         val scheduled = linkedMapOf<String, TriggerPlan>()
         if (scheduleSystemAlarms) {
             ensureChannels(appContext)
@@ -544,7 +554,11 @@ internal object LocalReminderScheduler {
     ) {
         val appContext = context.applicationContext ?: context
         val notifId = notificationIdFor(key)
-        val kind = if (key.startsWith("${ReminderKind.BRIEFING.name}:")) ReminderKind.BRIEFING else ReminderKind.SCHEDULE
+        val kind = when {
+            key.startsWith("${ReminderKind.BRIEFING.name}:") -> ReminderKind.BRIEFING
+            key.startsWith("${ReminderKind.COURSE.name}:") -> ReminderKind.COURSE
+            else -> ReminderKind.SCHEDULE
+        }
         val itemId = key.substringAfter(':', key)
         dispatchVisualBubble(
             appContext,
@@ -649,16 +663,21 @@ internal object LocalReminderScheduler {
         if (tab !in 0..4) return null
         val workTab = intent.getIntExtra(EXTRA_OPEN_WORK_TAB, 0).coerceIn(0, 1)
         val taskId = intent.getStringExtra(EXTRA_OPEN_TASK_ID)?.takeIf { it.isNotBlank() }
-        return ReminderNavTarget(tab = tab, workTab = workTab, taskId = taskId)
+        val subScreen = intent.getStringExtra(EXTRA_OPEN_SUBSCREEN)?.takeIf { it.isNotBlank() }
+        return ReminderNavTarget(tab = tab, workTab = workTab, taskId = taskId, subScreen = subScreen)
     }
 
-    private fun buildLaunchPendingIntent(context: Context, target: ReminderNavTarget, requestCode: Int): PendingIntent {
-        val intent = Intent(context, MainActivity::class.java).apply {
+    internal fun buildLaunchIntent(context: Context, target: ReminderNavTarget): Intent =
+        Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
             putExtra(EXTRA_OPEN_TAB, target.tab)
             putExtra(EXTRA_OPEN_WORK_TAB, target.workTab)
             if (target.taskId != null) putExtra(EXTRA_OPEN_TASK_ID, target.taskId)
+            if (target.subScreen != null) putExtra(EXTRA_OPEN_SUBSCREEN, target.subScreen)
         }
+
+    private fun buildLaunchPendingIntent(context: Context, target: ReminderNavTarget, requestCode: Int): PendingIntent {
+        val intent = buildLaunchIntent(context, target)
         return PendingIntent.getActivity(
             context,
             requestCode,

@@ -2,6 +2,10 @@ package ai.pa.android.local
 
 import android.graphics.Rect
 import android.test.InstrumentationTestCase
+import java.time.LocalDate
+import java.time.LocalDateTime
+import java.time.ZoneId
+import java.time.ZonedDateTime
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -655,5 +659,88 @@ class ExecutionPolicyTest : InstrumentationTestCase() {
         } finally {
             store.clearLocalUsage()
         }
+    }
+
+    fun testTimetableParsersCalculatorAndChatHelper() {
+        val wakeupSample = """
+            {"courseLen":45,"id":1,"name":"默认","sameBreakLen":false,"sameLen":true,"theBreakLen":10}
+            [{"endTime":"08:45","node":1,"startTime":"08:00","timeTable":1},{"endTime":"09:40","node":2,"startTime":"08:55","timeTable":1},{"endTime":"10:45","node":3,"startTime":"10:00","timeTable":1},{"endTime":"11:40","node":4,"startTime":"10:55","timeTable":1}]
+            {"tableName":"2026秋课表","startDate":"2026-08-31","maxWeek":20,"nodes":12,"showSat":true,"showSun":true,"showOtherWeekCourse":true}
+            [{"courseName":"高等数学","id":0,"color":"#FF3B82F6","note":""},{"courseName":"计算机组成原理","id":1,"color":"#FF10B981","note":"双周实验"}]
+            [{"id":0,"day":1,"startNode":1,"step":2,"startWeek":1,"endWeek":16,"type":0,"room":"教一-101","teacher":"张老师"},{"id":1,"day":3,"startNode":3,"step":2,"startWeek":1,"endWeek":16,"type":2,"room":"实验楼-404","teacher":"李老师"}]
+        """.trimIndent()
+
+        val wakeupCfg = TimetableImporter.parseWakeUpSchedule(wakeupSample).getOrThrow()
+        assertEquals("2026秋课表", wakeupCfg.termName)
+        assertEquals("2026-08-31", wakeupCfg.startDate)
+        assertEquals(2, wakeupCfg.courses.size)
+        assertEquals("高等数学", wakeupCfg.courses[0].name)
+        assertEquals("#3B82F6", wakeupCfg.courses[0].colorHex)
+        assertEquals(2, wakeupCfg.courses[1].weekType)
+
+        // Week 1 Monday (2026-08-31) -> only 高等数学 (type 0); Wednesday -> 计算机组成原理 hidden (odd week vs even course)
+        val w1Mon = TimetableCalculator.sessionsForDate(wakeupCfg, LocalDate.of(2026, 8, 31))
+        assertEquals(1, w1Mon.size)
+        val w1Wed = TimetableCalculator.sessionsForDate(wakeupCfg, LocalDate.of(2026, 9, 2))
+        assertEquals(0, w1Wed.size)
+        val w2Wed = TimetableCalculator.sessionsForDate(wakeupCfg, LocalDate.of(2026, 9, 9))
+        assertEquals(1, w2Wed.size)
+        assertEquals("计算机组成原理", w2Wed.first().entry.name)
+
+        // Highlight ongoing / upcoming
+        val (ongoingSession, isOngoing) = TimetableCalculator.nextOrOngoingSession(
+            wakeupCfg,
+            LocalDateTime.of(2026, 8, 31, 8, 20),
+        )
+        assertNotNull(ongoingSession)
+        assertTrue(isOngoing)
+        assertEquals("高等数学", ongoingSession!!.entry.name)
+
+        // Pre-class reminder trigger respects opt-in flag & quiet hours
+        val trigger = TimetableCalculator.findNextClassTrigger(
+            wakeupCfg.copy(preClassReminderEnabled = true, preClassLeadMinutes = 15),
+            ZonedDateTime.of(2026, 8, 31, 7, 30, 0, 0, ZoneId.of("Asia/Shanghai")),
+            QuietHoursConfig(enabled = false),
+        )
+        assertNotNull(trigger)
+        assertEquals(ReminderKind.COURSE, trigger!!.kind)
+        assertTrue(trigger.title.contains("高等数学"))
+
+        // .ics import (RFC 5545 folded lines + RRULE)
+        val icsSample = """
+            BEGIN:VCALENDAR
+            VERSION:2.0
+            X-WR-CALNAME:教务导出的课表
+            BEGIN:VEVENT
+            SUMMARY:数据结构
+            LOCATION:一教 205
+            DESCRIPTION:教师: 王教授
+            DTSTART;TZID=Asia/Shanghai:20260901T080000
+            DTEND;TZID=Asia/Shanghai:20260901T094000
+            RRULE:FREQ=WEEKLY;COUNT=12
+            END:VEVENT
+            END:VCALENDAR
+        """.trimIndent()
+        val icsCfg = TimetableImporter.parseIcsCalendar(icsSample).getOrThrow()
+        assertEquals("教务导出的课表", icsCfg.termName)
+        assertEquals(1, icsCfg.courses.size)
+        assertEquals(2, icsCfg.courses.first().dayOfWeek) // 2026-09-01 is Tuesday
+        assertEquals(12, icsCfg.courses.first().endWeek)
+
+        // Direct 0-token query router & negatives
+        assertTrue(TimetableChatHelper.isTimetableDirectQuery("今天有什么课"))
+        assertTrue(TimetableChatHelper.isTimetableDirectQuery("下一节课在哪"))
+        assertTrue(TimetableChatHelper.isTimetableDirectQuery("现在第几周"))
+        assertFalse(TimetableChatHelper.isTimetableDirectQuery("帮我添加一个桌面课表组件"))
+        assertFalse(TimetableChatHelper.isTimetableDirectQuery("明天提醒我交高数作业"))
+        val ans = TimetableChatHelper.answerDirectQuery(wakeupCfg, "今天有什么课", LocalDateTime.of(2026, 8, 31, 7, 0))
+        assertTrue(ans.contains("高等数学"))
+
+        // Backup recovery round-trip via learning/课程表.md
+        val tStore = TimetableStore(instrumentation.targetContext)
+        val md = tStore.buildLibraryMarkdown(wakeupCfg)
+        val recovered = TimetableImporter.autoImport(md, TimetableStore.LIBRARY_PATH).getOrThrow()
+        assertEquals(wakeupCfg.termName, recovered.termName)
+        assertEquals(wakeupCfg.courses.size, recovered.courses.size)
     }
 }
