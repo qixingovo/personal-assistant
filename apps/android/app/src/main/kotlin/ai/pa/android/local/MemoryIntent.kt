@@ -6,12 +6,22 @@ internal object MemoryIntent {
     private val shortAffirmation = Regex("^(?:好|好的|好吧|嗯|嗯嗯|行|可以|要|需要|确认|是的|对|写|写吧|存|存吧|记|记吧|直接写|直接写入|直接保存|直接存|写入吧|写进去吧|保存吧)[。！!~～]*$")
     private val assistantMemoryOffer = Regex("(?:写入|写进|记入|记到|存入|存到|保存|记录).{0,16}(?:记忆|资料|列表|内容|信息|进去).{0,6}(?:吗|？|\\?)|需要.*(?:写入|写进|保存|记入|记录)")
     private val veto = Regex("不要|别记|先别|不必|不用|别保存|别记录|猜测|假设|例如|举例|测试数据|他说|她说|小说|故事|台词|引用|如果")
+    private val questionOrComplaint = Regex("[？?]$|(?:^|[，,。！!\\s])(?:为什么|为何|怎么没|咋没|凭什么|哪里|在哪|有没有|是否|能不能|可以吗).*(?:记住|记下|记录|保存|写入|入库|存入|记入)|(?:记住|记下|记录|保存|写入|记入).*(?:了吗|没有|没[？?]?$|在哪|到哪)")
     private val reference = Regex("^(?:(?:请|帮我|麻烦|你|把|将|再|也)*)?(?:(?:这(?:个|条|些)?|刚才(?:的)?|上面(?:的)?)?(?:记住|记下|记一下|记录(?:下|一下)?|保存(?:下|一下)?)(?:(?:这(?:个|条|些)?|刚才(?:的)?|上面(?:的)?)|(?:到|进|入|在)?(?:个人)?资料)?|(?:计入|记入|存入)(?:个人)?资料)$")
     private val todoReminderSignal = Regex("提醒|待办|todo|remind", RegexOption.IGNORE_CASE)
     private val personalFactSignal = Regex("个人资料|资料库|长期记忆|喜欢|爱吃|爱喝|偏好|习惯|戒糖|不吃|不喝|讨厌|口味|名字|住在|居住|工作")
     data class Authority(val evidence: String, val antecedent: String? = null)
 
-    fun requested(message: String): Boolean = request.containsMatchIn(message) && !veto.containsMatchIn(message)
+    fun requested(message: String): Boolean =
+        request.containsMatchIn(message) &&
+            !veto.containsMatchIn(message) &&
+            !questionOrComplaint.containsMatchIn(message.trim()) &&
+            !ExecutionPolicy.isAssistantComplaintOrNegation(message)
+
+    fun isBareMemoryReference(message: String): Boolean {
+        val clean = message.replace(Regex("[\\s，。！？!?,；;：:]"), "")
+        return reference.matches(clean) && requested(message)
+    }
 
     /** True when user explicitly asks to write/save, OR sends a short affirmative ("写入"/"好的"/"可以") right after the assistant offered to write to memory. */
     fun requestedWithContext(message: String, priorReply: String?): Boolean {

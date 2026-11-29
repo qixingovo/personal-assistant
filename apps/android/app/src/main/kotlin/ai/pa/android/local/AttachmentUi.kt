@@ -192,34 +192,41 @@ private fun SinglePhotoMessageBubble(asset: AttachmentAsset, onOpen: () -> Unit)
     val context = LocalContext.current
     val bitmap by produceState<Bitmap?>(initialValue = null, asset.id) {
         value = withContext(Dispatchers.IO) {
-            runCatching { LocalBitmapCache.load(AttachmentStore(context).originalFile(asset).absolutePath, 1080) }.getOrNull()
+            runCatching { LocalBitmapCache.load(AttachmentStore(context).originalFile(asset).absolutePath, 1280) }.getOrNull()
         }
     }
-    val (boxW, boxH) = remember(asset.width, asset.height, bitmap) {
-        val w = when {
-            bitmap != null && bitmap!!.width > 0 -> bitmap!!.width.toFloat()
-            asset.width > 0 -> asset.width.toFloat()
-            else -> 4f
-        }
-        val h = when {
-            bitmap != null && bitmap!!.height > 0 -> bitmap!!.height.toFloat()
-            asset.height > 0 -> asset.height.toFloat()
-            else -> 3f
-        }
-        val ratio = (w / h).coerceIn(0.55f, 2.0f)
+    val w = when {
+        bitmap != null && bitmap!!.width > 0 -> bitmap!!.width.toFloat()
+        asset.width > 0 -> asset.width.toFloat()
+        else -> 4f
+    }
+    val h = when {
+        bitmap != null && bitmap!!.height > 0 -> bitmap!!.height.toFloat()
+        asset.height > 0 -> asset.height.toFloat()
+        else -> 3f
+    }
+    val rawRatio = (w / h).coerceAtLeast(0.1f)
+    val isUltraWide = rawRatio > 2.05f
+    val isUltraTall = rawRatio < 0.48f
+    val (boxW, boxH) = remember(w, h, rawRatio, isUltraWide, isUltraTall) {
         when {
-            ratio < 0.92f -> {
-                // Portrait photo: sleek tall rounded card (~170-200dp wide x ~220-268dp tall)
+            isUltraWide -> {
+                val targetW = 268f
+                targetW.dp to (targetW / rawRatio).coerceIn(76f, 136f).dp
+            }
+            isUltraTall -> 196.dp to 264.dp
+            rawRatio < 0.92f -> {
+                val ratio = rawRatio.coerceIn(0.48f, 0.92f)
                 val targetH = 252f
                 val targetW = (targetH * ratio).coerceIn(150f, 206f)
                 targetW.dp to (targetW / ratio).coerceIn(180f, 272f).dp
             }
-            ratio > 1.12f -> {
-                // Landscape photo: wide full-bleed rounded card (~252dp wide)
+            rawRatio > 1.12f -> {
+                val ratio = rawRatio.coerceIn(1.12f, 2.05f)
                 val targetW = 252f
                 targetW.dp to (targetW / ratio).coerceIn(126f, 210f).dp
             }
-            else -> 212.dp to (212f / ratio).coerceIn(186f, 224f).dp
+            else -> 212.dp to (212f / rawRatio).coerceIn(186f, 224f).dp
         }
     }
     Surface(
@@ -227,17 +234,36 @@ private fun SinglePhotoMessageBubble(asset: AttachmentAsset, onOpen: () -> Unit)
             .width(boxW)
             .height(boxH)
             .clickable(onClick = onOpen),
-        shape = RoundedCornerShape(20.dp),
-        color = Color(0xFFDCE6F2),
+        shape = RoundedCornerShape(18.dp),
+        color = if (isUltraWide) Color(0xFFF8FAFC) else Color(0xFFDCE6F2),
+        border = if (isUltraWide) BorderStroke(1.dp, TodayPalette.BorderSubtle) else null,
         shadowElevation = 1.5.dp,
     ) {
         if (bitmap != null) {
-            Image(
-                bitmap = bitmap!!.asImageBitmap(),
-                contentDescription = "图片 ${asset.name}",
-                modifier = Modifier.fillMaxSize(),
-                contentScale = ContentScale.Crop,
-            )
+            Box(Modifier.fillMaxSize()) {
+                Image(
+                    bitmap = bitmap!!.asImageBitmap(),
+                    contentDescription = "图片 ${asset.name}",
+                    modifier = Modifier.fillMaxSize(),
+                    alignment = if (isUltraTall) Alignment.TopCenter else Alignment.Center,
+                    contentScale = if (isUltraWide) ContentScale.Fit else ContentScale.Crop,
+                )
+                if (isUltraWide || isUltraTall) {
+                    Surface(
+                        color = Color(0xCC1B2430),
+                        shape = RoundedCornerShape(999.dp),
+                        modifier = Modifier.align(Alignment.BottomEnd).padding(6.dp),
+                    ) {
+                        Text(
+                            text = if (isUltraWide) "宽图 · 点击放大" else "长图 · 点击看全图",
+                            color = Color.White,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                        )
+                    }
+                }
+            }
         } else {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 Text("图片加载中…", style = MaterialTheme.typography.labelSmall, color = TodayPalette.Muted)

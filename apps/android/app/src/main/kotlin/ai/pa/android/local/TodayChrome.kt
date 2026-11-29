@@ -58,9 +58,11 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import kotlinx.serialization.json.JsonObject
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
@@ -286,6 +288,8 @@ internal fun TodayDock(
     onComposerModeChange: (ComposerMode) -> Unit = {},
     replyQuote: String = "",
     onClearReplyQuote: () -> Unit = {},
+    editingMessageActive: Boolean = false,
+    onCancelEditingMessage: () -> Unit = {},
 ) {
     val imeOpen = WindowInsets.ime.getBottom(LocalDensity.current) > 0
     val compactTabs = imeOpen && showComposer
@@ -345,6 +349,34 @@ internal fun TodayDock(
                                     color = TodayPalette.Muted,
                                     fontSize = 14.sp,
                                     modifier = Modifier.clickable(onClick = onClearReplyQuote).padding(horizontal = 4.dp),
+                                )
+                            }
+                        }
+                        if (editingMessageActive) {
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 8.dp, vertical = 2.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(TodayPalette.PrimaryContainer)
+                                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Text(
+                                    "正在编辑重发（发送后将刷新当前回答）",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = TodayPalette.Primary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                Text(
+                                    "取消",
+                                    color = TodayPalette.Primary,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.clickable(onClick = onCancelEditingMessage).padding(horizontal = 4.dp),
                                 )
                             }
                         }
@@ -552,8 +584,14 @@ internal val ScheduleTone = StatusTone(
 
 private fun groupTone(group: AttachedOperationGroup): StatusTone {
     val latestResult = group.operations.lastOrNull { it.notice.kind == ChatNoticeKind.RESULT }?.notice
+    val combined = group.operations.joinToString("\n") { it.notice.detail }
     return when (group.category) {
-        ChatBadgeCategory.MEMORY -> TodayPalette.Running
+        ChatBadgeCategory.MEMORY -> when {
+            combined.contains("尚未保存记忆") || combined.contains("未保存") || combined.contains("已撤销") -> TodayPalette.Neutral
+            combined.contains("记忆待确认") -> TodayPalette.Warning
+            combined.contains("记忆已保存") || combined.contains("记忆已更新") -> TodayPalette.Success
+            else -> TodayPalette.Running
+        }
         ChatBadgeCategory.TODO -> TodayPalette.Success
         ChatBadgeCategory.TASK -> if (latestResult != null) TodayPalette.noticeTone(latestResult.statusBadge ?: latestResult.title) else TodayPalette.Running
         ChatBadgeCategory.SCHEDULE -> ScheduleTone
@@ -597,9 +635,13 @@ private fun compactReceiptSummary(groups: List<AttachedOperationGroup>): String 
                 }
             }
             ChatBadgeCategory.MEMORY -> when {
+                combined.contains("尚未保存记忆") || combined.contains("未保存") -> "未保存长期资料"
+                combined.contains("已撤销") -> "记忆操作已撤销"
+                combined.contains("无需重复追加") || combined.contains("资料已包含") -> "资料已存在 · 未重复写入"
                 combined.contains("记忆已更新") -> "已更新个人资料"
                 combined.contains("记忆待确认") -> "有资料待确认"
-                else -> "已写入个人资料"
+                combined.contains("记忆已保存") -> "已写入个人资料"
+                else -> "资料处理记录"
             }
             ChatBadgeCategory.SCHEDULE -> "已建定时计划"
             ChatBadgeCategory.TASK -> "已派发任务"
@@ -626,6 +668,12 @@ internal fun TodayMessage(
     replyOperationId: String = "",
     onUndoOperation: ((String, ChatNoticeKind) -> Unit)? = null,
     onOpenToday: (() -> Unit)? = null,
+    pendingProposals: List<JsonObject> = emptyList(),
+    onResolveProposal: ((String, Boolean) -> Unit)? = null,
+    actionsEnabled: Boolean = true,
+    onRegenerate: (() -> Unit)? = null,
+    onEditResend: (() -> Unit)? = null,
+    onDeleteMessage: (() -> Unit)? = null,
 ) {
     val isUser = type == "user"
     val isProgress = type == "state" || type == "tool_start" || type == "tool_end"
@@ -856,7 +904,10 @@ internal fun TodayMessage(
                                     shadowElevation = 8.dp,
                                 ) {
                                     Row(
-                                        modifier = Modifier.height(IntrinsicSize.Min).padding(horizontal = 4.dp, vertical = 2.dp),
+                                        modifier = Modifier
+                                            .horizontalScroll(rememberScrollState())
+                                            .height(IntrinsicSize.Min)
+                                            .padding(horizontal = 4.dp, vertical = 2.dp),
                                         verticalAlignment = Alignment.CenterVertically,
                                     ) {
                                         TextButton(
@@ -865,7 +916,7 @@ internal fun TodayMessage(
                                                 cm?.setPrimaryClip(android.content.ClipData.newPlainText("PersonalAssistant", copyBody))
                                                 bubbleMenuOpen = false
                                             },
-                                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                                             modifier = Modifier.defaultMinSize(minHeight = 36.dp),
                                         ) {
                                             Text("复制", color = Color.White, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Medium)
@@ -877,10 +928,36 @@ internal fun TodayMessage(
                                                     onQuoteReply(content.take(120))
                                                     bubbleMenuOpen = false
                                                 },
-                                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                                                 modifier = Modifier.defaultMinSize(minHeight = 36.dp),
                                             ) {
                                                 Text("引用", color = Color.White, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Medium)
+                                            }
+                                        }
+                                        if (isUser && onEditResend != null && actionsEnabled) {
+                                            Box(Modifier.width(1.dp).height(15.dp).background(Color.White.copy(alpha = 0.16f)))
+                                            TextButton(
+                                                onClick = {
+                                                    bubbleMenuOpen = false
+                                                    onEditResend()
+                                                },
+                                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                                modifier = Modifier.defaultMinSize(minHeight = 36.dp),
+                                            ) {
+                                                Text("编辑重发", color = Color(0xFFA8D5FF), style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Medium)
+                                            }
+                                        }
+                                        if (!isUser && onRegenerate != null && actionsEnabled) {
+                                            Box(Modifier.width(1.dp).height(15.dp).background(Color.White.copy(alpha = 0.16f)))
+                                            TextButton(
+                                                onClick = {
+                                                    bubbleMenuOpen = false
+                                                    onRegenerate()
+                                                },
+                                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                                modifier = Modifier.defaultMinSize(minHeight = 36.dp),
+                                            ) {
+                                                Text("重新生成", color = Color(0xFFA8D5FF), style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Medium)
                                             }
                                         }
                                         Box(Modifier.width(1.dp).height(15.dp).background(Color.White.copy(alpha = 0.16f)))
@@ -889,10 +966,23 @@ internal fun TodayMessage(
                                                 bubbleMenuOpen = false
                                                 freeSelectOpen = true
                                             },
-                                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                                             modifier = Modifier.defaultMinSize(minHeight = 36.dp),
                                         ) {
                                             Text("自由选词", color = Color.White, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Medium)
+                                        }
+                                        if (onDeleteMessage != null && actionsEnabled) {
+                                            Box(Modifier.width(1.dp).height(15.dp).background(Color.White.copy(alpha = 0.16f)))
+                                            TextButton(
+                                                onClick = {
+                                                    bubbleMenuOpen = false
+                                                    onDeleteMessage()
+                                                },
+                                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                                modifier = Modifier.defaultMinSize(minHeight = 36.dp),
+                                            ) {
+                                                Text("删除", color = Color(0xFFFFB4AB), style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Medium)
+                                            }
                                         }
                                     }
                                 }
@@ -1005,6 +1095,54 @@ internal fun TodayMessage(
                                         } else null,
                                         onOpenToday = onOpenToday,
                                     )
+                                }
+                            }
+                        }
+                    }
+                }
+                if (!isUser && pendingProposals.isNotEmpty() && onResolveProposal != null) {
+                    pendingProposals.forEach { proposal ->
+                        val propId = proposal.str("id")
+                        val rawPreview = proposal.str("input_content").ifBlank { proposal.str("content") }
+                            .lineSequence()
+                            .filter { it.isNotBlank() && !it.trimStart().startsWith("#") }
+                            .take(3)
+                            .joinToString(" · ")
+                            .take(120)
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            color = TodayPalette.Warning.container,
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, TodayPalette.Warning.border),
+                        ) {
+                            Column(
+                                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Text(
+                                    text = "待确认写入「${proposal.str("path")}」：$rawPreview",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = TodayPalette.Warning.text,
+                                    maxLines = 3,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    TextButton(
+                                        onClick = { onResolveProposal(propId, false) },
+                                        enabled = actionsEnabled,
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                                        modifier = Modifier.defaultMinSize(minHeight = 32.dp),
+                                    ) { Text("忽略", fontSize = 12.sp, color = TodayPalette.Muted) }
+                                    FilledTonalButton(
+                                        onClick = { onResolveProposal(propId, true) },
+                                        enabled = actionsEnabled,
+                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 2.dp),
+                                        modifier = Modifier.defaultMinSize(minHeight = 32.dp),
+                                    ) { Text("确认写入", fontSize = 12.sp) }
                                 }
                             }
                         }

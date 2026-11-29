@@ -347,6 +347,7 @@ internal class LocalViewModel @JvmOverloads constructor(app: Application, val ru
     private val pendingOwnedIds = mutableSetOf<String>()
     var attachmentMessage by mutableStateOf<String?>(null)
     var personalDrafts by mutableStateOf<List<PersonalDraft>>(emptyList()); private set
+    var allPersonalDrafts by mutableStateOf<List<PersonalDraft>>(emptyList()); private set
     var configured by mutableStateOf(false); private set
     var diagnosing by mutableStateOf(false); private set
     var modelDiagnostic by mutableStateOf(""); private set
@@ -388,6 +389,7 @@ internal class LocalViewModel @JvmOverloads constructor(app: Application, val ru
     private val interactiveCardStore = InteractiveCardStore(app)
     private val healthNotesStore = HealthNotesStore(app)
     var replyQuote by mutableStateOf("")
+    var editingUserEventId by mutableStateOf<String?>(null)
     var liveWidgets by mutableStateOf<List<LiveWidgetItem>>(emptyList()); private set
     var interactiveCards by mutableStateOf<List<InteractiveCard>>(emptyList()); private set
     var cardBridgeNotice by mutableStateOf("")
@@ -1734,7 +1736,9 @@ internal class LocalViewModel @JvmOverloads constructor(app: Application, val ru
                     Triple(snapshot, listing, documents)
                 }
                 data = applyTodoOverlay(state.first); files = state.second; libraryDocuments = state.third
-                personalDrafts = withContext(Dispatchers.IO) { runtime.personalStore.pending() }
+                val loadedDrafts = withContext(Dispatchers.IO) { runtime.personalStore.allDrafts() }
+                allPersonalDrafts = loadedDrafts
+                personalDrafts = loadedDrafts.filter { it.status == "pending" && (it.facts.isNotEmpty() || it.awards.isNotEmpty()) }
                 if(path == "todo/index.md" && !dirty && !busy) {
                     val fresh = withContext(Dispatchers.IO) { store.readFile("todo/index.md") }
                     if(path == "todo/index.md" && !dirty && !busy) { content = fresh.str("content"); original = content; revision = fresh.str("revision") }
@@ -1812,17 +1816,53 @@ internal class LocalViewModel @JvmOverloads constructor(app: Application, val ru
             "> 引用：${quoted.replace('\n', ' ').take(120)}\n\n$message"
         } else message
         val request = composerRequest(mode, combinedMessage)
+        val editTargetId = editingUserEventId
         action {
+            if (!editTargetId.isNullOrBlank()) {
+                val draftOpIds = runtime.personalStore.allDrafts().mapNotNull { it.operationId.takeIf(String::isNotBlank) }.toSet()
+                store.removeLatestTurnIfClean(editTargetId, draftOpIds)
+            }
             runtime.send(request, attachments, forceWebSearch = (mode == ComposerMode.WEB_SEARCH))
             withContext(Dispatchers.Main) {
                 if(input.trim() == message) input = ""
                 replyQuote = ""
+                editingUserEventId = null
                 composerMode = ComposerMode.CHAT
                 pendingAttachments = emptyList()
                 pendingOwnedIds.clear()
                 attachmentMessage = null
             }
         }
+    }
+
+    fun beginEditUserMessage(event: JsonObject) {
+        if (busy || diagnosing || runtime.isChatBusy()) return
+        editingUserEventId = event.str("id")
+        replyQuote = ""
+        composerMode = ComposerMode.CHAT
+        input = event.str("content")
+        // Do not register existing history assets in pendingOwnedIds so removing one from composer never deletes the archive copy.
+        pendingOwnedIds.clear()
+        pendingAttachments = AttachmentAsset.fromEvent(event)
+        tab = 0
+    }
+
+    fun cancelEditUserMessage() {
+        editingUserEventId = null
+        input = ""
+        pendingAttachments = emptyList()
+        pendingOwnedIds.clear()
+    }
+
+    fun regenerateMessage(eventId: String) = action {
+        require(!runtime.isChatBusy()) { "请等待当前回复完成后再重新生成" }
+        runtime.regenerateFromReply(eventId)
+    }
+
+    fun deleteChatItem(rawRange: IntRange) = action {
+        require(!runtime.isChatBusy()) { "请等待当前回复完成后再删除消息" }
+        val draftOpIds = runtime.personalStore.allDrafts().mapNotNull { it.operationId.takeIf(String::isNotBlank) }.toSet()
+        store.deleteChatEventsInRange(rawRange, draftOpIds)
     }
     fun importAttachments(uris: List<Uri>) = importPickerItems(uris.map {
         AttachmentPickerItem(it, name = "", mime = "", size = 0, modified = 0, isImage = false)
@@ -1898,6 +1938,20 @@ internal class LocalViewModel @JvmOverloads constructor(app: Application, val ru
         val result = runtime.personalStore.confirm(id, facts, awards)
         withContext(Dispatchers.Main) {
             attachmentMessage = if(result.status == "confirmed") "所选资料已确认入库，获奖与佐证 Wiki 索引已更新。"
+            else "所选资料已入库；未勾选候选仍保留在待确认列表。"
+        }
+    }
+    fun confirmPersonalDraftWithEdits(
+        id: String,
+        facts: List<ProfileFactCandidate>,
+        awards: List<AwardCandidate>,
+        selectedFacts: Set<Int>,
+        selectedAwards: Set<Int>,
+    ) = action {
+        runtime.personalStore.updateCandidates(id, facts, awards)
+        val result = runtime.personalStore.confirm(id, selectedFacts, selectedAwards)
+        withContext(Dispatchers.Main) {
+            attachmentMessage = if (result.status == "confirmed") "所选资料已确认入库，获奖与佐证 Wiki 索引已更新。"
             else "所选资料已入库；未勾选候选仍保留在待确认列表。"
         }
     }

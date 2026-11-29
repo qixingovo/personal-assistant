@@ -10,22 +10,35 @@ import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.webkit.WebView
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import java.util.Locale
 
 /** #1 System Share Target payload extracted from ACTION_SEND / ACTION_SEND_MULTIPLE. */
@@ -235,10 +248,151 @@ internal object FollowUpSuggester {
                 listOf("好的，提前半小时设个闹钟", "记成待办并提前提醒我")
             Regex("待办|日程|安排|计划|闹钟").containsMatchIn(t) ->
                 listOf("帮我按优先级排个顺序", "检查一下和系统日历有没有冲突")
+            Regex("获奖|奖项|[一二三特]等奖|金奖|银奖|铜奖|奖学金|获奖名单|成绩（初稿）").containsMatchIn(t) ->
+                listOf("记录下这个奖项到获奖与佐证", "提取其中的个人与获奖信息")
             Regex("论文|报告|总结|要点|大纲").containsMatchIn(t) ->
                 listOf("提炼成 3 条核心结论", "转成结构化表格输出")
             else ->
                 listOf("展开说说具体步骤", "精简成 3 条要点")
+        }
+    }
+}
+
+internal data class ChatLiveProgressState(
+    val active: Boolean = false,
+    val stageLabel: String = "",
+    val streamingReply: String = "",
+    val startedAtMillis: Long = 0L,
+)
+
+/** Process-wide UI telemetry for the active chat turn (thinking stage + streamed prose). */
+internal object ChatLiveProgressBus {
+    private val gate = Any()
+    private val _state = MutableStateFlow(ChatLiveProgressState())
+    val state: StateFlow<ChatLiveProgressState> = _state.asStateFlow()
+
+    fun start(stage: String) = synchronized(gate) {
+        _state.value = ChatLiveProgressState(
+            active = true,
+            stageLabel = stage,
+            streamingReply = "",
+            startedAtMillis = System.currentTimeMillis(),
+        )
+    }
+
+    fun updateStage(stage: String) = synchronized(gate) {
+        val current = _state.value
+        if (!current.active) {
+            _state.value = ChatLiveProgressState(
+                active = true,
+                stageLabel = stage,
+                streamingReply = "",
+                startedAtMillis = System.currentTimeMillis(),
+            )
+        } else {
+            _state.value = current.copy(stageLabel = stage)
+        }
+    }
+
+    fun appendChunk(delta: String) = synchronized(gate) {
+        if (delta.isEmpty()) return@synchronized
+        val current = _state.value
+        val nextReply = current.streamingReply + delta
+        val nextStage = if (current.streamingReply.isEmpty()) "正在生成回复…" else current.stageLabel
+        _state.value = current.copy(
+            active = true,
+            stageLabel = nextStage,
+            streamingReply = nextReply,
+            startedAtMillis = if (current.startedAtMillis > 0L) current.startedAtMillis else System.currentTimeMillis(),
+        )
+    }
+
+    fun clear() = synchronized(gate) {
+        _state.value = ChatLiveProgressState()
+    }
+}
+
+@Composable
+internal fun LiveThinkingOrStreamingBubble(
+    live: ChatLiveProgressState,
+    onCancel: () -> Unit,
+) {
+    var elapsedMs by remember(live.startedAtMillis) { mutableLongStateOf(0L) }
+    LaunchedEffect(live.startedAtMillis, live.active) {
+        if (live.active) {
+            val base = if (live.startedAtMillis > 0L) live.startedAtMillis else System.currentTimeMillis()
+            while (true) {
+                elapsedMs = (System.currentTimeMillis() - base).coerceAtLeast(0L)
+                delay(120L)
+            }
+        }
+    }
+    val pulseTransition = rememberInfiniteTransition(label = "thinkingDotPulse")
+    val dotAlpha by pulseTransition.animateFloat(
+        initialValue = 0.35f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 700),
+            repeatMode = RepeatMode.Reverse,
+        ),
+        label = "thinkingDotAlpha",
+    )
+    val secondsLabel = String.format(Locale.US, "%.1fs", elapsedMs / 1000.0)
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 5.dp),
+        horizontalArrangement = Arrangement.Start,
+    ) {
+        Surface(
+            modifier = Modifier.fillMaxWidth(0.92f).widthIn(max = 560.dp),
+            shape = RoundedCornerShape(topStart = 6.dp, topEnd = 18.dp, bottomStart = 18.dp, bottomEnd = 18.dp),
+            color = TodayPalette.CardPure,
+            border = BorderStroke(1.dp, TodayPalette.BorderSoft),
+        ) {
+            Column(
+                modifier = Modifier.padding(horizontal = 15.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(8.dp)
+                            .alpha(dotAlpha)
+                            .background(TodayPalette.Primary, CircleShape),
+                    )
+                    Text(
+                        text = live.stageLabel.ifBlank { "正在思考…" },
+                        style = MaterialTheme.typography.labelLarge,
+                        color = TodayPalette.Primary,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Text(
+                        text = secondsLabel,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = TodayPalette.Muted,
+                    )
+                    TextButton(
+                        onClick = onCancel,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                        modifier = Modifier.defaultMinSize(minHeight = 28.dp),
+                    ) {
+                        Text("停止", fontSize = 12.sp, color = TodayPalette.Muted)
+                    }
+                }
+                if (live.streamingReply.isNotBlank()) {
+                    HorizontalDivider(color = TodayPalette.BorderSoft)
+                    val body = remember(live.streamingReply) {
+                        DeepSeekWebTools.splitSourcesFooter(live.streamingReply).body
+                    }
+                    ReadableMarkdown(body)
+                }
+            }
         }
     }
 }

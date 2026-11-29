@@ -43,6 +43,7 @@ internal data class PersonalDraft(
     val sourceLabel: String,
     val facts: List<ProfileFactCandidate>,
     val awards: List<AwardCandidate>,
+    val operationId: String = "",
 )
 
 internal data class AwardRecord(
@@ -78,12 +79,27 @@ internal class PersonalStore(context: Context, private val store: LocalStore, pr
         } else if(!temporary.renameTo(target)) throw AttachmentException("资料草稿保存失败")
     }
 
-    fun newDraft(facts: List<ProfileFactCandidate>, awards: List<AwardCandidate>, sourceLabel: String): PersonalDraft =
-        PersonalDraft(UUID.randomUUID().toString(), Instant.now().toString(), "pending", sourceLabel.take(300), facts, awards)
+    fun newDraft(
+        facts: List<ProfileFactCandidate>,
+        awards: List<AwardCandidate>,
+        sourceLabel: String,
+        operationId: String = "",
+    ): PersonalDraft =
+        PersonalDraft(UUID.randomUUID().toString(), Instant.now().toString(), "pending", sourceLabel.take(300), facts, awards, operationId)
             .also { saveDraft(it) }
 
+    fun allDrafts(): List<PersonalDraft> = drafts()
     fun pending(): List<PersonalDraft> = drafts().filter { it.status == "pending" && (it.facts.isNotEmpty() || it.awards.isNotEmpty()) }
     fun draft(id: String): PersonalDraft = readDraft(File(draftRoot, "$id.json"))
+
+    fun updateCandidates(id: String, facts: List<ProfileFactCandidate>, awards: List<AwardCandidate>): PersonalDraft {
+        val current = draft(id)
+        require(current.status == "pending") { "该资料草稿已处理" }
+        require(facts.size == current.facts.size && awards.size == current.awards.size) { "草稿字段数量不匹配" }
+        val updated = current.copy(facts = facts, awards = awards)
+        saveDraft(updated)
+        return updated
+    }
 
     fun dismiss(id: String) {
         val current = draft(id)
@@ -337,6 +353,7 @@ internal object PersonalExtractionCodec {
 
 private fun draftToJson(draft: PersonalDraft): JsonObject = buildJsonObject {
     put("id", draft.id); put("created_at", draft.createdAt); put("status", draft.status); put("source_label", draft.sourceLabel)
+    if (draft.operationId.isNotBlank()) put("operation_id", draft.operationId)
     put("profile", JsonArray(draft.facts.map { fact -> buildJsonObject {
         put("field", fact.field); put("value", fact.value); put("evidence_ids", JsonArray(fact.evidenceIds.map(::JsonPrimitive)))
         put("source", fact.source); put("confidence", fact.confidence)
@@ -361,5 +378,6 @@ private fun draftFromJson(root: JsonObject): PersonalDraft {
             AwardCandidate(it.text("title"), it.text("level"), it.text("issuer"), it.text("date"), it.text("recipient"),
                 it.text("description"), it.evidence(), it.text("source"), it.confidence())
         },
+        operationId = root.text("operation_id"),
     )
 }

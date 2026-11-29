@@ -370,6 +370,8 @@ internal fun LocalApp(
                 actionsEnabled = !m.busy && !m.diagnosing && m.data.str("chatStatus", "idle") !in active,
                 replyQuote = m.replyQuote,
                 onClearReplyQuote = { m.replyQuote = "" },
+                editingMessageActive = m.editingUserEventId != null,
+                onCancelEditingMessage = m::cancelEditUserMessage,
             ) }) { inset -> Column(Modifier.fillMaxSize().padding(inset)) {
                 m.error?.let { error ->
                     Surface(
@@ -516,7 +518,8 @@ internal fun LocalApp(
                     4 -> DiaryPage(m.store) { m.error = it }
                     0 -> Chat(m, { settings = true }, { m.selectedTask = null; workTab = 1; m.tab = 2 }, chatItems, chatList, chatPositioned || chatItems.isEmpty(),
                         onOpenAttachment = { viewingAttachment = it }, onViewportHeight = { chatViewportHeight = it },
-                        onPreviewHtml = { raw -> m.cardBridgeNotice = ""; activeCard = InteractiveCardExtractor.extractPrimaryCard(raw) }, onQuoteReply = { m.replyQuote = it }) { revealBottomToken++ }
+                        onPreviewHtml = { raw -> m.cardBridgeNotice = ""; activeCard = InteractiveCardExtractor.extractPrimaryCard(raw) }, onQuoteReply = { m.replyQuote = it },
+                        onReviewDraft = { reviewingPersonalDraft = it }) { revealBottomToken++ }
                     1 -> Today(m, { newItem = "todo" }, { briefingEditor = true }, briefingVersion, requestNotificationPermission, { connectorsHub = true }, { widgetManager = true }, { card -> m.cardBridgeNotice = ""; activeCard = card }, { timetableHub = true })
                     2 -> Work(m, workTab, { workTab = it }, requestNotificationPermission, { routineTemplates = true })
                     else -> Library(m, { newItem = "file" }, { export.launch("personal-assistant-backup.zip") }, { if(m.dirty) discard = { m.closeFile() } else m.closeFile() }, { move -> if(m.dirty) discard = move else move() }, { searching = true }, { reviewingPersonalDraft = it }, { m.tab = 0 }, { connectorsHub = true })
@@ -673,11 +676,16 @@ internal fun LocalApp(
         if(attachmentPicker) AttachmentPickerDialog(m.pendingAttachments.size, onDismiss = { attachmentPicker = false }, onImport = {
             attachmentPicker = false; m.importPickerItems(it)
         })
-        m.personalDrafts.firstOrNull { it.id == reviewingPersonalDraft }?.let { draft ->
+        val personalDraftTarget = m.allPersonalDrafts.firstOrNull { it.id == reviewingPersonalDraft }
+        personalDraftTarget?.let { draft ->
             PersonalDraftDialog(draft, m.runtime.personalStore, m.busy,
                 onConfirm = { facts, awards -> m.confirmPersonalDraft(draft.id, facts, awards); reviewingPersonalDraft = null },
                 onDismissDraft = { m.dismissPersonalDraft(draft.id); reviewingPersonalDraft = null },
-                onClose = { reviewingPersonalDraft = null })
+                onClose = { reviewingPersonalDraft = null },
+                onConfirmWithEdits = { facts, awards, selFacts, selAwards ->
+                    m.confirmPersonalDraftWithEdits(draft.id, facts, awards, selFacts, selAwards)
+                    reviewingPersonalDraft = null
+                })
         }
         if(settings) Settings(m, onOpenApiUsage = { settings = false; apiUsageHub = true }) { settings = false }
         if(newItem.isNotBlank()) NewItem(m, newItem) { newItem = "" }
@@ -736,11 +744,23 @@ private fun Chat(
     onViewportHeight: (Int) -> Unit = {},
     onPreviewHtml: (String) -> Unit = {},
     onQuoteReply: (String) -> Unit = {},
+    onReviewDraft: (String) -> Unit = {},
     onRevealBottom: () -> Unit = {},
 ) {
     val status = m.data.str("chatStatus", "idle")
     val imeOpen = WindowInsets.ime.getBottom(LocalDensity.current) > 0
     val expandedGroups = remember { mutableStateMapOf<String, Boolean>() }
+    val liveProgress by ChatLiveProgressBus.state.collectAsState()
+    val pendingProposalsByOp = remember(m.data) {
+        m.data.rows("proposals")
+            .filter { it.str("status") == "pending" && it.str("operation_id").contains(":memory:") }
+            .groupBy { it.str("operation_id").substringBefore(":memory:") }
+    }
+    LaunchedEffect(status, liveProgress.active, liveProgress.streamingReply.length / 48) {
+        if (status in active || liveProgress.active) {
+            onRevealBottom()
+        }
+    }
     Column(Modifier.fillMaxSize()) {
         if(!m.configured && !(imeOpen && items.isNotEmpty())) {
             Surface(
@@ -813,8 +833,18 @@ private fun Chat(
                             )
                         }
                         if(!(item.event.str("type") == "user" && item.event.str("content").isBlank() && eventAttachments.isNotEmpty())) {
+                            val eventType = item.event.str("type")
+                            val eventId = item.event.str("id")
+                            val turnOpId = item.event.str("operation_id").removeSuffix(":reply")
+                            val itemPendingProposals = if (eventType == "reply" && turnOpId.isNotBlank()) {
+                                pendingProposalsByOp[turnOpId].orEmpty()
+                            } else emptyList()
+                            val matchedDraft = if (eventType == "reply" && turnOpId.isNotBlank()) {
+                                m.allPersonalDrafts.firstOrNull { it.operationId == turnOpId }
+                            } else null
+                            val chatActionsReady = !m.busy && !m.diagnosing && status !in active
                             TodayMessage(
-                                type = item.event.str("type"),
+                                type = eventType,
                                 content = item.event.str("content"),
                                 notice = item.notice,
                                 onOpenTask = { id -> m.selectedTask = id; m.tab = 2 },
@@ -831,8 +861,31 @@ private fun Chat(
                                 replyOperationId = item.event.str("operation_id"),
                                 onUndoOperation = m::undoChatOperation,
                                 onOpenToday = { m.tab = 1 },
+                                pendingProposals = itemPendingProposals,
+                                onResolveProposal = m::proposal,
+                                actionsEnabled = chatActionsReady,
+                                onRegenerate = if ((eventType == "reply" || eventType == "error") && eventId.isNotBlank()) {
+                                    { m.regenerateMessage(eventId) }
+                                } else null,
+                                onEditResend = if (eventType == "user" && eventId.isNotBlank()) {
+                                    { m.beginEditUserMessage(item.event) }
+                                } else null,
+                                onDeleteMessage = if (eventType in setOf("user", "reply", "error")) {
+                                    { m.deleteChatItem(item.rawIndices) }
+                                } else null,
                             )
-                            if (itemIndex == items.lastIndex && item.event.str("type") == "reply" && status !in active) {
+                            if (matchedDraft != null) {
+                                ChatPersonalDraftCard(
+                                    draft = matchedDraft,
+                                    attachmentStore = m.runtime.attachmentStore,
+                                    busy = m.busy || status in active,
+                                    onQuickConfirm = { facts, awards -> m.confirmPersonalDraft(matchedDraft.id, facts, awards) },
+                                    onOpenEditor = { onReviewDraft(matchedDraft.id) },
+                                    onDismissDraft = { m.dismissPersonalDraft(matchedDraft.id) },
+                                    onOpenAwards = { m.tab = 3; m.openFile("awards/index.md") },
+                                )
+                            }
+                            if (itemIndex == items.lastIndex && item.event.str("type") == "reply" && status !in active && matchedDraft == null) {
                                 val followUps = remember(item.event.str("content")) { FollowUpSuggester.suggest(item.event.str("content")) }
                                 FollowUpChipsBar(
                                     suggestions = followUps,
@@ -844,6 +897,14 @@ private fun Chat(
                                 )
                             }
                         }
+                    }
+                }
+                if (status in active) {
+                    item(key = "live_thinking_bubble") {
+                        LiveThinkingOrStreamingBubble(
+                            live = liveProgress,
+                            onCancel = m::cancelChat,
+                        )
                     }
                 }
             }

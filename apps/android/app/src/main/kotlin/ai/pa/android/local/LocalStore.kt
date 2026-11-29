@@ -80,6 +80,95 @@ class LocalStore private constructor(private val root: File, private val isolate
         changeState { state -> state.with("events", appendEvent(state.array("events"), type, content, operationId, attachments)) }
     }
 
+    private fun turnHasPersistedSideEffectsLocked(
+        state: JsonObject,
+        userEventId: String,
+        extraDraftOpIds: Set<String> = emptySet(),
+    ): Boolean {
+        if (userEventId.isBlank()) return false
+        if (userEventId in extraDraftOpIds) return true
+        val prefix = "$userEventId:"
+        return state.array("proposals").any { it.jsonObject.text("operation_id").startsWith(prefix) } ||
+            readTodos().any { it.text("operation_id").startsWith(prefix) } ||
+            state.array("tasks").any { it.jsonObject.text("operation_id").startsWith(prefix) } ||
+            (state["schedules"] as? JsonArray)?.any { it.jsonObject.text("operation_id").startsWith(prefix) } == true
+    }
+
+    /** If [userEventId] is the latest user turn and has no persisted side effects, resets its trailing output for in-place regeneration. */
+    fun resetLatestTurnForRegenerate(
+        userEventId: String,
+        extraDraftOpIds: Set<String> = emptySet(),
+    ): JsonObject? = synchronized(lock) {
+        if (userEventId.isBlank()) return@synchronized null
+        var preservedUser: JsonObject? = null
+        changeState { state ->
+            val events = state.array("events")
+            val userIdx = events.indexOfLast { it.jsonObject.text("type") == "user" }
+            if (userIdx < 0 || events[userIdx].jsonObject.text("id") != userEventId) return@changeState state
+            if (turnHasPersistedSideEffectsLocked(state, userEventId, extraDraftOpIds)) return@changeState state
+            val userObj = events[userIdx].jsonObject
+            preservedUser = userObj
+            val remainingEvents = JsonArray(events.take(userIdx + 1))
+            val remainingPlans = JsonArray(state.array("chatPlans").filterNot { it.jsonObject.text("operation_id") == userEventId })
+            state.with("events", remainingEvents)
+                .with("chatPlans", remainingPlans)
+                .with("chatStatus", JsonPrimitive("idle"))
+                .with("error", JsonPrimitive(""))
+        }
+        preservedUser
+    }
+
+    /** If [userEventId] is the latest user turn and has no persisted side effects, removes that turn cleanly before resending an edited message. */
+    fun removeLatestTurnIfClean(
+        userEventId: String,
+        extraDraftOpIds: Set<String> = emptySet(),
+    ): Boolean = synchronized(lock) {
+        if (userEventId.isBlank()) return@synchronized false
+        var removed = false
+        changeState { state ->
+            val events = state.array("events")
+            val userIdx = events.indexOfLast { it.jsonObject.text("type") == "user" }
+            if (userIdx < 0 || events[userIdx].jsonObject.text("id") != userEventId) return@changeState state
+            if (turnHasPersistedSideEffectsLocked(state, userEventId, extraDraftOpIds)) return@changeState state
+            removed = true
+            val remainingEvents = JsonArray(events.take(userIdx))
+            val remainingPlans = JsonArray(state.array("chatPlans").filterNot { it.jsonObject.text("operation_id") == userEventId })
+            state.with("events", remainingEvents)
+                .with("chatPlans", remainingPlans)
+                .with("chatStatus", JsonPrimitive("idle"))
+                .with("error", JsonPrimitive(""))
+        }
+        removed
+    }
+
+    /** Deletes a display item's raw event slice from chat history without altering already saved documents/todos. */
+    fun deleteChatEventsInRange(
+        rawIndices: IntRange,
+        extraDraftOpIds: Set<String> = emptySet(),
+    ): Unit = synchronized(lock) {
+        changeState { state ->
+            val events = state.array("events")
+            val removedUserIds = mutableSetOf<String>()
+            val kept = events.mapIndexedNotNull { idx, elem ->
+                if (idx in rawIndices) {
+                    val obj = elem.jsonObject
+                    if (obj.text("type") == "user") removedUserIds += obj.text("id")
+                    null
+                } else elem
+            }
+            val cleanRemoved = removedUserIds.filter { uid ->
+                !turnHasPersistedSideEffectsLocked(state, uid, extraDraftOpIds) &&
+                    kept.none { it.jsonObject.text("operation_id").startsWith("$uid:") }
+            }.toSet()
+            val nextPlans = if (cleanRemoved.isEmpty()) {
+                state.array("chatPlans")
+            } else {
+                JsonArray(state.array("chatPlans").filterNot { it.jsonObject.text("operation_id") in cleanRemoved })
+            }
+            state.with("events", JsonArray(kept)).with("chatPlans", nextPlans)
+        }
+    }
+
     /** Payload is an opaque immutable runtime plan; it may contain personal data, never credentials. */
     fun saveChatPlan(operationId: String, payload: JsonObject): JsonObject = synchronized(lock) {
         require(operationId.isNotEmpty()) { "Chat plan operation id is required" }

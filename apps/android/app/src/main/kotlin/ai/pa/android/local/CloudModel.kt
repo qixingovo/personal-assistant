@@ -173,6 +173,189 @@ class CloudModel internal constructor(private val settings: ModelSettings, priva
         return content
     }
 
+    /**
+     * Streams plain-text HTTPS completions over SSE when supported by the provider, falling back
+     * seamlessly to non-streaming JSON or non-HTTPS synthetic fixtures.
+     */
+    suspend fun completeStreaming(
+        config: ModelConfig,
+        messages: List<Message>,
+        scene: String = "chat",
+        onDelta: (String) -> Unit,
+    ): String {
+        if (!config.endpoint.trim().startsWith("https://", ignoreCase = true)) {
+            val result = complete(config, messages, jsonObject = false, taskOutput = false, scene = scene)
+            if (result.isNotEmpty()) onDelta(result)
+            return result
+        }
+        val startNs = System.nanoTime()
+        return try {
+            val streamed = exchangeStreaming(config, messages, onDelta)
+            val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
+            val syntheticRoot = streamed.usage?.let { usage -> buildJsonObject { put("usage", usage) } }
+            runCatching { ApiUsageStore(settings.appContext).recordUsage(scene, config.model, syntheticRoot, elapsedMs, success = true, httpStatus = 200) }
+            streamed.content
+        } catch (e: CloudException) {
+            val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
+            val code = Regex("HTTP\\s+(\\d{3})").find(e.message.orEmpty())?.groupValues?.get(1)?.toIntOrNull() ?: 0
+            runCatching { ApiUsageStore(settings.appContext).recordUsage(scene, config.model, null, elapsedMs, success = false, httpStatus = code) }
+            throw e
+        }
+    }
+
+    private data class StreamedResult(val content: String, val usage: JsonObject? = null)
+
+    private suspend fun exchangeStreaming(
+        config: ModelConfig,
+        messages: List<Message>,
+        onDelta: (String) -> Unit,
+    ): StreamedResult {
+        require(config.configured) { "请先配置模型服务与 API Key，再显式重试" }
+        val base = settings.validate(config)
+        val url = base.newBuilder().addPathSegments("chat/completions").build()
+        check(url.host == base.host && url.scheme == base.scheme && url.port == base.port)
+        val basePayload = cloudRequestPayload(config, messages, jsonObject = false)
+        val streamPayload = buildJsonObject {
+            basePayload.forEach { (k, v) -> put(k, v) }
+            put("stream", true)
+            if (base.host == "api.deepseek.com") {
+                put("stream_options", buildJsonObject { put("include_usage", true) })
+            }
+        }
+        val request = Request.Builder().url(url)
+            .header("Authorization", "Bearer ${config.apiKey}")
+            .header("Accept", "text/event-stream, application/json")
+            .post(streamPayload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+            .build()
+        val call = client.newCall(request)
+        return suspendCancellableCoroutine { continuation ->
+            continuation.invokeOnCancellation { call.cancel() }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (!continuation.isActive) return
+                    continuation.resumeWithException(if (e is CloudException) e else transportFailure(e))
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    response.use { result ->
+                        if (!continuation.isActive) return
+                        try {
+                            if (!result.isSuccessful) {
+                                val message = when (result.code) {
+                                    in 300..399 -> "模型服务返回重定向，已终止以保护密钥；请填写最终 API 基础地址"
+                                    401, 403 -> "模型服务鉴权失败，请检查 API Key 与模型权限"
+                                    402 -> "模型服务要求付费（HTTP 402）；请先检查余额、额度和计费配置"
+                                    429 -> "模型服务返回请求限制（HTTP 429）；请检查频率限制和剩余额度，再决定是否重试"
+                                    400, 422 -> "模型服务未接受请求（HTTP ${result.code}），请检查模型与接口兼容性"
+                                    else -> "模型服务请求失败（HTTP ${result.code}），请显式重试"
+                                }
+                                throw CloudException(message)
+                            }
+                            val body = result.body ?: throw CloudException("模型服务返回空响应")
+                            val contentType = result.header("Content-Type").orEmpty().lowercase()
+                            val source = body.source()
+                            if (!contentType.contains("event-stream")) {
+                                val maxBytes = 2L * 1024 * 1024
+                                if (source.request(maxBytes + 1) || source.buffer.size > maxBytes) {
+                                    throw CloudException("模型响应过大，已停止读取")
+                                }
+                                val root = Json.parseToJsonElement(source.readUtf8()) as? JsonObject
+                                    ?: throw CloudException("模型响应不是对象，请检查服务兼容性")
+                                val first = (root["choices"] as? JsonArray)?.firstOrNull() as? JsonObject
+                                val finish = (first?.get("finish_reason") as? JsonPrimitive)?.contentOrNull
+                                validateFinishReason(finish)
+                                val msg = first?.get("message") as? JsonObject
+                                val text = (msg?.get("content") as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
+                                    ?: throw missingContentException(msg, false, messages, root)
+                                onDelta(text)
+                                if (continuation.isActive) continuation.resume(StreamedResult(text, root["usage"] as? JsonObject))
+                                return
+                            }
+
+                            val buffer = StringBuilder()
+                            var finishReason: String? = null
+                            var sawReasoning = false
+                            var usageObj: JsonObject? = null
+                            var totalReadBytes = 0L
+                            val maxStreamBytes = 4L * 1024 * 1024
+                            while (continuation.isActive) {
+                                val line = source.readUtf8Line() ?: break
+                                totalReadBytes += line.length + 1L
+                                if (totalReadBytes > maxStreamBytes) {
+                                    throw CloudException("模型流式响应过大，已停止读取")
+                                }
+                                val trimmed = line.trim()
+                                if (trimmed.isEmpty() || trimmed.startsWith(':')) continue
+                                if (!trimmed.startsWith("data:", ignoreCase = true)) continue
+                                val data = trimmed.substring(5).trim()
+                                if (data == "[DONE]") break
+                                val chunk = runCatching { Json.parseToJsonElement(data) as? JsonObject }.getOrNull() ?: continue
+                                (chunk["usage"] as? JsonObject)?.let { usageObj = it }
+                                val choice = (chunk["choices"] as? JsonArray)?.firstOrNull() as? JsonObject ?: continue
+                                (choice["finish_reason"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }?.let {
+                                    finishReason = it
+                                }
+                                val delta = choice["delta"] as? JsonObject ?: continue
+                                val piece = (delta["content"] as? JsonPrimitive)?.contentOrNull
+                                if (!piece.isNullOrEmpty()) {
+                                    buffer.append(piece)
+                                    onDelta(piece)
+                                }
+                                val reasoningPiece = (delta["reasoning_content"] as? JsonPrimitive)?.contentOrNull
+                                if (!reasoningPiece.isNullOrBlank()) sawReasoning = true
+                            }
+                            if (!continuation.isActive) return
+                            validateFinishReason(finishReason)
+                            val finalText = buffer.toString()
+                            if (finalText.isBlank()) {
+                                throw CloudException(
+                                    if (sawReasoning) "模型仅返回思考内容，最终答案为空；本轮操作未执行"
+                                    else "模型服务响应缺少最终文本内容",
+                                )
+                            }
+                            continuation.resume(StreamedResult(finalText, usageObj))
+                        } catch (e: Exception) {
+                            if (continuation.isActive) {
+                                continuation.resumeWithException(
+                                    when (e) {
+                                        is CloudException -> e
+                                        is IOException -> transportFailure(e)
+                                        else -> CloudException("模型响应解析失败，请检查服务兼容性")
+                                    },
+                                )
+                            }
+                        }
+                    }
+                }
+            })
+        }
+    }
+
+    private fun validateFinishReason(finish: String?) {
+        when (finish) {
+            "length" -> throw CloudException("模型输出被长度上限截断，本轮操作未执行；请缩短要求后显式重试")
+            "content_filter" -> throw CloudException("模型服务中止了输出（content_filter），本轮操作未执行；请检查服务端状态")
+            in setOf("aborted", "insufficient_system_resource", "tool_calls") ->
+                throw CloudException("模型服务未完成最终输出（$finish），本轮操作未执行；请显式重试")
+        }
+    }
+
+    private fun missingContentException(
+        message: JsonObject?,
+        jsonObject: Boolean,
+        messages: List<Message>,
+        root: JsonObject,
+    ): CloudException = CloudException(
+        when {
+            !(message?.get("reasoning_content") as? JsonPrimitive)?.contentOrNull.isNullOrBlank() ->
+                "模型仅返回思考内容，最终答案为空；本轮操作未执行"
+            jsonObject -> "模型返回空白 JSON 正文，未生成可用答案；本轮操作未执行，未自动重发"
+            else -> "模型服务响应缺少最终文本内容"
+        } + "\n当前请求统计：\n" +
+            "message_count=${messages.size}, system_chars=${messages.filter { it.role == "system" }.sumOf { it.content.length }}, assistant_turns=${messages.count { it.role == "assistant" }}\n" +
+            cloudDiagnosticSummary(root, jsonObject, 0).substringAfter("\n"),
+    )
+
     /** Explicit probes use saved configuration, fixed inputs, no history and no local writes. */
     suspend fun diagnose(config: ModelConfig, jsonObject: Boolean): String {
         val messages = if (jsonObject) listOf(
