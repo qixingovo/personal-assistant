@@ -354,6 +354,8 @@ internal fun LocalApp(
                         agentName = m.agentProfile.name,
                         avatarStyle = m.agentProfile.avatarStyle,
                         onOpenAgentProfile = if(!settingsHome) ({ clearSubScreens(); agentProfileHub = true }) else null,
+                        onNewTopic = if(!settingsHome && m.tab == 0) ({ m.startNewTopic { revealBottomToken++ } }) else null,
+                        newTopicEnabled = !m.busy && !m.diagnosing && m.data.str("chatStatus", "idle") !in active && chatEvents.isNotEmpty(),
                     )
                 }
             } }, bottomBar = { TodayDock(
@@ -372,6 +374,7 @@ internal fun LocalApp(
                 onClearReplyQuote = { m.replyQuote = "" },
                 editingMessageActive = m.editingUserEventId != null,
                 onCancelEditingMessage = m::cancelEditUserMessage,
+                onNewTopic = if(!settingsHome && m.tab == 0 && chatEvents.isNotEmpty()) ({ m.startNewTopic { revealBottomToken++ } }) else null,
             ) }) { inset -> Column(Modifier.fillMaxSize().padding(inset)) {
                 m.error?.let { error ->
                     Surface(
@@ -751,6 +754,11 @@ private fun Chat(
     val imeOpen = WindowInsets.ime.getBottom(LocalDensity.current) > 0
     val expandedGroups = remember { mutableStateMapOf<String, Boolean>() }
     val liveProgress by ChatLiveProgressBus.state.collectAsState()
+    val segmentVersion by ConversationSegmentBus.version.collectAsState()
+    val chatEvents = remember(m.data) { m.data.rows("events") }
+    val boundariesByAfterId = remember(chatEvents, segmentVersion) {
+        ConversationSegmentEngine.computeBoundaries(chatEvents, m.runtime.segmentStore.boundariesMap())
+    }
     val pendingProposalsByOp = remember(m.data) {
         m.data.rows("proposals")
             .filter { it.str("status") == "pending" && it.str("operation_id").contains(":memory:") }
@@ -896,6 +904,17 @@ private fun Chat(
                                     },
                                 )
                             }
+                        }
+                        val tailEventId = chatEvents.getOrNull(item.rawIndices.last)?.str("id").orEmpty()
+                        val boundary = boundariesByAfterId[tailEventId]
+                        if (boundary != null) {
+                            ChatSegmentDividerAndCard(
+                                boundary = boundary,
+                                busy = m.busy || status in active,
+                                onToggleBridge = { bridged -> m.toggleSegmentBridge(tailEventId, bridged, boundary) },
+                                onConfirmCandidates = { ids -> m.confirmSegmentMemoryCandidates(tailEventId, ids) },
+                                onDismissCandidates = { m.dismissSegmentMemoryCandidates(tailEventId) },
+                            )
                         }
                     }
                 }

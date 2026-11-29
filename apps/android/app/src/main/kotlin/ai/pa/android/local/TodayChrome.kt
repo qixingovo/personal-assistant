@@ -118,6 +118,8 @@ internal fun TodayHeader(
     agentName: String = "个人助理",
     avatarStyle: String = "sprout",
     onOpenAgentProfile: (() -> Unit)? = null,
+    onNewTopic: (() -> Unit)? = null,
+    newTopicEnabled: Boolean = true,
 ) {
     Row(
         modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp).padding(horizontal = 12.dp, vertical = 4.dp),
@@ -168,12 +170,39 @@ internal fun TodayHeader(
                 }
             }
         }
-        if (onSearch != null) {
-            HeaderCircleButton(
-                onClick = onSearch,
-                contentDescription = "搜索",
-            ) {
-                Icon(Icons.Default.Search, contentDescription = "搜索", tint = TodayPalette.Ink, modifier = Modifier.size(19.dp))
+        if (onNewTopic != null || onSearch != null) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (onNewTopic != null) {
+                    IconButton(
+                        onClick = onNewTopic,
+                        enabled = newTopicEnabled,
+                        modifier = Modifier.size(42.dp),
+                    ) {
+                        Surface(
+                            modifier = Modifier.size(34.dp).semantics { contentDescription = "换个话题" },
+                            shape = CircleShape,
+                            color = Color.White.copy(alpha = 0.88f),
+                            border = BorderStroke(1.dp, TodayPalette.BorderSubtle),
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Text(
+                                    "✦",
+                                    color = if (newTopicEnabled) TodayPalette.Primary else TodayPalette.Muted,
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
+                        }
+                    }
+                }
+                if (onSearch != null) {
+                    HeaderCircleButton(
+                        onClick = onSearch,
+                        contentDescription = "搜索",
+                    ) {
+                        Icon(Icons.Default.Search, contentDescription = "搜索", tint = TodayPalette.Ink, modifier = Modifier.size(19.dp))
+                    }
+                }
             }
         } else {
             Spacer(Modifier.size(48.dp))
@@ -232,7 +261,11 @@ private fun TodayAvatar() {
 }
 
 @Composable
-private fun ComposerQuickActionsPopup(onDismiss: () -> Unit, onSelect: (ComposerMode) -> Unit) {
+private fun ComposerQuickActionsPopup(
+    onDismiss: () -> Unit,
+    onSelect: (ComposerMode) -> Unit,
+    onNewTopic: (() -> Unit)? = null,
+) {
     val offsetY = with(LocalDensity.current) { (-64).dp.roundToPx() }
     Popup(
         offset = IntOffset(0, offsetY),
@@ -259,6 +292,17 @@ private fun ComposerQuickActionsPopup(onDismiss: () -> Unit, onSelect: (Composer
                             modifier = Modifier.heightIn(min = 44.dp)
                                 .semantics { contentDescription = "设为${mode.label}状态" },
                         ) { Text(mode.label, color = TodayPalette.Primary, fontSize = 12.sp, maxLines = 1, softWrap = false) }
+                    }
+                    if (onNewTopic != null) {
+                        TextButton(
+                            onClick = {
+                                onDismiss()
+                                onNewTopic()
+                            },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                            modifier = Modifier.heightIn(min = 44.dp)
+                                .semantics { contentDescription = "开启新对话段" },
+                        ) { Text("✦ 换话题", color = TodayPalette.Primary, fontSize = 12.sp, fontWeight = FontWeight.Medium, maxLines = 1, softWrap = false) }
                     }
                 }
                 IconButton(onClick = onDismiss, modifier = Modifier.size(40.dp).semantics { contentDescription = "关闭快捷功能" }) {
@@ -290,6 +334,7 @@ internal fun TodayDock(
     onClearReplyQuote: () -> Unit = {},
     editingMessageActive: Boolean = false,
     onCancelEditingMessage: () -> Unit = {},
+    onNewTopic: (() -> Unit)? = null,
 ) {
     val imeOpen = WindowInsets.ime.getBottom(LocalDensity.current) > 0
     val compactTabs = imeOpen && showComposer
@@ -449,6 +494,7 @@ internal fun TodayDock(
                 if(quickActionsOpen) ComposerQuickActionsPopup(
                     onDismiss = { quickActionsOpen = false },
                     onSelect = { mode -> onComposerModeChange(mode); quickActionsOpen = false },
+                    onNewTopic = onNewTopic,
                 )
                 }
                 Spacer(Modifier.height(if (compactTabs) 3.dp else 6.dp))

@@ -1864,6 +1864,87 @@ internal class LocalViewModel @JvmOverloads constructor(app: Application, val ru
         val draftOpIds = runtime.personalStore.allDrafts().mapNotNull { it.operationId.takeIf(String::isNotBlank) }.toSet()
         store.deleteChatEventsInRange(rawRange, draftOpIds)
     }
+
+    fun startNewTopic(onStarted: () -> Unit = {}) {
+        if (busy || diagnosing || runtime.isChatBusy()) return
+        viewModelScope.launch {
+            val (started, tailId) = withContext(Dispatchers.IO) {
+                val ok = runtime.startNewTopicSegment()
+                val tail = store.snapshot().rows("events").lastOrNull()?.str("id").orEmpty()
+                ok to tail
+            }
+            if (started) {
+                replyQuote = ""
+                if (editingUserEventId != null) {
+                    editingUserEventId = null
+                    input = ""
+                    pendingAttachments = emptyList()
+                    pendingOwnedIds.clear()
+                }
+                refresh()
+                onStarted()
+                if (tailId.isNotBlank()) {
+                    showUndoToast("已开启新话题，上文已隔离并归档", "续接上文") {
+                        dismissUndoToast()
+                        toggleSegmentBridge(tailId, true)
+                    }
+                }
+            } else {
+                showUndoToast("当前已是新话题起点", "知道了") { dismissUndoToast() }
+            }
+        }
+    }
+
+    fun toggleSegmentBridge(afterEventId: String, bridged: Boolean, fallbackBoundary: SegmentBoundaryRecord? = null) {
+        if (afterEventId.isBlank() || busy) return
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) {
+                runtime.segmentStore.setBridged(afterEventId, bridged, fallbackBoundary)
+            }
+        }
+    }
+
+    fun confirmSegmentMemoryCandidates(afterEventId: String, selectedIds: Set<String>) {
+        if (afterEventId.isBlank() || selectedIds.isEmpty() || busy) return
+        action {
+            val boundary = runtime.segmentStore.boundariesMap()[afterEventId] ?: return@action
+            val selected = boundary.candidates.filter { it.id in selectedIds }
+            var applied = 0
+            selected.forEach { cand ->
+                val doc = runCatching { store.readFile(cand.path) }.getOrNull()
+                val before = doc?.str("content").orEmpty()
+                val activeBefore = stripMemoryHistory(before)
+                val delta = MemoryIntent.delta(activeBefore, cand.content)
+                if (delta.isNotBlank()) {
+                    val rev = doc?.str("revision")?.takeIf { it.isNotBlank() }
+                    store.applyExplicitMemory(
+                        cand.path,
+                        delta,
+                        rev,
+                        "user: 对话分段沉淀确认",
+                        "seg-mem:$afterEventId:${cand.id}",
+                        cand.category,
+                    )
+                    applied++
+                }
+            }
+            runtime.segmentStore.upsertBoundary(boundary.copy(distillStatus = "confirmed"))
+            withContext(Dispatchers.Main) {
+                val msg = if (applied > 0) "已留存 $applied 条重点记忆到个人资料" else "对应记忆已存在，已标记为已留存"
+                showUndoToast(msg, "知道了") { dismissUndoToast() }
+            }
+        }
+    }
+
+    fun dismissSegmentMemoryCandidates(afterEventId: String) {
+        if (afterEventId.isBlank() || busy) return
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) {
+                val existing = runtime.segmentStore.boundariesMap()[afterEventId] ?: return@withContext
+                runtime.segmentStore.upsertBoundary(existing.copy(distillStatus = "dismissed"))
+            }
+        }
+    }
     fun importAttachments(uris: List<Uri>) = importPickerItems(uris.map {
         AttachmentPickerItem(it, name = "", mime = "", size = 0, modified = 0, isImage = false)
     })
