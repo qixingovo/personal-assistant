@@ -353,6 +353,7 @@ internal data class PhoneAgentUiState(
     val pendingConfirm: PendingHighRiskConfirm? = null,
     val mode: PhoneAgentMode = PhoneAgentMode.SCRIPT_AUTO,
     val quizContinuous: Boolean = true,
+    val quizKbScope: String = "",
     val stepProgress: String = "",
     val lastGeneratedScript: PhoneAgentPreset? = null,
     val presetsVersion: Int = 0,
@@ -770,6 +771,22 @@ internal object PhoneAgentEngine {
     fun setQuizContinuous(context: Context, continuous: Boolean) {
         PhoneAgentPresetStore(context).setQuizContinuous(continuous)
         PhoneAgentBus.update { it.copy(quizContinuous = continuous) }
+    }
+
+    fun cycleQuizKbScope(context: Context): String {
+        val store = PhoneAgentPresetStore(context)
+        val subjects = runCatching { DocumentKnowledgeBase(context).availableSubjects() }.getOrDefault(emptyList())
+        val scopes = listOf(DocumentKnowledgeBase.QUIZ_SCOPE_ALL) + subjects + listOf(DocumentKnowledgeBase.QUIZ_SCOPE_OFF)
+        val current = store.getQuizKbScope()
+        val idx = scopes.indexOf(current)
+        val next = scopes[(idx + 1) % scopes.size]
+        store.setQuizKbScope(next)
+        PhoneAgentBus.update { it.copy(quizKbScope = next) }
+        return when (next) {
+            DocumentKnowledgeBase.QUIZ_SCOPE_ALL -> "📚 全部题库"
+            DocumentKnowledgeBase.QUIZ_SCOPE_OFF -> "📚 题库关"
+            else -> "📚 $next"
+        }
     }
 
     fun stop() {
@@ -2013,6 +2030,7 @@ internal class PhoneAgentOverlayWindow(private val service: PaAccessibilityServi
     private var modeButtons: Map<PhoneAgentMode, TextView> = emptyMap()
     private var savePresetBtn: TextView? = null
     private var quizSubModeBtn: TextView? = null
+    private var quizKbScopeBtn: TextView? = null
     private var presetContainer: LinearLayout? = null
     private var lastPresetsVersion: Int = -1
     private var messagesContainer: LinearLayout? = null
@@ -2042,7 +2060,12 @@ internal class PhoneAgentOverlayWindow(private val service: PaAccessibilityServi
         }
         val presetStore = PhoneAgentPresetStore(service)
         PhoneAgentBus.syncMode(presetStore.getMode())
-        PhoneAgentBus.update { it.copy(quizContinuous = presetStore.isQuizContinuous()) }
+        PhoneAgentBus.update {
+            it.copy(
+                quizContinuous = presetStore.isQuizContinuous(),
+                quizKbScope = presetStore.getQuizKbScope(),
+            )
+        }
         lastPresetsVersion = -1
         val root = FrameLayout(service)
         val orb = buildOrbView()
@@ -2091,6 +2114,7 @@ internal class PhoneAgentOverlayWindow(private val service: PaAccessibilityServi
         panelView = null
         modeButtons = emptyMap()
         quizSubModeBtn = null
+        quizKbScopeBtn = null
         presetContainer = null
         expanded = false
         if (v != null) runCatching { wm.removeView(v) }
@@ -2161,6 +2185,25 @@ internal class PhoneAgentOverlayWindow(private val service: PaAccessibilityServi
                 }
             } else {
                 qBtn.visibility = View.GONE
+            }
+        }
+        quizKbScopeBtn?.let { kBtn ->
+            if (st.mode == PhoneAgentMode.QUIZ) {
+                kBtn.visibility = View.VISIBLE
+                val isOff = st.quizKbScope == DocumentKnowledgeBase.QUIZ_SCOPE_OFF
+                kBtn.text = when (st.quizKbScope) {
+                    DocumentKnowledgeBase.QUIZ_SCOPE_ALL -> "📚 全部题库"
+                    DocumentKnowledgeBase.QUIZ_SCOPE_OFF -> "📚 题库关"
+                    else -> "📚 ${st.quizKbScope}"
+                }
+                kBtn.setTextColor(Color.parseColor(if (isOff) "#667085" else "#6941C6"))
+                kBtn.background = GradientDrawable().apply {
+                    cornerRadius = dp(10).toFloat()
+                    setColor(Color.parseColor(if (isOff) "#F2F4F7" else "#F4EBFF"))
+                    setStroke(dp(1), Color.parseColor(if (isOff) "#D0D5DD" else "#D6BBFB"))
+                }
+            } else {
+                kBtn.visibility = View.GONE
             }
         }
         savePresetBtn?.visibility = if (!st.running && st.lastGeneratedScript != null) View.VISIBLE else View.GONE
@@ -2464,6 +2507,22 @@ internal class PhoneAgentOverlayWindow(private val service: PaAccessibilityServi
         }
         quizSubModeBtn = qSubBtn
         modeRow.addView(qSubBtn)
+
+        val kScopeBtn = TextView(service).apply {
+            text = "📚 全部题库"
+            textSize = 11f
+            visibility = View.GONE
+            setPadding(dp(8), dp(3), dp(8), dp(3))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { setMargins(dp(5), 0, 0, 0) }
+            setOnClickListener {
+                PhoneAgentEngine.cycleQuizKbScope(service)
+            }
+        }
+        quizKbScopeBtn = kScopeBtn
+        modeRow.addView(kScopeBtn)
 
         val saveBtn = TextView(service).apply {
             text = "★ 存为预设"

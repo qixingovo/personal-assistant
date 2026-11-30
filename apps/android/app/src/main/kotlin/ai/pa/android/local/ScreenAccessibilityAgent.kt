@@ -117,7 +117,12 @@ internal object ScreenPerceptionBridge {
         val prefs = AccessibilityAgentPrefs(service.applicationContext)
         val presetStore = PhoneAgentPresetStore(service.applicationContext)
         PhoneAgentBus.syncMode(presetStore.getMode())
-        PhoneAgentBus.update { it.copy(quizContinuous = presetStore.isQuizContinuous()) }
+        PhoneAgentBus.update {
+            it.copy(
+                quizContinuous = presetStore.isQuizContinuous(),
+                quizKbScope = presetStore.getQuizKbScope(),
+            )
+        }
         if (prefs.isEnabled() && prefs.isOverlayEnabled() && Settings.canDrawOverlays(service)) {
             service.showAgentOverlay(startExpanded = false)
         }

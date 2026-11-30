@@ -83,6 +83,8 @@ internal data class RichFileEntry(
     val asset: AttachmentAsset? = null,
     val assistantFile: AssistantFileRecord? = null,
     val libraryDoc: LibraryDocument? = null,
+    val matchLocator: String = "",
+    val matchSnippet: String = "",
 )
 
 internal data class RichPhotoEntry(
@@ -282,6 +284,8 @@ internal fun todaySearchCollectFiles(
     agentName: String,
     senderFilter: SearchSenderFilter,
     query: String,
+    kbAssets: List<AttachmentAsset> = emptyList(),
+    fullTextSnippets: Map<String, KbSearchSnippet> = emptyMap(),
 ): List<RichFileEntry> {
     val needle = query.trim()
     val cleanAgent = agentName.ifBlank { "个人助理" }
@@ -296,6 +300,7 @@ internal fun todaySearchCollectFiles(
             val sender = if (isUser) "我" else cleanAgent
             val badge = fileExtensionBadge(asset.name, asset.mime)
             val date = formatShortDate(asset.importedAt).ifBlank { evDate }
+            val hit = fullTextSnippets["att:${asset.id}"]
             out += RichFileEntry(
                 id = "att:${asset.id}",
                 name = asset.name,
@@ -305,8 +310,27 @@ internal fun todaySearchCollectFiles(
                 dateLabel = date,
                 isFromUser = isUser,
                 asset = asset,
+                matchLocator = hit?.locator.orEmpty(),
+                matchSnippet = hit?.excerpt.orEmpty(),
             )
         }
+    }
+
+    kbAssets.filterNot { it.isImage }.forEach { asset ->
+        if (!seenIds.add("att:${asset.id}")) return@forEach
+        val hit = fullTextSnippets["att:${asset.id}"]
+        out += RichFileEntry(
+            id = "att:${asset.id}",
+            name = asset.name,
+            extBadge = fileExtensionBadge(asset.name, asset.mime),
+            subtitle = "文档与题库库 · ${asset.kind.label}",
+            sizeLabel = PhoneFilesConnector.formatSize(asset.size),
+            dateLabel = formatShortDate(asset.importedAt),
+            isFromUser = true,
+            asset = asset,
+            matchLocator = hit?.locator.orEmpty(),
+            matchSnippet = hit?.excerpt.orEmpty(),
+        )
     }
 
     assistantFiles.forEach { rec ->
@@ -318,6 +342,7 @@ internal fun todaySearchCollectFiles(
         val isUserFile = rec.source.contains("电脑") || rec.source.contains("微信") || rec.source.contains("本机")
         val badge = fileExtensionBadge(rec.name, rec.mimeType)
         val sender = if (isUserFile) rec.source else cleanAgent
+        val hit = fullTextSnippets["af:${rec.name}"]
         out += RichFileEntry(
             id = "af:${rec.name}",
             name = rec.name,
@@ -327,11 +352,14 @@ internal fun todaySearchCollectFiles(
             dateLabel = formatMillisShortDate(rec.lastModified),
             isFromUser = isUserFile,
             assistantFile = rec,
+            matchLocator = hit?.locator.orEmpty(),
+            matchSnippet = hit?.excerpt.orEmpty(),
         )
     }
 
     documents.forEach { doc ->
         if (!seenIds.add("doc:${doc.path}")) return@forEach
+        val hit = fullTextSnippets["doc:${doc.path}"]
         out += RichFileEntry(
             id = "doc:${doc.path}",
             name = doc.title.ifBlank { doc.path },
@@ -341,10 +369,12 @@ internal fun todaySearchCollectFiles(
             dateLabel = "",
             isFromUser = false,
             libraryDoc = doc,
+            matchLocator = hit?.locator.orEmpty(),
+            matchSnippet = hit?.excerpt.orEmpty(),
         )
     }
 
-    return out.filter { entry ->
+    val filtered = out.filter { entry ->
         val senderOk = when (senderFilter) {
             SearchSenderFilter.ALL -> true
             SearchSenderFilter.USER -> entry.isFromUser
@@ -354,9 +384,17 @@ internal fun todaySearchCollectFiles(
             entry.name.contains(needle, true) ||
             entry.subtitle.contains(needle, true) ||
             entry.extBadge.contains(needle, true) ||
+            entry.matchSnippet.isNotBlank() ||
             (entry.libraryDoc?.summary?.contains(needle, true) == true)
         senderOk && queryOk
-    }.take(todaySearchLimit)
+    }
+    val ordered = if (needle.isBlank()) filtered
+    else filtered.sortedByDescending { entry ->
+        val nameBonus = if (entry.name.contains(needle, true)) 250 else 0
+        val hitScore = fullTextSnippets[entry.id]?.score ?: 0
+        nameBonus + hitScore
+    }
+    return ordered.take(todaySearchLimit)
 }
 
 internal fun todaySearchCollectPhotos(
@@ -443,6 +481,8 @@ internal fun TodaySearchPage(
 
     val context = LocalContext.current
     val attachmentStore = remember(context) { AttachmentStore(context) }
+    val kb = remember(context) { DocumentKnowledgeBase(context) }
+    val kbVersion by DocumentKbBus.version.collectAsState()
     val agentName = m.agentProfile.name.ifBlank { "个人助理" }
     val senderFilter = SearchSenderFilter.entries[senderFilterIdx.coerceIn(0, 2)]
 
@@ -452,6 +492,14 @@ internal fun TodaySearchPage(
     val documents = m.libraryDocuments
     val assistantFiles = m.assistantFiles
     val needle = query.trim()
+
+    val kbAssets by produceState<List<AttachmentAsset>>(emptyList(), kbVersion) {
+        value = withContext(Dispatchers.IO) { kb.listIndexedDocs().map { it.asset } }
+    }
+    val fullTextSnippets by produceState<Map<String, KbSearchSnippet>>(emptyMap(), needle, kbVersion, assistantFiles.size, documents.size) {
+        value = if (needle.isEmpty()) emptyMap()
+        else withContext(Dispatchers.IO) { kb.searchFilesFullText(needle, assistantFiles, documents) }
+    }
 
     val messageHits = remember(events, needle, senderFilter) {
         val raw = events.asSequence().withIndex().filter { (_, ev) ->
@@ -472,8 +520,8 @@ internal fun TodaySearchPage(
         }
     }
 
-    val fileEntries = remember(events, assistantFiles, documents, agentName, senderFilter, needle) {
-        todaySearchCollectFiles(events, assistantFiles, documents, agentName, senderFilter, needle)
+    val fileEntries = remember(events, assistantFiles, documents, agentName, senderFilter, needle, kbAssets, fullTextSnippets) {
+        todaySearchCollectFiles(events, assistantFiles, documents, agentName, senderFilter, needle, kbAssets, fullTextSnippets)
     }
 
     val linkEntries = remember(events, documents, agentName, senderFilter, needle) {
@@ -850,6 +898,33 @@ private fun SearchFileRow(entry: RichFileEntry, onClick: () -> Unit) {
                         color = TodayPalette.Muted,
                         modifier = Modifier.padding(start = 6.dp),
                     )
+                }
+            }
+            if (entry.matchSnippet.isNotBlank()) {
+                Surface(
+                    color = TodayPalette.CardSoft,
+                    shape = RoundedCornerShape(8.dp),
+                    modifier = Modifier.fillMaxWidth().padding(top = 3.dp),
+                ) {
+                    Column(Modifier.padding(horizontal = 8.dp, vertical = 5.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        if (entry.matchLocator.isNotBlank()) {
+                            Text(
+                                "正文命中 · ${entry.matchLocator}",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = TodayPalette.Primary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Text(
+                            entry.matchSnippet,
+                            fontSize = 12.sp,
+                            color = TodayPalette.InkSecondary,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
             }
         }

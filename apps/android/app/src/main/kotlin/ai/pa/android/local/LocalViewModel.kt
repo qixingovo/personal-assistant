@@ -377,6 +377,7 @@ internal class LocalViewModel @JvmOverloads constructor(app: Application, val ru
     var assistantFiles by mutableStateOf<List<AssistantFileRecord>>(emptyList()); private set
     var syncingAssistantFiles by mutableStateOf(false); private set
     var openAssistantFilesHub by mutableStateOf(false)
+    var openDocumentKbHub by mutableStateOf(false)
     var neteaseMailBusy by mutableStateOf(false); private set
     var weixinQrSession by mutableStateOf<WeixinQrStartInfo?>(null); private set
     var weixinQrHint by mutableStateOf(""); private set
@@ -1983,6 +1984,7 @@ internal class LocalViewModel @JvmOverloads constructor(app: Application, val ru
             withContext(Dispatchers.Main) {
                 pendingAttachments = existing + imported
                 pendingOwnedIds.addAll(newlyOwned)
+                DocumentKbBus.notifyChanged()
                 attachmentMessage = buildString {
                     if(imported.isNotEmpty()) append("已添加 ${imported.size} 个附件；发送时才会上传当前图片和文档节选。")
                     if(duplicates > 0) append(" 已跳过 $duplicates 个重复附件。")
@@ -2004,6 +2006,49 @@ internal class LocalViewModel @JvmOverloads constructor(app: Application, val ru
     }
     suspend fun attachmentPreview(asset: AttachmentAsset): String = withContext(Dispatchers.IO) {
         runtime.attachmentStore.previewText(asset)
+    }
+    fun removeKbDoc(asset: AttachmentAsset) = action {
+        runtime.attachmentStore.delete(asset)
+        DocumentKnowledgeBase(getApplication()).deleteMetaAndEvictCache(asset.id)
+        withContext(Dispatchers.Main) { attachmentMessage = "已移除「${asset.name}」。" }
+    }
+    fun setKbDocEnabled(id: String, enabled: Boolean) = action {
+        DocumentKnowledgeBase(getApplication()).setDocEnabled(id, enabled)
+    }
+    fun setKbDocSubject(id: String, subject: String) = action {
+        DocumentKnowledgeBase(getApplication()).setDocSubject(id, subject)
+    }
+    fun importFilesToKnowledgeBase(uris: List<Uri>, defaultSubject: String = "") {
+        if (uris.isEmpty()) return
+        action {
+            val kb = DocumentKnowledgeBase(getApplication())
+            val existingHashes = runtime.attachmentStore.list().map { it.sha256 }.toSet()
+            var added = 0
+            var duplicates = 0
+            val failures = mutableListOf<String>()
+            uris.forEach { uri ->
+                try {
+                    val asset = runtime.attachmentStore.importUri(uri)
+                    if (asset.sha256 in existingHashes) {
+                        runtime.attachmentStore.delete(asset)
+                        duplicates++
+                    } else {
+                        if (defaultSubject.isNotBlank()) kb.setDocSubject(asset.id, defaultSubject)
+                        added++
+                    }
+                } catch (e: AttachmentException) {
+                    failures += e.message ?: "导入失败"
+                }
+            }
+            DocumentKbBus.notifyChanged()
+            withContext(Dispatchers.Main) {
+                attachmentMessage = buildString {
+                    if (added > 0) append("已导入 $added 份文档至「文档与题库库」。")
+                    if (duplicates > 0) append(" 已跳过 $duplicates 份重复文件。")
+                    if (failures.isNotEmpty()) append(" 未导入：").append(failures.distinct().joinToString("；"))
+                }.ifBlank { null }
+            }
+        }
     }
     fun clearAttachmentMessage() { attachmentMessage = null }
     fun extractPersonal(asset: AttachmentAsset) = action {

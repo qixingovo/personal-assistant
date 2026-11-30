@@ -443,6 +443,12 @@ internal class PhoneAgentPresetStore(context: Context) {
         prefs.edit().putBoolean(KEY_QUIZ_CONTINUOUS, continuous).apply()
     }
 
+    fun getQuizKbScope(): String = prefs.getString(KEY_QUIZ_KB_SCOPE, "").orEmpty()
+
+    fun setQuizKbScope(scope: String) {
+        prefs.edit().putString(KEY_QUIZ_KB_SCOPE, scope.trim()).apply()
+    }
+
     fun listCustom(): List<PhoneAgentPreset> {
         val raw = prefs.getString(KEY_CUSTOM_PRESETS, null).orEmpty()
         if (raw.isBlank()) return emptyList()
@@ -496,6 +502,7 @@ internal class PhoneAgentPresetStore(context: Context) {
         private const val PREFS_NAME = "phone_agent_presets_v1"
         private const val KEY_MODE = "agent_mode"
         private const val KEY_QUIZ_CONTINUOUS = "quiz_continuous"
+        private const val KEY_QUIZ_KB_SCOPE = "quiz_kb_scope"
         private const val KEY_CUSTOM_PRESETS = "custom_presets"
 
         val BUILT_IN_PRESETS: List<PhoneAgentPreset> = listOf(

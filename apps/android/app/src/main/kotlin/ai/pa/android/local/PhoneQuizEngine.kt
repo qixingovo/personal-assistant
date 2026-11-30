@@ -73,6 +73,8 @@ internal data class QuizSolution(
     val reasoningSummary: String = "",
     val trapCheck: String = "",
     val needsCalculation: Boolean = false,
+    val kbAligned: Boolean = false,
+    val kbSource: String = "",
 )
 
 internal data class QuizSolveOutcome(
@@ -223,7 +225,12 @@ internal object PhoneQuizEngine {
         return if (officialDeepSeek) config.copy(model = "deepseek-reasoner") to true else config to false
     }
 
-    fun shouldRunSecondVerification(q: ExtractedQuizQuestion, first: QuizSolution): Boolean {
+    fun shouldRunSecondVerification(
+        q: ExtractedQuizQuestion,
+        first: QuizSolution,
+        hasHighSimKbHit: Boolean = false,
+    ): Boolean {
+        if (hasHighSimKbHit && first.kbAligned && first.confidence == "high") return false
         if (first.confidence != "high") return true
         if (q.type == QuizQuestionType.MULTIPLE || q.type == QuizQuestionType.FILL_BLANK) return true
         if (q.isNegativeTrap || NEGATIVE_STEM_RE.containsMatchIn(q.stem)) return true
@@ -416,6 +423,8 @@ internal object PhoneQuizEngine {
             reasoningSummary = sanitizeUtf16(summary, 280),
             trapCheck = sanitizeUtf16(obj.str("trap_check").trim(), 120),
             needsCalculation = obj.bool("needs_calculation") ?: false,
+            kbAligned = obj.bool("kb_aligned") ?: false,
+            kbSource = sanitizeUtf16(obj.str("kb_source").trim(), 80),
         )
     }
 
@@ -432,6 +441,9 @@ internal object PhoneQuizEngine {
         visionBlocked: BooleanArray,
     ): String {
         val maxQuestions = if (!continuous) 1 else (parseMaxQuestionsHint(goal) ?: 40)
+        val kb = DocumentKnowledgeBase(context)
+        val kbScope = PhoneAgentPresetStore(context).getQuizKbScope()
+        val localStore = runCatching { LocalRuntime.get(context).store }.getOrNull()
         val answeredFingerprints = LinkedHashSet<String>()
         var answeredCount = 0
         var uncertainCount = 0
@@ -511,8 +523,15 @@ internal object PhoneQuizEngine {
             }
 
             val fp = questionFingerprint(targetQ)
-            PhoneAgentBus.update { it.copy(statusText = "深度思考解题…", stepProgress = "第 ${answeredCount + 1} 题") }
-            val outcome = solveAndVerify(cloud, config, targetQ, goal, screenshot)
+            val kbMatch = runCatching { kb.retrieveForQuizQuestion(targetQ, kbScope, localStore) }
+                .getOrDefault(QuizKbMatchResult(emptyList(), false, ""))
+            PhoneAgentBus.update {
+                it.copy(
+                    statusText = if (kbMatch.hasHighSimilarityHit) "题库命中·对齐核验…" else "深度思考解题…",
+                    stepProgress = "第 ${answeredCount + 1} 题",
+                )
+            }
+            val outcome = solveAndVerify(cloud, config, targetQ, goal, screenshot, kbMatch)
 
             var chosenSolution = outcome.preferredSolution
             var skippedByUser = false
@@ -551,6 +570,12 @@ internal object PhoneQuizEngine {
 
             answeredCount++
             val verifyBadge = when {
+                kbMatch.hasHighSimilarityHit && chosenSolution.kbAligned && outcome.secondary == null -> {
+                    val src = chosenSolution.kbSource.ifBlank {
+                        kbMatch.hits.firstOrNull()?.let { "${it.sourceName}，${it.locator}" }.orEmpty()
+                    }
+                    if (src.isNotBlank()) "📚 题库对齐《$src》" else "📚 题库对齐"
+                }
                 outcome.secondary != null && outcome.agreed -> "双轮复核一致"
                 outcome.secondary != null && !outcome.agreed -> "人工确认后作答"
                 else -> "深度推理·高置信"
@@ -559,6 +584,10 @@ internal object PhoneQuizEngine {
             val cardText = buildString {
                 append("✅ ").append(qLabel).append(" [").append(targetQ.type.label).append("] → ")
                 append(formatSolutionLabel(targetQ, chosenSolution)).append("（").append(verifyBadge).append("）")
+                if (kbMatch.hits.isNotEmpty() && !chosenSolution.kbAligned) {
+                    val top = kbMatch.hits.first()
+                    append("\n📖 参考《").append(top.sourceName).append("》（").append(top.locator).append("）")
+                }
                 if (chosenSolution.reasoningSummary.isNotBlank()) {
                     append("\n依据：").append(chosenSolution.reasoningSummary)
                 }
@@ -679,9 +708,10 @@ internal object PhoneQuizEngine {
         q: ExtractedQuizQuestion,
         userHint: String,
         screenshotDataUrl: String?,
+        kbMatch: QuizKbMatchResult = QuizKbMatchResult(emptyList(), false, ""),
     ): QuizSolveOutcome {
         val (reasoningConfig, isReasoner) = resolveReasoningConfig(config)
-        val prompt = formatQuestionForSolver(q, userHint)
+        val prompt = formatQuestionForSolver(q, userHint, kbMatch.promptSection)
         val attachShot = !isReasoner && !screenshotDataUrl.isNullOrBlank() && config.visionConfigured
         val targetPass1Config = if (attachShot) reasoningConfig.copy(model = config.visionModel) else reasoningConfig
 
@@ -718,17 +748,22 @@ internal object PhoneQuizEngine {
             reasoningSummary = "模型未返回可解析的标准答案格式，请人工查看：${sanitizeUtf16(pass1Raw, 120)}",
         )
 
-        if (!shouldRunSecondVerification(q, pass1)) {
+        if (!shouldRunSecondVerification(q, pass1, kbMatch.hasHighSimilarityHit)) {
             return QuizSolveOutcome(primary = pass1, secondary = null, agreed = true)
         }
 
         PhoneAgentBus.update { it.copy(statusText = "二次独立复核…") }
+        val pass2Prompt = formatQuestionForSolver(
+            q,
+            userHint,
+            if (kbMatch.hasHighSimilarityHit) "" else kbMatch.promptSection,
+        )
         val pass2Raw = runCatching {
             cloud.complete(
                 config = targetPass1Config,
                 messages = listOf(
                     CloudModel.Message("system", QUIZ_VERIFY_PASS2_SYSTEM),
-                    CloudModel.Message("user", prompt, if (attachShot) listOf(CloudModel.Image(screenshotDataUrl!!)) else emptyList()),
+                    CloudModel.Message("user", pass2Prompt, if (attachShot) listOf(CloudModel.Image(screenshotDataUrl!!)) else emptyList()),
                 ),
                 jsonObject = false,
                 taskOutput = true,
@@ -747,7 +782,11 @@ internal object PhoneQuizEngine {
         )
     }
 
-    private fun formatQuestionForSolver(q: ExtractedQuizQuestion, userHint: String): String = buildString {
+    private fun formatQuestionForSolver(
+        q: ExtractedQuizQuestion,
+        userHint: String,
+        kbSection: String = "",
+    ): String = buildString {
         if (userHint.isNotBlank() && !Regex("^(开始|解答|自动答题|答题)").containsMatchIn(userHint.trim())) {
             append("【用户补充学科/要求】").append(userHint.take(240)).append("\n\n")
         }
@@ -757,13 +796,16 @@ internal object PhoneQuizEngine {
         if (q.numberLabel.isNotBlank()) append("【题号】").append(q.numberLabel).append('\n')
         append("【题干】\n").append(q.stem).append("\n\n")
         if (q.options.isNotEmpty()) {
-            append("【选项】\n")
+            append("【当前屏幕选项】\n")
             q.options.forEach { opt ->
                 append(opt.key).append(". ").append(opt.text).append('\n')
             }
         } else if (q.type == QuizQuestionType.FILL_BLANK) {
             val blanksCount = maxOf(q.blankNodeIds.size, q.blankCoords.size, 1)
             append("【空格数量】").append(blanksCount).append(" 空\n")
+        }
+        if (kbSection.isNotBlank()) {
+            append('\n').append(kbSection)
         }
     }
 
@@ -1005,12 +1047,13 @@ internal object PhoneQuizEngine {
 
     private const val QUIZ_SOLVE_PASS1_SYSTEM = """你是极高准确率的各学科解题专家。根据完整题目与选项进行严谨逐步推导，特别警惕反向否定题（“不正确/不属于/错误的是”）、多选题漏选/多选以及数值计算误差。
 先认真验证每个选项或空格，最后严格输出一个合法 JSON 对象：
-{"selected_keys":["B"],"selected_texts":["对应选项内容"],"fill_answers":[],"confidence":"high|medium|low","reasoning_summary":"80字内清晰核心依据","trap_check":"如有反向陷阱或易混点请简短注明，否则留空","needs_calculation":false}
+{"selected_keys":["B"],"selected_texts":["对应选项内容"],"fill_answers":[],"confidence":"high|medium|low","reasoning_summary":"80字内清晰核心依据","trap_check":"如有反向陷阱或易混点请简短注明，否则留空","needs_calculation":false,"kb_aligned":false,"kb_source":""}
 
 要求：
 1. 判断题 key 用 TRUE 或 FALSE（同时与选项实际文字对照）；单选/多选题 key 用大写字母 A–H（多选请全部列出并按字母升序，如 ["A","C","D"]）。
 2. 填空题将答案按空顺序放入 fill_answers，注意单位与格式，selected_keys 留空。
-3. 严禁盲目高置信：只要题干信息疑似不全、图像模糊、常识边界不确定或存在歧义，confidence 必须标为 medium 或 low。"""
+3. 若提供了【本地题库/复习资料高相似命中】：必须先把题库答案对应到【具体选项文字】，再对齐【当前屏幕选项】的实际字母（防止 A/B/C/D 被打乱！），并逐字核查数字、条件、正确/不正确问法是否被修改；仅当原题一致且选项文字明确对齐时才设 kb_aligned=true 与 kb_source="文件名，定位"。
+4. 严禁盲目高置信：只要题干信息疑似不全、图像模糊、常识边界不确定或存在歧义，confidence 必须标为 medium 或 low。"""
 
     private const val QUIZ_VERIFY_PASS2_SYSTEM = """你是独立的答题审题与复核专家。请从零开始独立求解下面这道题，逐一检验每个选项的正误或核对每一步推导（重点排查：是否选反了“正确/不正确”、多选题是否有漏选项、单位/边界条件是否有坑）。
 先独立完成验证，再严格输出单个合法 JSON 对象：

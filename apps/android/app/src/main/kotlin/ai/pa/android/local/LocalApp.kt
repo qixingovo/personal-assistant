@@ -360,7 +360,7 @@ internal fun LocalApp(
                 }
             } }, bottomBar = { TodayDock(
                 tab = m.tab,
-                onTab = { i -> val move = { clearSubScreens(); if(i == 3 && m.tab == 3) { m.openMemoryHub = false; m.openAssistantFilesHub = false }; m.tab = i }; if(m.dirty) discard = move else move() },
+                onTab = { i -> val move = { clearSubScreens(); if(i == 3 && m.tab == 3) { m.openMemoryHub = false; m.openDocumentKbHub = false; m.openAssistantFilesHub = false }; m.tab = i }; if(m.dirty) discard = move else move() },
                 input = m.input, onInput = { m.input = it }, onSend = m::send,
                 composerMode = m.composerMode, onComposerModeChange = m::changeComposerMode,
                 sendEnabled = !m.busy && !m.diagnosing && (m.input.isNotBlank() || m.pendingAttachments.isNotEmpty()) && m.data.str("chatStatus", "idle") !in active,
@@ -2843,6 +2843,11 @@ internal fun Library(m: LocalViewModel, add: () -> Unit, export: () -> Unit, bac
             onBack = { m.openMemoryHub = false },
             onOpenFile = { target -> m.openMemoryHub = false; m.openFile(target) },
         )
+    } else if(m.openDocumentKbHub) {
+        DocumentKnowledgeBaseScreen(
+            m = m,
+            onBack = { m.openDocumentKbHub = false },
+        )
     } else if(m.openAssistantFilesHub) {
         AssistantFilesScreen(
             m = m,
@@ -2889,6 +2894,29 @@ internal fun Library(m: LocalViewModel, add: () -> Unit, export: () -> Unit, bac
                                 if (pendingMem > 0) "待确认 $pendingMem" else "生效 $activeMem 条",
                                 if (pendingMem > 0) TodayPalette.Warning else TodayPalette.Success,
                             )
+                        }
+                    }
+                }
+                item(key = "document_kb_entry") {
+                    val kbVer by DocumentKbBus.version.collectAsState()
+                    val kbCtx = LocalContext.current
+                    val enabledKbCount by produceState(0, kbVer, m.data) {
+                        value = withContext(Dispatchers.IO) {
+                            runCatching { DocumentKnowledgeBase(kbCtx).listIndexedDocs().count { it.enabled } }.getOrDefault(0)
+                        }
+                    }
+                    Surface(
+                        color = TodayPalette.CardPure,
+                        shape = RoundedCornerShape(16.dp),
+                        border = BorderStroke(1.dp, TodayPalette.BorderSubtle),
+                        modifier = Modifier.fillMaxWidth().clickable { m.openDocumentKbHub = true },
+                    ) {
+                        Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text("文档与题库库", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, color = TodayPalette.Ink)
+                                Text("跨 PDF/Word/Excel/PPT 全文检索、多文档问答与屏幕答题题库挂载", color = TodayPalette.InkSecondary, style = MaterialTheme.typography.bodySmall)
+                            }
+                            StatusBadge("已启用 $enabledKbCount 篇", if (enabledKbCount > 0) TodayPalette.Success else TodayPalette.Neutral)
                         }
                     }
                 }
