@@ -1956,6 +1956,9 @@ class LocalRuntime(context: Context, val store: LocalStore, val settings: ModelS
         val clean = userMessage.trim()
         if (clean.isEmpty() || clean.length > 160) return null
         if (Regex("不要|别|不用|怎么|如何|为什么|能不能|吗[？?]?$").containsMatchIn(clean)) return null
+        if (Regex("^(?:请|帮我)?(?:开启|打开|进入|启用|切到|用)?(?:屏幕)?(?:自动)?答题(?:模式)?$").matches(clean)) {
+            return ChatPlanCodec.PhoneActionSpec(goal = clean, preset = "高精度答题", mode = "quiz")
+        }
         val controlMatch = Regex("^(?:帮我|请)?(?:操作手机|操控手机|控制手机)[：:，,\\s]*(.+)$").matchEntire(clean)
         if (controlMatch != null) {
             val goal = controlMatch.groupValues[1].trim()

@@ -352,6 +352,7 @@ internal data class PhoneAgentUiState(
     val debugEvents: List<PhoneAgentDebugEvent> = emptyList(),
     val pendingConfirm: PendingHighRiskConfirm? = null,
     val mode: PhoneAgentMode = PhoneAgentMode.SCRIPT_AUTO,
+    val quizContinuous: Boolean = true,
     val stepProgress: String = "",
     val lastGeneratedScript: PhoneAgentPreset? = null,
     val presetsVersion: Int = 0,
@@ -766,6 +767,11 @@ internal object PhoneAgentEngine {
         PhoneAgentBus.syncMode(mode)
     }
 
+    fun setQuizContinuous(context: Context, continuous: Boolean) {
+        PhoneAgentPresetStore(context).setQuizContinuous(continuous)
+        PhoneAgentBus.update { it.copy(quizContinuous = continuous) }
+    }
+
     fun stop() {
         PhoneAgentBus.resolveConfirmation(false)
         activeJob?.cancel()
@@ -799,7 +805,10 @@ internal object PhoneAgentEngine {
         val clean = userPrompt.trim()
         if (clean.isBlank()) return
         val presetStore = PhoneAgentPresetStore(context)
-        val effectiveMode = modeOverride ?: presetStore.getMode()
+        val effectiveMode = modeOverride ?: when {
+            Regex("答题模式|开启自动答题|打开答题|开始连续.*答题|解答当前.*题").containsMatchIn(clean) -> PhoneAgentMode.QUIZ
+            else -> presetStore.getMode()
+        }
         val effectiveGoal = when {
             isMidFlightCorrection(clean) && lastSubstantiveGoal.isNotBlank() -> {
                 val activeConstraints = synchronized(sessionConstraints) {
@@ -963,6 +972,24 @@ internal object PhoneAgentEngine {
                 val cloud = CloudModel(settings)
 
                 when (modeOverride) {
+                    PhoneAgentMode.QUIZ -> {
+                        val continuous = when {
+                            Regex("单题|只答当前|仅答本题|只做这题").containsMatchIn(goalForModel) -> false
+                            Regex("连答|连续答题").containsMatchIn(goalForModel) -> true
+                            else -> PhoneAgentPresetStore(appCtx).isQuizContinuous()
+                        }
+                        finalAgentSay = PhoneQuizEngine.runQuizSession(
+                            context = appCtx,
+                            svc = svc,
+                            cloud = cloud,
+                            config = config,
+                            goal = goalForModel,
+                            continuous = continuous,
+                            trace = trace,
+                            visionBlocked = visionBlocked,
+                        )
+                    }
+
                     PhoneAgentMode.READ_ONLY -> {
                         if (initialScript.isNotEmpty() && PhoneAgentSafety.containsMutatingSteps(initialScript)) {
                             val blockedMsg = "当前处于「只读」模式，已阻止包含点击/输入/打开应用的脚本。如需执行请切换到「稳妥」或「脚本」模式。"
@@ -1151,7 +1178,7 @@ internal object PhoneAgentEngine {
                         }
                     }
                 }
-                if (initialScript.isEmpty() && !hasPlannedScript && recordedSteps.size >= 2) {
+                if (modeOverride != PhoneAgentMode.QUIZ && initialScript.isEmpty() && !hasPlannedScript && recordedSteps.size >= 2) {
                     val saveCandidate = PhoneAgentPreset(
                         id = "custom_" + UUID.randomUUID().toString().take(8),
                         name = sanitizeUtf16(goalForModel.replace(Regex("\\s+"), " "), 12).ifBlank { "录制的脚本" },
@@ -1985,6 +2012,7 @@ internal class PhoneAgentOverlayWindow(private val service: PaAccessibilityServi
     private var statusBadge: TextView? = null
     private var modeButtons: Map<PhoneAgentMode, TextView> = emptyMap()
     private var savePresetBtn: TextView? = null
+    private var quizSubModeBtn: TextView? = null
     private var presetContainer: LinearLayout? = null
     private var lastPresetsVersion: Int = -1
     private var messagesContainer: LinearLayout? = null
@@ -2012,7 +2040,9 @@ internal class PhoneAgentOverlayWindow(private val service: PaAccessibilityServi
             if (startExpanded && !expanded) setExpanded(true)
             return true
         }
-        PhoneAgentBus.syncMode(PhoneAgentPresetStore(service).getMode())
+        val presetStore = PhoneAgentPresetStore(service)
+        PhoneAgentBus.syncMode(presetStore.getMode())
+        PhoneAgentBus.update { it.copy(quizContinuous = presetStore.isQuizContinuous()) }
         lastPresetsVersion = -1
         val root = FrameLayout(service)
         val orb = buildOrbView()
@@ -2060,6 +2090,7 @@ internal class PhoneAgentOverlayWindow(private val service: PaAccessibilityServi
         orbView = null
         panelView = null
         modeButtons = emptyMap()
+        quizSubModeBtn = null
         presetContainer = null
         expanded = false
         if (v != null) runCatching { wm.removeView(v) }
@@ -2118,6 +2149,20 @@ internal class PhoneAgentOverlayWindow(private val service: PaAccessibilityServi
                 setColor(Color.parseColor(if (selected) "#1F6FEB" else "#EEF2F7"))
             }
         }
+        quizSubModeBtn?.let { qBtn ->
+            if (st.mode == PhoneAgentMode.QUIZ) {
+                qBtn.visibility = View.VISIBLE
+                qBtn.text = if (st.quizContinuous) "↻ 连答" else "① 单题"
+                qBtn.setTextColor(Color.parseColor(if (st.quizContinuous) "#1D6F4B" else "#1F6FEB"))
+                qBtn.background = GradientDrawable().apply {
+                    cornerRadius = dp(10).toFloat()
+                    setColor(Color.parseColor(if (st.quizContinuous) "#E7F5EE" else "#EAF2FE"))
+                    setStroke(dp(1), Color.parseColor(if (st.quizContinuous) "#A6D9BE" else "#C5DCFC"))
+                }
+            } else {
+                qBtn.visibility = View.GONE
+            }
+        }
         savePresetBtn?.visibility = if (!st.running && st.lastGeneratedScript != null) View.VISIBLE else View.GONE
 
         if (lastPresetsVersion != st.presetsVersion) {
@@ -2126,7 +2171,13 @@ internal class PhoneAgentOverlayWindow(private val service: PaAccessibilityServi
         }
 
         stopOrClearBtn?.text = if (st.running) "停止" else "清空"
+        sendBtn?.text = if (st.mode == PhoneAgentMode.QUIZ) "开答" else "发送"
         sendBtn?.alpha = if (st.running) 0.55f else 1f
+        inputField?.hint = if (st.mode == PhoneAgentMode.QUIZ) {
+            "直接点「开答」，或补充学科/只答N题"
+        } else {
+            "发指令给助理（如：打开菜鸟 / 总结屏幕）"
+        }
 
         val bar = confirmBar
         if (bar != null) {
@@ -2143,7 +2194,11 @@ internal class PhoneAgentOverlayWindow(private val service: PaAccessibilityServi
         container.removeAllViews()
         if (st.messages.isEmpty()) {
             val emptyTv = TextView(service).apply {
-                text = "已就绪（${st.mode.label}模式）。点击上方预设一键执行，或输入操控指令（如「打开菜鸟查待取快递」）。"
+                text = if (st.mode == PhoneAgentMode.QUIZ) {
+                    "已切到「答题」模式（${if (st.quizContinuous) "连续答题" else "单题模式"}）。打开题目页面后直接点右下角「开答」即可；多选/计算/反向题会自动二次复核，遇分歧或交卷自动暂停。"
+                } else {
+                    "已就绪（${st.mode.label}模式）。点击上方预设一键执行，或输入操控指令（如「打开菜鸟查待取快递」）。"
+                }
                 setTextColor(Color.parseColor("#66768A"))
                 textSize = 12f
                 setPadding(dp(4), dp(8), dp(4), dp(8))
@@ -2365,31 +2420,50 @@ internal class PhoneAgentOverlayWindow(private val service: PaAccessibilityServi
         header.addView(closeBtn)
         panel.addView(header)
 
-        // Mode switcher row + optional "Save as Preset" chip
-        val modeRow = LinearLayout(service).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
+        // Mode switcher row + quiz toggle + optional "Save as Preset" chip
+        val modeScroll = HorizontalScrollView(service).apply {
+            isHorizontalScrollBarEnabled = false
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
             ).apply { setMargins(0, dp(6), 0, 0) }
+        }
+        val modeRow = LinearLayout(service).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
         }
         val modeBtnMap = mutableMapOf<PhoneAgentMode, TextView>()
         PhoneAgentMode.entries.forEachIndexed { i, mode ->
             val btn = TextView(service).apply {
                 text = mode.label
                 textSize = 11.5f
-                setPadding(dp(9), dp(3), dp(9), dp(3))
+                setPadding(dp(8), dp(3), dp(8), dp(3))
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.WRAP_CONTENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT,
-                ).apply { if (i > 0) setMargins(dp(5), 0, 0, 0) }
+                ).apply { if (i > 0) setMargins(dp(4), 0, 0, 0) }
                 setOnClickListener { PhoneAgentEngine.setMode(service, mode) }
             }
             modeBtnMap[mode] = btn
             modeRow.addView(btn)
         }
         modeButtons = modeBtnMap
+
+        val qSubBtn = TextView(service).apply {
+            text = "↻ 连答"
+            textSize = 11f
+            visibility = View.GONE
+            setPadding(dp(8), dp(3), dp(8), dp(3))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { setMargins(dp(6), 0, 0, 0) }
+            setOnClickListener {
+                PhoneAgentEngine.setQuizContinuous(service, !PhoneAgentBus.state.value.quizContinuous)
+            }
+        }
+        quizSubModeBtn = qSubBtn
+        modeRow.addView(qSubBtn)
 
         val saveBtn = TextView(service).apply {
             text = "★ 存为预设"
@@ -2405,7 +2479,7 @@ internal class PhoneAgentOverlayWindow(private val service: PaAccessibilityServi
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply { setMargins(dp(8), 0, 0, 0) }
+            ).apply { setMargins(dp(6), 0, 0, 0) }
             setOnClickListener {
                 val candidate = PhoneAgentBus.state.value.lastGeneratedScript ?: return@setOnClickListener
                 val saved = PhoneAgentPresetStore(service).saveCustomPreset(candidate)
@@ -2415,7 +2489,8 @@ internal class PhoneAgentOverlayWindow(private val service: PaAccessibilityServi
         }
         savePresetBtn = saveBtn
         modeRow.addView(saveBtn)
-        panel.addView(modeRow)
+        modeScroll.addView(modeRow)
+        panel.addView(modeScroll)
 
         // Messages ScrollView
         val scroll = ScrollView(service).apply {
@@ -2584,8 +2659,16 @@ internal class PhoneAgentOverlayWindow(private val service: PaAccessibilityServi
     }
 
     private fun submitInput() {
+        val st = PhoneAgentBus.state.value
         val text = inputField?.text?.toString()?.trim().orEmpty()
-        if (text.isBlank()) return
+        if (text.isBlank()) {
+            if (st.mode == PhoneAgentMode.QUIZ && !st.running) {
+                hideKeyboard()
+                val prompt = if (st.quizContinuous) "开始连续高精度答题" else "解答当前这道题"
+                PhoneAgentEngine.runUserPrompt(service, prompt, modeOverride = PhoneAgentMode.QUIZ)
+            }
+            return
+        }
         inputField?.setText("")
         hideKeyboard()
         PhoneAgentEngine.runUserPrompt(service, text)

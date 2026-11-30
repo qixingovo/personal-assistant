@@ -115,7 +115,9 @@ internal object ScreenPerceptionBridge {
     fun attach(service: PaAccessibilityService) {
         serviceRef = WeakReference(service)
         val prefs = AccessibilityAgentPrefs(service.applicationContext)
-        PhoneAgentBus.syncMode(PhoneAgentPresetStore(service.applicationContext).getMode())
+        val presetStore = PhoneAgentPresetStore(service.applicationContext)
+        PhoneAgentBus.syncMode(presetStore.getMode())
+        PhoneAgentBus.update { it.copy(quizContinuous = presetStore.isQuizContinuous()) }
         if (prefs.isEnabled() && prefs.isOverlayEnabled() && Settings.canDrawOverlays(service)) {
             service.showAgentOverlay(startExpanded = false)
         }
@@ -590,8 +592,10 @@ class PaAccessibilityService : AccessibilityService() {
         }.getOrDefault(false)
     }
 
-    internal suspend fun captureScreenshotDataUrl(): String? {
+    internal suspend fun captureScreenshotDataUrl(maxSide: Int = 768, jpegQuality: Int = 72): String? {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
+        val limit = maxSide.coerceIn(480, 2048)
+        val quality = jpegQuality.coerceIn(50, 92)
         val w = overlay
         val captureBlock: suspend () -> String? = {
             withTimeoutOrNull(3_500L) {
@@ -613,8 +617,8 @@ class PaAccessibilityService : AccessibilityService() {
                                                 hwBmp.recycle()
                                             } ?: return@runCatching null
                                             val maxDim = maxOf(soft.width, soft.height)
-                                            val scaled = if (maxDim > 768) {
-                                                val ratio = 768f / maxDim
+                                            val scaled = if (maxDim > limit) {
+                                                val ratio = limit.toFloat() / maxDim
                                                 val outW = (soft.width * ratio).toInt().coerceAtLeast(1)
                                                 val outH = (soft.height * ratio).toInt().coerceAtLeast(1)
                                                 val bmp = Bitmap.createScaledBitmap(soft, outW, outH, true)
@@ -623,7 +627,7 @@ class PaAccessibilityService : AccessibilityService() {
                                             } else soft
                                             try {
                                                 val baos = ByteArrayOutputStream()
-                                                scaled.compress(Bitmap.CompressFormat.JPEG, 72, baos)
+                                                scaled.compress(Bitmap.CompressFormat.JPEG, quality, baos)
                                                 "data:image/jpeg;base64," + Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
                                             } finally {
                                                 scaled.recycle()

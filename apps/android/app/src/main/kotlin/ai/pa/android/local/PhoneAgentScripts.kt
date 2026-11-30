@@ -22,7 +22,8 @@ internal enum class PhoneAgentMode(
 ) {
     READ_ONLY("read_only", "只读", "只观察与总结屏幕，严禁点击或输入"),
     STEP_BY_STEP("step", "稳妥", "每步观察屏幕后精准决策，适合复杂页面"),
-    SCRIPT_AUTO("script", "脚本", "自动设计多步操作脚本高速执行，遇阻 AI 自愈");
+    SCRIPT_AUTO("script", "脚本", "自动设计多步操作脚本高速执行，遇阻 AI 自愈"),
+    QUIZ("quiz", "答题", "高精度自动答题：高清识题 + 深度思考 + 疑难题二次独立复核");
 
     companion object {
         fun fromCode(code: String?): PhoneAgentMode {
@@ -436,6 +437,12 @@ internal class PhoneAgentPresetStore(context: Context) {
         prefs.edit().putString(KEY_MODE, mode.code).apply()
     }
 
+    fun isQuizContinuous(): Boolean = prefs.getBoolean(KEY_QUIZ_CONTINUOUS, true)
+
+    fun setQuizContinuous(continuous: Boolean) {
+        prefs.edit().putBoolean(KEY_QUIZ_CONTINUOUS, continuous).apply()
+    }
+
     fun listCustom(): List<PhoneAgentPreset> {
         val raw = prefs.getString(KEY_CUSTOM_PRESETS, null).orEmpty()
         if (raw.isBlank()) return emptyList()
@@ -488,9 +495,20 @@ internal class PhoneAgentPresetStore(context: Context) {
     companion object {
         private const val PREFS_NAME = "phone_agent_presets_v1"
         private const val KEY_MODE = "agent_mode"
+        private const val KEY_QUIZ_CONTINUOUS = "quiz_continuous"
         private const val KEY_CUSTOM_PRESETS = "custom_presets"
 
         val BUILT_IN_PRESETS: List<PhoneAgentPreset> = listOf(
+            PhoneAgentPreset(
+                id = "builtin_auto_quiz",
+                name = "高精度答题",
+                description = "双通道高清识题 + 深度思考 + 疑难题二次独立复核，支持单选/多选/判断/填空。",
+                category = "学习",
+                mode = PhoneAgentMode.QUIZ,
+                prompt = "按高精度答题模式识别并作答当前屏幕题目；多选/计算/反向题自动二次复核，遇分歧或交卷暂停确认。",
+                steps = emptyList(),
+                builtIn = true,
+            ),
             PhoneAgentPreset(
                 id = "builtin_read_summary",
                 name = "读屏摘要",
