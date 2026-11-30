@@ -318,15 +318,9 @@ private fun decodePickerBitmap(context: android.content.Context, uriValue: Strin
     resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, options) }
 }.getOrNull()
 
-private fun supportedPickerItem(item: AttachmentPickerItem): Boolean {
-    val extension = item.name.substringAfterLast('.', "").lowercase()
-    return item.mime.lowercase() in setOf("image/jpeg", "image/png", "image/webp", "application/pdf", "text/plain", "text/markdown", "text/x-markdown", DOCX_MIME) ||
-        extension in setOf("jpg", "jpeg", "png", "webp", "pdf", "txt", "md", "markdown", "docx")
-}
+private fun supportedPickerItem(item: AttachmentPickerItem): Boolean = DocumentFormatSupport.isSupportedName(item.name, item.mime)
 
-private fun pickerType(item: AttachmentPickerItem) = when(item.name.substringAfterLast('.', "").lowercase()) {
-    "pdf" -> "PDF"; "docx" -> "Word"; "md", "markdown" -> "MD"; else -> "TXT"
-}
+private fun pickerType(item: AttachmentPickerItem) = DocumentFormatSupport.badge(item.name)
 
 private fun formatPickerSize(bytes: Long): String = when {
     bytes <= 0 -> "大小未知"; bytes < 1024 -> "$bytes B"; bytes < 1024 * 1024 -> "${bytes / 1024} KB"
@@ -336,4 +330,10 @@ private fun formatPickerSize(bytes: Long): String = when {
 private fun formatPickerDate(value: Long): String = if(value <= 0) "" else SimpleDateFormat("yyyy-MM-dd", Locale.CHINA).format(Date(value))
 
 private const val DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-private val ATTACHMENT_MIMES = arrayOf("image/jpeg", "image/png", "image/webp", "application/pdf", "text/plain", "text/markdown", "text/x-markdown", DOCX_MIME, "application/octet-stream")
+private const val XLSX_PICKER_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+private const val PPTX_PICKER_MIME = "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+private val ATTACHMENT_MIMES = arrayOf(
+    "image/*", "application/pdf", "text/*", DOCX_MIME, XLSX_PICKER_MIME, PPTX_PICKER_MIME,
+    "application/vnd.ms-excel", "application/zip", "application/x-zip-compressed", "application/epub+zip",
+    "application/json", "application/xml", "application/rtf", "application/x-yaml", "application/octet-stream",
+)

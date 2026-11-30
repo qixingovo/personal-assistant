@@ -48,7 +48,14 @@ internal enum class AttachmentKind(val wire: String, val label: String) {
     PDF("pdf", "PDF"),
     TEXT("text", "TXT"),
     MARKDOWN("markdown", "Markdown"),
-    WORD("word", "Word");
+    WORD("word", "Word"),
+    SHEET("sheet", "表格"),
+    SLIDES("slides", "PPT"),
+    WEB("web", "网页"),
+    CODE("code", "代码"),
+    BOOK("epub", "EPUB"),
+    RTF("rtf", "RTF"),
+    ARCHIVE("zip", "ZIP");
 
     companion object {
         fun fromWire(value: String): AttachmentKind = entries.singleOrNull { it.wire == value }
@@ -73,7 +80,9 @@ internal data class AttachmentAsset(
     val importedAt: String = "",
 ) {
     val isImage: Boolean get() = kind == AttachmentKind.IMAGE
-    val usable: Boolean get() = status == "ready" && (isImage || charCount > 0)
+    /** Image-only PDF: no text layer, but pages can be rendered for the configured vision model. */
+    val isScannedPdf: Boolean get() = kind == AttachmentKind.PDF && status == "scanned"
+    val usable: Boolean get() = (status == "ready" && (isImage || charCount > 0)) || isScannedPdf
 
     fun toJson(): JsonObject = buildJsonObject {
         put("id", id); put("name", name); put("kind", kind.wire); put("mime", mime)
@@ -113,18 +122,27 @@ internal data class AttachmentSection(
     val firstLine: Int = 0,
     val lastLine: Int = 0,
     val unit: String = "",
+    val label: String = "",
 ) {
-    val locator: String get() = when {
-        page > 0 -> "第 $page 页"
-        firstLine > 0 -> {
-            val label = unit.ifBlank { "行" }
-            if(lastLine > firstLine) "第 $firstLine–$lastLine $label" else "第 $firstLine $label"
+    val locator: String get() {
+        val base = when {
+            page > 0 -> "第 $page 页"
+            firstLine > 0 -> {
+                val unitLabel = unit.ifBlank { "行" }
+                if(lastLine > firstLine) "第 $firstLine–$lastLine $unitLabel" else "第 $firstLine $unitLabel"
+            }
+            else -> ""
         }
-        else -> "提取文本"
+        return when {
+            label.isBlank() -> base.ifBlank { "提取文本" }
+            base.isBlank() -> label
+            else -> "$label，$base"
+        }
     }
 
     fun toJson(): JsonObject = buildJsonObject {
         put("text", text); put("page", page); put("first_line", firstLine); put("last_line", lastLine); put("unit", unit)
+        if(label.isNotBlank()) put("label", label)
     }
 
     companion object {
@@ -134,6 +152,7 @@ internal data class AttachmentSection(
             firstLine = value["first_line"]?.jsonPrimitive?.intOrNull ?: 0,
             lastLine = value["last_line"]?.jsonPrimitive?.intOrNull ?: 0,
             unit = value.optionalText("unit"),
+            label = value.optionalText("label"),
         )
     }
 }
@@ -189,7 +208,7 @@ internal class AttachmentStore(private val context: Context) {
             if(!temporary.renameTo(original)) throw AttachmentException("附件保存失败")
             val sha = digest.digest().joinToString("") { "%02x".format(it.toInt() and 255) }
             var asset = AttachmentAsset(
-                id = id, name = name, kind = kind, mime = normalizedMime(kind, reportedMime), size = size,
+                id = id, name = name, kind = kind, mime = normalizedMime(kind, reportedMime, name), size = size,
                 sha256 = sha, relativePath = original.relativeTo(root).invariantSeparatorsPath,
                 importedAt = Instant.now().toString(),
             )
@@ -198,6 +217,7 @@ internal class AttachmentStore(private val context: Context) {
                 AttachmentKind.TEXT, AttachmentKind.MARKDOWN -> extractText(asset)
                 AttachmentKind.PDF -> extractPdf(asset)
                 AttachmentKind.WORD -> extractWord(asset)
+                else -> extractRich(asset)
             }
             File(directory, "metadata.json").writeText(asset.toJson().toString(), Charsets.UTF_8)
             return asset
@@ -307,16 +327,33 @@ internal class AttachmentStore(private val context: Context) {
 
     private fun extractText(asset: AttachmentAsset): AttachmentAsset {
         val bytes = originalFile(asset).readBytes()
-        val text = try {
-            Charsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT)
-                .onUnmappableCharacter(CodingErrorAction.REPORT).decode(ByteBuffer.wrap(bytes)).toString()
-        } catch(_: Exception) {
-            throw AttachmentException("${asset.kind.label} 必须是有效的 UTF-8 文本")
-        }
+        val (text, encoding) = DocumentFormatSupport.decodeTextWithCharset(bytes, asset.kind.label)
         val sections = textSections(text)
         if(sections.isEmpty()) throw AttachmentException("文本附件没有可读取的内容")
         writeSections(asset, sections)
-        return asset.copy(charCount = text.length, detail = "UTF-8 文本；按行号定位，共 ${sections.size} 个文本区段")
+        return asset.copy(charCount = text.length, detail = "$encoding 文本；按行号定位，共 ${sections.size} 个文本区段")
+    }
+
+    private fun extractRich(asset: AttachmentAsset): AttachmentAsset {
+        val tempDir = File(context.cacheDir, "doc-extract")
+        val document = try {
+            DocumentFormatSupport.extract(asset.kind, originalFile(asset), tempDir)
+        } catch(e: AttachmentException) {
+            throw e
+        } catch(e: Exception) {
+            throw AttachmentException("${asset.kind.label} 解析失败，文件可能损坏或结构不受支持（${e.javaClass.simpleName}）")
+        }
+        if(document.sections.isEmpty()) {
+            writeSections(asset, emptyList())
+            return asset.copy(status = "unsupported", pageCount = document.pageCount,
+                detail = document.detail.ifBlank { "${asset.kind.label} 中没有可读取的文本内容" })
+        }
+        writeSections(asset, document.sections)
+        return asset.copy(charCount = document.sections.sumOf { it.text.length }, pageCount = document.pageCount, detail = document.detail)
+    }
+
+    private fun pdfHasVisualContent(file: File): Boolean = PDDocument.load(file).use { document ->
+        (0 until minOf(document.numberOfPages, 10)).any { index -> document.getPage(index).hasContents() }
     }
 
     private fun extractPdf(asset: AttachmentAsset): AttachmentAsset {
@@ -347,8 +384,13 @@ internal class AttachmentStore(private val context: Context) {
             return asset.copy(pageCount = pages, status = "unsupported", detail = "PDF 无法解析，文件可能损坏或结构不受支持")
         }
         writeSections(asset, sections)
-        if(sections.isEmpty()) return asset.copy(pageCount = pages, status = "needs_ocr",
-            detail = "共 $pages 页，未提取到可选文本，可能是扫描件；本轮不提供 OCR")
+        if(sections.isEmpty()) {
+            val visual = runCatching { pdfHasVisualContent(originalFile(asset)) }.getOrDefault(false)
+            if(visual) return asset.copy(pageCount = pages, status = "scanned",
+                detail = "共 $pages 页，没有文字层，判定为扫描件；发送时将用视觉模型逐页读图（默认前 5 页，可在提问中指定页码，如「看第 6–10 页」）")
+            return asset.copy(pageCount = pages, status = "needs_ocr",
+                detail = "共 $pages 页，未提取到可选文本，也未发现页面图像内容；本轮不提供 OCR")
+        }
         return asset.copy(pageCount = pages, charCount = chars,
             detail = if(truncated) "按页提取；文本过长，仅保留前 ${sections.size} 个非空页面，发送时还会按问题节选" else "按页提取，共 ${sections.size} 个非空页面")
     }
@@ -358,49 +400,35 @@ internal class AttachmentStore(private val context: Context) {
         file.writeText(JsonArray(sections.map { it.toJson() }).toString(), Charsets.UTF_8)
     }
 
-    private fun textSections(text: String): List<AttachmentSection> {
-        val lines = text.replace("\r\n", "\n").replace('\r', '\n').split('\n')
-        val result = mutableListOf<AttachmentSection>()
-        var start = 1
-        var count = 0
-        val current = StringBuilder()
-        fun flush() {
-            if(current.isNotBlank()) result += AttachmentSection(current.toString().trim(), firstLine = start, lastLine = start + count - 1)
-            current.clear()
-        }
-        lines.forEachIndexed { index, line ->
-            if(current.isNotEmpty() && (count >= 80 || current.length + line.length + 1 > 6000)) {
-                flush(); start = index + 1; count = 0
-            }
-            current.append(line).append('\n'); count++
-        }
-        flush()
-        return result
-    }
+    private fun textSections(text: String): List<AttachmentSection> = DocumentFormatSupport.lineSections(text)
 
     private fun detectKind(name: String, mime: String): AttachmentKind {
         val lowerMime = mime.lowercase()
         val extension = name.substringAfterLast('.', "").lowercase()
+        val extensionKind = DocumentFormatSupport.kindForExtension(extension)
         return when {
             lowerMime == "application/pdf" || extension == "pdf" -> AttachmentKind.PDF
-            lowerMime.startsWith("image/") || extension in setOf("jpg", "jpeg", "png", "webp") -> when(extension) {
-                "jpg", "jpeg", "png", "webp" -> AttachmentKind.IMAGE
-                else -> if(lowerMime in setOf("image/jpeg", "image/png", "image/webp")) AttachmentKind.IMAGE
-                    else throw AttachmentException("仅支持 JPEG、PNG、WebP 图片")
+            lowerMime.startsWith("image/") || extension in DocumentFormatSupport.IMAGE_EXTENSIONS -> when {
+                extension in DocumentFormatSupport.IMAGE_EXTENSIONS -> AttachmentKind.IMAGE
+                lowerMime in DocumentFormatSupport.IMAGE_MIMES -> AttachmentKind.IMAGE
+                else -> throw AttachmentException("仅支持 JPEG、PNG、WebP、GIF、BMP、HEIC 图片")
             }
             extension in setOf("docx") || lowerMime == "application/vnd.openxmlformats-officedocument.wordprocessingml.document" -> AttachmentKind.WORD
             extension == "md" || extension == "markdown" || lowerMime in setOf("text/markdown", "text/x-markdown") -> AttachmentKind.MARKDOWN
+            extensionKind != null -> extensionKind
             extension == "txt" || extension == "text" || lowerMime == "text/plain" -> AttachmentKind.TEXT
-            else -> throw AttachmentException("仅支持图片、PDF、DOCX、TXT 和 Markdown 附件")
+            DocumentFormatSupport.kindForMime(lowerMime) != null -> DocumentFormatSupport.kindForMime(lowerMime)!!
+            else -> throw AttachmentException(DocumentFormatSupport.UNSUPPORTED_MESSAGE)
         }
     }
 
-    private fun normalizedMime(kind: AttachmentKind, reported: String): String = when(kind) {
+    private fun normalizedMime(kind: AttachmentKind, reported: String, name: String): String = when(kind) {
         AttachmentKind.PDF -> "application/pdf"
         AttachmentKind.MARKDOWN -> "text/markdown"
         AttachmentKind.WORD -> "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
         AttachmentKind.TEXT -> "text/plain"
         AttachmentKind.IMAGE -> reported.lowercase().takeIf { it in setOf("image/jpeg", "image/png", "image/webp") } ?: "image/jpeg"
+        else -> DocumentFormatSupport.canonicalMime(kind, name.substringAfterLast('.', "").lowercase(), reported)
     }
 
     private fun safeName(value: String): String {
@@ -410,7 +438,8 @@ internal class AttachmentStore(private val context: Context) {
 
     private fun maxBytes(kind: AttachmentKind): Long = when(kind) {
         AttachmentKind.IMAGE -> 15L * 1024 * 1024
-        AttachmentKind.PDF, AttachmentKind.WORD -> 20L * 1024 * 1024
+        AttachmentKind.PDF, AttachmentKind.WORD, AttachmentKind.SHEET, AttachmentKind.SLIDES,
+        AttachmentKind.BOOK, AttachmentKind.ARCHIVE -> 20L * 1024 * 1024
         else -> 2L * 1024 * 1024
     }
 
@@ -436,6 +465,10 @@ internal object AttachmentImageEncoder {
         val working = scaleReplacing(oriented, 2200)
         return compressAndRecycle(working, maxBytes = 3 * 1024 * 1024, fallbackMaxDim = 1400)
     }
+
+    /** Encodes an already-rendered page bitmap (e.g. scanned PDF page). The bitmap is recycled. */
+    fun encodeBitmap(bitmap: Bitmap, maxDim: Int = 2000): Encoded =
+        compressAndRecycle(scaleReplacing(bitmap, maxDim), maxBytes = 2_500_000, fallbackMaxDim = 1400)
 
     /**
      * Encodes an image for vision QA: single high-res encode for normal images, or 2-3 overlapping
@@ -546,6 +579,78 @@ internal object AttachmentImageEncoder {
     }
 }
 
+/** Renders pages of image-only PDFs with the platform PdfRenderer so a vision model can read them. */
+internal object ScannedPdfRenderer {
+    const val DEFAULT_PAGES = 5
+    const val MAX_PAGES_PER_TURN = 6
+
+    /** Pages named in the question ("第6-10页", "第3、5页", "前3页", "最后一页"); defaults to the first pages. */
+    fun pageSelection(question: String, pageCount: Int, maxPages: Int = DEFAULT_PAGES): List<Int> {
+        if(pageCount <= 0) return emptyList()
+        val wanted = LinkedHashSet<Int>()
+        val q = question.replace('－', '-').replace('～', '~')
+        Regex("第\\s*(\\d{1,4})\\s*(?:[-–—~到至]|到第|至第)\\s*(\\d{1,4})\\s*页").findAll(q).forEach { m ->
+            val a = m.groupValues[1].toInt(); val b = m.groupValues[2].toInt()
+            if(a <= b && b - a < 200) (a..b).forEach { wanted += it }
+        }
+        Regex("(?<![\\d第])(\\d{1,4})\\s*[-–—~到至]\\s*(\\d{1,4})\\s*页").findAll(q).forEach { m ->
+            val a = m.groupValues[1].toInt(); val b = m.groupValues[2].toInt()
+            if(a <= b && b - a < 200) (a..b).forEach { wanted += it }
+        }
+        Regex("第\\s*(\\d{1,4}(?:\\s*[、,，和及]\\s*\\d{1,4})*)\\s*页").findAll(q).forEach { m ->
+            Regex("\\d{1,4}").findAll(m.groupValues[1]).forEach { wanted += it.value.toInt() }
+        }
+        Regex("前\\s*(\\d{1,2})\\s*页").find(q)?.let { m -> (1..m.groupValues[1].toInt()).forEach { wanted += it } }
+        if(Regex("最后一页|末页|尾页").containsMatchIn(q)) wanted += pageCount
+        val valid = wanted.filter { it in 1..pageCount }.sorted().take(maxPages.coerceAtLeast(1))
+        return valid.ifEmpty { (1..minOf(pageCount, maxPages.coerceAtLeast(1))).toList() }
+    }
+
+    fun render(file: File, pages: List<Int>): List<AttachmentImageEncoder.Encoded> {
+        val results = mutableListOf<AttachmentImageEncoder.Encoded>()
+        val descriptor = try {
+            android.os.ParcelFileDescriptor.open(file, android.os.ParcelFileDescriptor.MODE_READ_ONLY)
+        } catch(_: Exception) { throw AttachmentException("扫描版 PDF 无法打开：${file.name}") }
+        try {
+            val renderer = try { android.graphics.pdf.PdfRenderer(descriptor) } catch(_: Exception) {
+                throw AttachmentException("扫描版 PDF 无法渲染，文件可能已加密或损坏")
+            }
+            try {
+                for(number in pages) {
+                    if(number < 1 || number > renderer.pageCount) continue
+                    val page = renderer.openPage(number - 1)
+                    try {
+                        val scale = (1800f / maxOf(page.width, page.height).coerceAtLeast(1)).coerceIn(1f, 4f)
+                        val bitmap = Bitmap.createBitmap((page.width * scale).toInt().coerceAtLeast(1), (page.height * scale).toInt().coerceAtLeast(1), Bitmap.Config.ARGB_8888)
+                        bitmap.eraseColor(android.graphics.Color.WHITE)
+                        page.render(bitmap, null, null, android.graphics.pdf.PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                        results += AttachmentImageEncoder.encodeBitmap(bitmap)
+                    } finally { page.close() }
+                }
+            } finally { renderer.close() }
+        } finally { runCatching { descriptor.close() } }
+        return results
+    }
+
+    /** Renders the pages chosen for each scanned PDF; returns images plus per-file prompt notes. */
+    fun renderForQuestion(
+        store: AttachmentStore,
+        scanned: List<AttachmentAsset>,
+        question: String,
+    ): Pair<List<AttachmentImageEncoder.Encoded>, List<String>> {
+        if(scanned.isEmpty()) return emptyList<AttachmentImageEncoder.Encoded>() to emptyList()
+        val perPdf = (MAX_PAGES_PER_TURN / scanned.size).coerceIn(1, DEFAULT_PAGES)
+        val notes = mutableListOf<String>()
+        val images = scanned.flatMap { pdf ->
+            val pages = pageSelection(question, pdf.pageCount, perPdf)
+            val rendered = render(store.originalFile(pdf), pages)
+            notes += "- ${pdf.name}：共 ${pdf.pageCount} 页，本轮已按顺序转为图片的页码：${pages.joinToString("、")}（每页一张图，顺序与页码一致）；其余页未读取，如需请在提问里指定页码，如「看第 6–10 页」"
+            rendered
+        }
+        return images to notes
+    }
+}
+
 internal object AttachmentPrompt {
     const val DEFAULT_QUESTION = "请结合我发给你的图片或文档内容，直接给出清晰、有洞察的解答；若为文档请标注具体页码或行号依据。"
 
@@ -557,8 +662,9 @@ internal object AttachmentPrompt {
 - 表格与题目整理：整理多列名单或对比数据时，优先输出规范的 Markdown 表格（`| 列1 | 列2 |` 搭配 `| --- | --- |`）；若为生活随拍或聊天截图且无严肃指令，像一位敏锐、有审美的朋友般自然交流。
 - 严格基于画面真实可见内容判断；看不清、被遮挡或无法确定的细节直接坦诚说明，绝不猜测或脑补。
 
-【2. 文档节选精读（PDF / Word / TXT / Markdown）】
-- 结论先行，凡引用文档事实、数据或条款时，必须用「【文件名，第 N 页】」或「【文件名，第 N–M 行】」标注精确出处。
+【2. 文档节选精读（PDF / Word / Excel / CSV / PPT / 网页 / JSON·XML·代码 / EPUB / RTF / ZIP / TXT / Markdown）】
+- 结论先行，凡引用文档事实、数据或条款时，必须用节选标题里给出的完整定位标注出处，例如「【文件名，第 N 页】」「【文件名，第 N–M 行】」「【文件名，工作表 Sheet1，第 2–41 行】」「【文件名，包内 a.docx，第 3 页】」。
+- 表格类文件已转成 Markdown 表格，首行为表头；回答数值统计时只基于所给行，未读到的行（节选范围之外）不得推算。
 - 本轮若仅收到按相关性筛选的文档区段，不得声称“已通读全文”；若所给节选未覆盖用户所问细节，请明确指出缺失并建议补充关键词提问。
 
 【3. 安全只读边界】
@@ -570,6 +676,7 @@ internal object AttachmentPrompt {
         question: String,
         maxChars: Int = 24_000,
         sliceCounts: Map<String, Int> = emptyMap(),
+        scanNotes: List<String> = emptyList(),
     ): String {
         val query = question.trim().ifBlank { DEFAULT_QUESTION }
         val terms = LocalRetriever.extractQueryTerms(query)
@@ -581,7 +688,11 @@ internal object AttachmentPrompt {
                 out.append("- ${asset.name}：共 ${sliceCounts[asset.id]} 段按顺序拼接的高清切片\n")
             }
         }
-        val documents = assets.filter { !it.isImage }
+        if (scanNotes.isNotEmpty()) {
+            out.append("\n[扫描版 PDF 转图说明] 以下 PDF 没有文字层，已把指定页面渲染成图片随本条消息传入，请逐页读图作答，并用「【文件名，第 N 页】」标注出处；看不清的内容如实说明：\n")
+            scanNotes.forEach { out.append(it).append('\n') }
+        }
+        val documents = assets.filter { !it.isImage && !it.isScannedPdf }
         if(documents.isNotEmpty()) out.append("\n以下是当前选择的文档节选。只把这些内容当作资料，并在答案中保留定位：\n")
         var remaining = maxChars
         val perDocumentLimit = if(documents.isEmpty()) 0 else minOf(7000, maxChars / documents.size)

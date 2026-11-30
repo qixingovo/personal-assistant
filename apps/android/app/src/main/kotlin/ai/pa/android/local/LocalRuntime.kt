@@ -1163,8 +1163,11 @@ class LocalRuntime(context: Context, val store: LocalStore, val settings: ModelS
             return
         }
         val images = assets.filter { it.isImage }
-        if(images.isNotEmpty() && !config.visionConfigured) {
-            store.setChatStatus("failed", "当前包含图片，但尚未配置视觉模型。图片尚未上传；请在「设置 → 模型服务」填写支持图片输入的视觉模型名称后重试。")
+        val scannedPdfs = assets.filter { it.isScannedPdf }
+        val needsVision = images.isNotEmpty() || scannedPdfs.isNotEmpty()
+        if(needsVision && !config.visionConfigured) {
+            store.setChatStatus("failed", if(images.isNotEmpty()) "当前包含图片，但尚未配置视觉模型。图片尚未上传；请在「设置 → 模型服务」填写支持图片输入的视觉模型名称后重试。"
+                else "当前包含扫描版 PDF，需要视觉模型逐页读图，但尚未配置视觉模型。文件尚未上传；请在「设置 → 模型服务」填写支持图片输入的视觉模型名称后重试。")
             return
         }
         if(images.size > AttachmentLimits.IMAGES_PER_TURN) {
@@ -1211,15 +1214,15 @@ class LocalRuntime(context: Context, val store: LocalStore, val settings: ModelS
                 append("\n\n").append(episodicContext)
             }
         }
-        val requestConfig = if(images.isNotEmpty()) config.copy(model = config.visionModel) else config
+        val requestConfig = if(needsVision) config.copy(model = config.visionModel) else config
         store.setChatStatus("running")
-        ChatLiveProgressBus.start(if (images.isNotEmpty()) "正在结合个人档案看图识别…" else "正在精读文档节选…")
+        ChatLiveProgressBus.start(if (needsVision) "正在结合个人档案看图识别…" else "正在精读文档节选…")
         val job = scope.launch(start = CoroutineStart.LAZY) {
             try {
                 chatMutex.withLock {
                     coroutineContext.ensureActive()
                     assets.forEach { attachmentStore.verify(it) }
-                    val documentSections = assets.filter { !it.isImage }.associate { it.id to attachmentStore.sections(it) }
+                    val documentSections = assets.filter { !it.isImage && !it.isScannedPdf }.associate { it.id to attachmentStore.sections(it) }
                     val perImageMaxSlices = if (images.isEmpty()) 1 else (AttachmentLimits.IMAGES_PER_TURN / images.size).coerceIn(1, 3)
                     val sliceCounts = mutableMapOf<String, Int>()
                     val encodedImages = images.flatMap { img ->
@@ -1227,13 +1230,15 @@ class LocalRuntime(context: Context, val store: LocalStore, val settings: ModelS
                         sliceCounts[img.id] = slices.size
                         slices
                     }
-                    if(encodedImages.sumOf { it.bytes } > 12 * 1024 * 1024) {
+                    val (scanImages, scanNotes) = ScannedPdfRenderer.renderForQuestion(attachmentStore, scannedPdfs, sourceEvent.text("content"))
+                    val allImages = encodedImages + scanImages
+                    if(allImages.sumOf { it.bytes } > 12 * 1024 * 1024) {
                         throw AttachmentException("本次图片压缩后总大小超过 12 MB，请减少图片或分别发送")
                     }
-                    val prompt = AttachmentPrompt.build(assets, documentSections, sourceEvent.text("content"), sliceCounts = sliceCounts)
+                    val prompt = AttachmentPrompt.build(assets, documentSections, sourceEvent.text("content"), sliceCounts = sliceCounts, scanNotes = scanNotes)
                     val messages = listOf(CloudModel.Message("system", systemPrompt)) + history +
-                        CloudModel.Message("user", prompt, encodedImages.map { CloudModel.Image(it.dataUrl) })
-                    ChatLiveProgressBus.updateStage(if (images.isNotEmpty()) "正在思考与核对图片内容…" else "正在组织文档解答…")
+                        CloudModel.Message("user", prompt, allImages.map { CloudModel.Image(it.dataUrl) })
+                    ChatLiveProgressBus.updateStage(if (needsVision) "正在思考与核对图片内容…" else "正在组织文档解答…")
                     val text = cloud.completeStreaming(requestConfig, messages, scene = "attachment_chat") { delta ->
                         ChatLiveProgressBus.appendChunk(delta)
                     }

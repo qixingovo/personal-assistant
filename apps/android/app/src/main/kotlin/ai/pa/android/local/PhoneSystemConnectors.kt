@@ -816,23 +816,17 @@ internal object AssistantFilesManager {
         true
     }.getOrDefault(false)
 
-    fun isPreviewableText(name: String, mimeType: String): Boolean {
-        val lower = name.lowercase()
-        return mimeType.startsWith("text/") ||
-            lower.endsWith(".txt") || lower.endsWith(".md") || lower.endsWith(".csv") ||
-            lower.endsWith(".json") || lower.endsWith(".log") || lower.endsWith(".py") ||
-            lower.endsWith(".kt") || lower.endsWith(".js") || lower.endsWith(".ts") ||
-            lower.endsWith(".html") || lower.endsWith(".xml") || lower.endsWith(".yaml") || lower.endsWith(".yml")
-    }
+    fun isPreviewableText(name: String, mimeType: String): Boolean =
+        mimeType.startsWith("text/") || DocumentFormatSupport.isReadableName(name)
 
-    fun readTextPreview(record: AssistantFileRecord): String? {
-        if (!isPreviewableText(record.name, record.mimeType) || record.sizeBytes > 512_000L) return null
+    /** Excerpt for the assistant folder: TXT/CSV/code plus DOCX/XLSX/PPTX/EPUB/RTF/ZIP/HTML and (with a Context) PDF. */
+    fun readTextPreview(record: AssistantFileRecord, context: Context? = null): String? {
+        val isPdf = record.name.endsWith(".pdf", ignoreCase = true) || record.mimeType == "application/pdf"
+        if (isPdf && context == null) return null
+        if (!isPdf && !isPreviewableText(record.name, record.mimeType)) return null
+        if (record.sizeBytes > DocumentFormatSupport.MAX_PREVIEW_BYTES) return null
         return runCatching {
-            record.file.bufferedReader(Charsets.UTF_8).use { reader ->
-                val buf = CharArray(12_000)
-                val n = reader.read(buf)
-                if (n > 0) String(buf, 0, n) else ""
-            }
+            DocumentFormatSupport.previewExcerpt(context, record.file, if (isPdf && !record.name.endsWith(".pdf", true)) record.name + ".pdf" else record.name, 12_000)
         }.getOrNull()
     }
 }
@@ -918,11 +912,9 @@ internal object PhoneFilesConnector {
         }
         val wantsExcerpt = Regex("内容|读|看|梳理|总结|摘要|里面写了").containsMatchIn(query)
         val excerpt = if (wantsExcerpt) {
-            matched.firstOrNull { isReadableTextFile(it) }?.let { f ->
-                readTextExcerpt(context, Uri.parse(f.uri))?.let { text ->
-                    "文件「${f.name}」节选：\n$text"
-                }
-            }.orEmpty()
+            matched.filter { isReadableDocument(it) }.take(2).mapNotNull { f ->
+                readDocumentExcerpt(context, f)?.let { text -> "文件「${f.name}」节选：\n$text" }
+            }.joinToString("\n\n")
         } else ""
         return matched to excerpt
     }
@@ -1012,27 +1004,40 @@ internal object PhoneFilesConnector {
         return out
     }
 
-    private fun isReadableTextFile(item: PhoneFileItem): Boolean {
+    private fun isReadableDocument(item: PhoneFileItem): Boolean {
         val lower = item.name.lowercase()
-        return item.sizeBytes in 1L..512_000L && (
-            item.mimeType.startsWith("text/") ||
-                lower.endsWith(".txt") || lower.endsWith(".md") ||
-                lower.endsWith(".csv") || lower.endsWith(".json") || lower.endsWith(".log")
-            )
+        if (item.sizeBytes !in 1L..DocumentFormatSupport.MAX_PREVIEW_BYTES) return false
+        return item.mimeType.startsWith("text/") || lower.endsWith(".pdf") ||
+            DocumentFormatSupport.isReadableName(item.name)
     }
 
-    private fun readTextExcerpt(context: Context, uri: Uri): String? = runCatching {
+    /** Reads a bounded excerpt of any supported document; content:// files are copied to cache first and deleted after. */
+    private fun readDocumentExcerpt(context: Context, item: PhoneFileItem): String? = runCatching {
+        val uri = Uri.parse(item.uri)
+        val ext = item.name.substringAfterLast('.', "").lowercase().ifBlank { "txt" }
         if (uri.scheme == "file") {
             val f = File(uri.path.orEmpty())
-            if (f.isFile) return f.bufferedReader(Charsets.UTF_8).use { r ->
-                val buf = CharArray(1500); val n = r.read(buf); if (n > 0) String(buf, 0, n).trim() else null
+            if (f.isFile) return@runCatching DocumentFormatSupport.previewExcerpt(context, f, item.name, 2500)
+        }
+        val dir = File(context.cacheDir, "phone-doc-preview").apply { mkdirs() }
+        val temp = File(dir, "${UUID.randomUUID()}.$ext")
+        try {
+            val input = context.contentResolver.openInputStream(uri) ?: return@runCatching null
+            var written = 0L
+            input.use { source ->
+                temp.outputStream().use { output ->
+                    val buffer = ByteArray(32 * 1024)
+                    while (true) {
+                        val count = source.read(buffer)
+                        if (count < 0) break
+                        written += count
+                        if (written > DocumentFormatSupport.MAX_PREVIEW_BYTES) return@runCatching null
+                        output.write(buffer, 0, count)
+                    }
+                }
             }
-        }
-        context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { reader ->
-            val buf = CharArray(1500)
-            val n = reader.read(buf)
-            if (n > 0) String(buf, 0, n).trim() else null
-        }
+            DocumentFormatSupport.previewExcerpt(context, temp, item.name, 2500)
+        } finally { temp.delete() }
     }.getOrNull()
 
     private fun collectFiles(context: Context, folders: List<GrantedFolder>, maxFiles: Int): List<PhoneFileItem> {

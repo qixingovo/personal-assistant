@@ -1609,7 +1609,7 @@ internal fun AssistantFilesScreen(
                     shape = RoundedCornerShape(16.dp),
                     border = BorderStroke(1.dp, TodayPalette.BorderSubtle),
                     modifier = Modifier.fillMaxWidth().clickable {
-                        val txt = AssistantFilesManager.readTextPreview(rec)
+                        val txt = AssistantFilesManager.readTextPreview(rec, context)
                         if (txt != null) previewFile = rec to txt
                         else if (!AssistantFilesManager.openWithSystemApp(context, rec)) {
                             m.connectorMessage = "手机上没有可打开该类型文件的应用。"

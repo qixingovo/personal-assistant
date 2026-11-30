@@ -622,7 +622,9 @@ private fun AttachmentChip(asset: AttachmentAsset, onOpen: () -> Unit, onRemove:
                 Text(
                     when {
                         !asset.usable -> asset.detail.ifBlank { "不可用" }
+                        asset.isScannedPdf -> "${asset.pageCount} 页 · 扫描件，发送时转图识读"
                         asset.kind == AttachmentKind.PDF -> "${asset.pageCount} 页 · 点击查看提取原文"
+                        asset.kind == AttachmentKind.SLIDES -> "${asset.pageCount} 页幻灯片 · ${asset.charCount} 字符 · 点击查看原文"
                         asset.kind != AttachmentKind.IMAGE -> "${asset.charCount} 字符 · 点击查看原文"
                         else -> "图片 · 点击预览"
                     },

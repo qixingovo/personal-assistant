@@ -36,18 +36,22 @@ internal class PersonalAgentService(
         val config = settings.load()
         require(config.configured) { "请先配置模型服务与 API Key；材料仍保存在手机，未生成资料草稿" }
         val images = assets.filter { it.isImage }
-        if(images.isNotEmpty()) require(config.visionConfigured) { "材料包含图片，请先配置视觉模型；图片尚未上传" }
+        val scannedPdfs = assets.filter { it.isScannedPdf }
+        val needsVision = images.isNotEmpty() || scannedPdfs.isNotEmpty()
+        if(needsVision) require(config.visionConfigured) { "材料包含图片或扫描版 PDF，请先配置视觉模型；内容尚未上传" }
         require(images.size <= AttachmentLimits.IMAGES_PER_TURN) { "每次最多提取 ${AttachmentLimits.IMAGES_PER_TURN} 张图片" }
-        val documents = assets.filter { !it.isImage }.associate { asset ->
+        val documents = assets.filter { !it.isImage && !it.isScannedPdf }.associate { asset ->
             asset.id to attachments.sections(asset).joinToString("\n\n") { "【${it.locator}】\n${it.text}" }
         }
         val perImageMaxSlices = if (images.isEmpty()) 1 else (AttachmentLimits.IMAGES_PER_TURN / images.size).coerceIn(1, 3)
         val sliceCounts = mutableMapOf<String, Int>()
-        val encoded = images.flatMap { img ->
+        val imageEncoded = images.flatMap { img ->
             val slices = AttachmentImageEncoder.encodeForVision(attachments.originalFile(img), maxSlices = perImageMaxSlices)
             sliceCounts[img.id] = slices.size
             slices
         }
+        val (scanEncoded, scanNotes) = ScannedPdfRenderer.renderForQuestion(attachments, scannedPdfs, sourceText)
+        val encoded = imageEncoded + scanEncoded
         if(encoded.sumOf { it.bytes } > 12 * 1024 * 1024) throw AttachmentException("图片压缩后总量过大，请分批提取")
         val prompt = buildString {
             append("用户提取要求：\n").append(sourceText.ifBlank { "提取个人字段与获奖信息" }).append("\n\n")
@@ -60,13 +64,18 @@ internal class PersonalAgentService(
             append("本次允许引用的附件：\n")
             assets.forEach { asset ->
                 val sliceNote = (sliceCounts[asset.id] ?: 1).let { if (it > 1) "（已切分为 $it 张有序高清局部图）" else "" }
-                append("- ${asset.id}｜${asset.name}｜${asset.kind.label}$sliceNote\n")
+                val scanNote = if(asset.isScannedPdf) "（扫描版 PDF，已转页面图片传入）" else ""
+                append("- ${asset.id}｜${asset.name}｜${asset.kind.label}$sliceNote$scanNote\n")
+            }
+            if(scanNotes.isNotEmpty()) {
+                append("\n扫描版 PDF 转图说明：\n")
+                scanNotes.forEach { append(it).append('\n') }
             }
             documents.forEach { (id, text) ->
                 append("\n## attachment:$id 提取文本\n").append(text.take(18_000)).append('\n')
             }
         }
-        val requestConfig = if(images.isNotEmpty()) config.copy(model = config.visionModel) else config
+        val requestConfig = if(needsVision) config.copy(model = config.visionModel) else config
         val raw = cloud.complete(requestConfig, listOf(
             CloudModel.Message("system", EXTRACTION_SYSTEM),
             CloudModel.Message("user", prompt, encoded.map { CloudModel.Image(it.dataUrl) }),
