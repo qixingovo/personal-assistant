@@ -1806,8 +1806,13 @@ internal class LocalViewModel @JvmOverloads constructor(app: Application, val ru
             error = if(attachments.isNotEmpty()) "联网搜索状态暂不支持同时附带文件，请移除附件后发送问题。" else "请输入要联网搜索的问题。"
             return
         }
-        if(mode == ComposerMode.WORD && (attachments.size != 1 || attachments.single().kind != AttachmentKind.WORD)) {
-            error = "填写 Word 状态需要单独选择一份 DOCX，再点击发送。"
+        if(mode == ComposerMode.WORD && (
+                attachments.size != 1 ||
+                !(attachments.single().kind == AttachmentKind.WORD ||
+                    (attachments.single().kind == AttachmentKind.SHEET && attachments.single().name.endsWith(".xlsx", ignoreCase = true)))
+            )
+        ) {
+            error = "填写表格状态需要单独选择一份 DOCX 或 XLSX，再点击发送。"
             return
         }
         error = null
@@ -2007,6 +2012,33 @@ internal class LocalViewModel @JvmOverloads constructor(app: Application, val ru
     fun fillWord(asset: AttachmentAsset) = action {
         require(asset.kind == AttachmentKind.WORD) { "仅 DOCX 支持自动填表" }
         runtime.send("请按我的已确认个人资料和获奖信息填写这份 Word 申请表；缺失项留空并列出，不覆盖原件。", listOf(asset))
+    }
+    fun fillSpreadsheet(asset: AttachmentAsset) = action {
+        require(asset.kind == AttachmentKind.SHEET && asset.name.endsWith(".xlsx", ignoreCase = true)) { "仅 XLSX 支持自动填表" }
+        runtime.send("请按我的已确认个人资料和获奖信息填写这份 Excel 表格；缺失项留空并列出，不覆盖原件。", listOf(asset))
+    }
+    fun exportChatReply(content: String, format: ExportDocFormat, onReady: (AttachmentAsset) -> Unit) = action {
+        val published = DocumentExportSupport.exportReplyBubbleToFile(
+            context = getApplication(),
+            attachmentStore = runtime.attachmentStore,
+            replyContent = content,
+            format = format,
+        )
+        withContext(Dispatchers.Main) {
+            attachmentMessage = "已导出「${published.asset.name}」至助理文件夹与系统 Download/PersonalAssistant 目录。"
+            onReady(published.asset)
+        }
+    }
+    fun exportConfirmedAwardsXlsx(onReady: (AttachmentAsset) -> Unit) = action {
+        val published = DocumentExportSupport.exportAwardsWorkbook(
+            context = getApplication(),
+            attachmentStore = runtime.attachmentStore,
+            personalStore = runtime.personalStore,
+        )
+        withContext(Dispatchers.Main) {
+            attachmentMessage = "已导出「${published.asset.name}」至助理文件夹与系统 Download/PersonalAssistant 目录。"
+            onReady(published.asset)
+        }
     }
     fun exportAttachment(asset: AttachmentAsset, target: Uri) = action {
         val source = runtime.attachmentStore.verifyOriginal(asset)

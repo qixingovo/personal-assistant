@@ -674,7 +674,10 @@ internal fun LocalApp(
             AttachmentPreviewDialog(asset, store = m.runtime.attachmentStore, onDismiss = { viewingAttachment = null },
                 onExport = { exportAttachment.launch(asset.name) },
                 onExtract = { viewingAttachment = null; m.extractPersonal(asset) },
-                onFill = { viewingAttachment = null; m.fillWord(asset) })
+                onFill = {
+                    viewingAttachment = null
+                    if (asset.kind == AttachmentKind.SHEET) m.fillSpreadsheet(asset) else m.fillWord(asset)
+                })
         }
         if(attachmentPicker) AttachmentPickerDialog(m.pendingAttachments.size, onDismiss = { attachmentPicker = false }, onImport = {
             attachmentPicker = false; m.importPickerItems(it)
@@ -880,6 +883,13 @@ private fun Chat(
                                 } else null,
                                 onDeleteMessage = if (eventType in setOf("user", "reply", "error")) {
                                     { m.deleteChatItem(item.rawIndices) }
+                                } else null,
+                                onExportBubble = if (eventType == "reply") {
+                                    { format ->
+                                        m.exportChatReply(item.event.str("content"), format) { generatedAsset ->
+                                            onOpenAttachment(generatedAsset)
+                                        }
+                                    }
                                 } else null,
                             )
                             if (matchedDraft != null) {

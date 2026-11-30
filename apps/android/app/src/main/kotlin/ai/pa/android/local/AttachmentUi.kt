@@ -11,6 +11,7 @@ import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import android.util.LruCache
+import android.webkit.MimeTypeMap
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -24,8 +25,11 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -51,6 +55,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -349,6 +354,56 @@ internal object ImageMediaActions {
         }
         val chooser = Intent.createChooser(shareIntent, "分享图片").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         context.startActivity(chooser)
+        true
+    }.getOrDefault(false)
+}
+
+/** Stages documents under assistant_files/.share_stage with their real display filename for FileProvider sharing/opening. */
+internal object DocumentFileActions {
+    private fun stageForProvider(context: Context, sourceFile: File, displayName: String): File {
+        val dir = File(AssistantFilesManager.dir(context), ".share_stage").apply { mkdirs() }
+        val safeName = AssistantFilesManager.sanitizeName(displayName)
+        val staged = File(dir, safeName)
+        if (!staged.isFile || staged.length() != sourceFile.length() || staged.lastModified() < sourceFile.lastModified()) {
+            sourceFile.copyTo(staged, overwrite = true)
+        }
+        return staged
+    }
+
+    private fun resolveMime(displayName: String, reportedMime: String): String {
+        val clean = reportedMime.trim().lowercase()
+        if (clean.isNotBlank() && clean != "application/octet-stream") return clean
+        val ext = displayName.substringAfterLast('.', "").lowercase()
+        return DocumentFormatSupport.kindForExtension(ext)?.let { DocumentFormatSupport.canonicalMime(it, ext, clean) }
+            ?: MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
+            ?: "*/*"
+    }
+
+    fun shareDocument(context: Context, sourceFile: File, displayName: String, mimeType: String = "*/*"): Boolean = runCatching {
+        if (!sourceFile.isFile) return false
+        val staged = stageForProvider(context, sourceFile, displayName)
+        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", staged)
+        val resolved = resolveMime(displayName, mimeType)
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = resolved
+            putExtra(Intent.EXTRA_STREAM, uri)
+            putExtra(Intent.EXTRA_SUBJECT, staged.name)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        context.startActivity(Intent.createChooser(intent, "分享 ${staged.name}").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        true
+    }.getOrDefault(false)
+
+    fun openDocument(context: Context, sourceFile: File, displayName: String, mimeType: String = "*/*"): Boolean = runCatching {
+        if (!sourceFile.isFile) return false
+        val staged = stageForProvider(context, sourceFile, displayName)
+        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", staged)
+        val resolved = resolveMime(displayName, mimeType)
+        val intent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, resolved)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        context.startActivity(Intent.createChooser(intent, "打开 ${staged.name}").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
         true
     }.getOrDefault(false)
 }
@@ -697,6 +752,8 @@ internal fun AttachmentPreviewDialog(
             runCatching { attachmentStore.previewText(asset) }.getOrElse { "原文读取失败：${it.message ?: "未知错误"}" }
         }
     }
+    var actionNotice by remember(asset.id) { mutableStateOf<String?>(null) }
+    val fillableSheet = asset.kind == AttachmentKind.SHEET && asset.name.endsWith(".xlsx", ignoreCase = true)
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(asset.name, maxLines = 2, overflow = TextOverflow.Ellipsis) },
@@ -706,6 +763,35 @@ internal fun AttachmentPreviewDialog(
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 Text("${asset.kind.label} · ${asset.size} 字节", style = MaterialTheme.typography.bodySmall, color = TodayPalette.Muted)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    OutlinedButton(
+                        onClick = {
+                            val ok = runCatching {
+                                DocumentFileActions.shareDocument(context, attachmentStore.originalFile(asset), asset.name, asset.mime)
+                            }.getOrDefault(false)
+                            if (!ok) actionNotice = "无法唤起系统分享，请检查原文件是否存在"
+                        },
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                        modifier = Modifier.defaultMinSize(minHeight = 34.dp),
+                    ) { Text("分享发微信", style = MaterialTheme.typography.labelLarge) }
+                    OutlinedButton(
+                        onClick = {
+                            val ok = runCatching {
+                                DocumentFileActions.openDocument(context, attachmentStore.originalFile(asset), asset.name, asset.mime)
+                            }.getOrDefault(false)
+                            if (!ok) actionNotice = "未找到可打开该格式的应用，可点左侧「分享发微信」传出查看"
+                        },
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                        modifier = Modifier.defaultMinSize(minHeight = 34.dp),
+                    ) { Text("用其他应用打开", style = MaterialTheme.typography.labelLarge) }
+                }
+                actionNotice?.let {
+                    Text(it, style = MaterialTheme.typography.labelSmall, color = TodayPalette.Danger.text)
+                }
                 Text("以下为保存在手机上的提取文本，页码、行号或段落用于核对模型回答；不代表已上传全文。",
                     style = MaterialTheme.typography.bodySmall, color = TodayPalette.Muted)
                 SelectionContainer {
@@ -722,7 +808,9 @@ internal fun AttachmentPreviewDialog(
         dismissButton = {
             Row {
                 if(onExtract != null) TextButton(onClick = onExtract) { Text("提取到个人资料") }
-                if(onFill != null && asset.kind == AttachmentKind.WORD) TextButton(onClick = onFill) { Text("填写此申请表") }
+                if(onFill != null && (asset.kind == AttachmentKind.WORD || fillableSheet)) {
+                    TextButton(onClick = onFill) { Text(if (asset.kind == AttachmentKind.WORD) "填写此申请表" else "填写此表格") }
+                }
             }
         },
     )

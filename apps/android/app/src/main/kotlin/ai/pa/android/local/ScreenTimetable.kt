@@ -40,6 +40,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -52,6 +53,9 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.temporal.ChronoUnit
@@ -220,6 +224,20 @@ internal fun TimetableScreen(
     var editingCourse by remember { mutableStateOf<TimetableCourseEntry?>(null) }
     var showAddDialog by remember { mutableStateOf(false) }
     var showTermSettings by remember { mutableStateOf(false) }
+    var exportedAsset by remember { mutableStateOf<AttachmentAsset?>(null) }
+    val scope = rememberCoroutineScope()
+    val attachmentStore = remember(context) { AttachmentStore(context) }
+    val saveAsLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("*/*")) { uri ->
+        val asset = exportedAsset
+        if (uri != null && asset != null) {
+            scope.launch(Dispatchers.IO) {
+                runCatching {
+                    val source = attachmentStore.verifyOriginal(asset)
+                    context.contentResolver.openOutputStream(uri, "wt")?.use { out -> source.inputStream().use { it.copyTo(out) } }
+                }
+            }
+        }
+    }
 
     val openDocLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
@@ -264,6 +282,25 @@ internal fun TimetableScreen(
                 }
             }
             Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                if (config.courses.isNotEmpty()) {
+                    TextButton(
+                        onClick = {
+                            scope.launch {
+                                runCatching {
+                                    withContext(Dispatchers.IO) {
+                                        DocumentExportSupport.exportTimetableWorkbook(context, attachmentStore, config, selectedWeek)
+                                    }
+                                }.onSuccess { published ->
+                                    notice = "已导出「${published.asset.name}」至助理文件夹与系统 Download/PersonalAssistant 目录"
+                                    exportedAsset = published.asset
+                                }.onFailure { err ->
+                                    notice = "课表导出失败：${err.message ?: "请稍后重试"}"
+                                }
+                            }
+                        },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                    ) { Text("导出") }
+                }
                 TextButton(onClick = { openDocLauncher.launch(arrayOf("*/*")) }, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)) {
                     Text("导入")
                 }
@@ -541,6 +578,14 @@ internal fun TimetableScreen(
                 showTermSettings = false
                 notice = "已保存学期与作息时间设置。"
             },
+        )
+    }
+    exportedAsset?.let { asset ->
+        AttachmentPreviewDialog(
+            asset = asset,
+            store = attachmentStore,
+            onDismiss = { exportedAsset = null },
+            onExport = { saveAsLauncher.launch(asset.name) },
         )
     }
 }

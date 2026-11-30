@@ -109,7 +109,7 @@ class LocalRuntime(context: Context, val store: LocalStore, val settings: ModelS
             }
             val existingConfirmation = if(ExecutionPolicy.isBareTodoConfirmation(clean)) contextPending.singleOrNull() else null
             if(routePersonalChatLocked(sourceEvent, attachments)) {
-                // Explicit personal extraction and Word filling use dedicated, auditable pipelines.
+                // Explicit personal extraction and Word/Excel filling use dedicated, auditable pipelines.
             } else if(attachments.isEmpty() && reminderTarget != null && reminderAnswer != null) {
                 val targetTodo = reminderTarget
                 store.updateTodoReminder(targetTodo.text("id"), reminderAnswer)
@@ -130,6 +130,8 @@ class LocalRuntime(context: Context, val store: LocalStore, val settings: ModelS
             } else if(attachments.isEmpty() && existingConfirmation != null) {
                 store.appendChat("reply", "这条事项已在待办中，没有重复添加：${existingConfirmation.text("title")}。")
                 store.setChatStatus("idle")
+            } else if(routeDocumentGenerationLocked(sourceEvent, attachments)) {
+                // Direct document creation / conversion (.xlsx, .docx, .csv, .md, .txt) archived & attached.
             } else if(attachments.isNotEmpty()) {
                 startAttachmentChatLocked(sourceEvent)
             } else if(routeApiUsageQueryLocked(sourceEvent)) {
@@ -275,10 +277,18 @@ class LocalRuntime(context: Context, val store: LocalStore, val settings: ModelS
     private fun routePersonalChatLocked(sourceEvent: JsonObject, assets: List<AttachmentAsset>): Boolean {
         val message = sourceEvent.text("content")
         val word = assets.singleOrNull { it.kind == AttachmentKind.WORD }
-        if(word != null && Regex("自动填写|填写.*(?:申请|表)|填表|按.*要求.*填").containsMatchIn(message)) {
+        val xlsx = assets.singleOrNull { it.kind == AttachmentKind.SHEET && it.name.endsWith(".xlsx", ignoreCase = true) }
+        val fillPattern = Regex("自动填写|填写.*(?:申请|登记|汇总|统计|表)|填表|按.*要求.*填")
+        if(word != null && fillPattern.containsMatchIn(message)) {
             if(assets.size != 1) {
                 store.setChatStatus("failed", "填写 Word 申请表时请单独选择该 DOCX；个人字段和获奖资料会从已确认资料中读取。")
             } else startWordFillLocked(sourceEvent, word)
+            return true
+        }
+        if(xlsx != null && fillPattern.containsMatchIn(message)) {
+            if(assets.size != 1) {
+                store.setChatStatus("failed", "填写 Excel 表格时请单独选择该 XLSX；个人字段和获奖资料会从已确认资料中读取。")
+            } else startExcelFillLocked(sourceEvent, xlsx)
             return true
         }
         if(!isPersonalExtractionRequest(message)) return false
@@ -400,6 +410,109 @@ class LocalRuntime(context: Context, val store: LocalStore, val settings: ModelS
         }
         chatJob = job
         job.start()
+    }
+
+    private fun startExcelFillLocked(sourceEvent: JsonObject, asset: AttachmentAsset) {
+        val generation = ++sequence
+        chatGeneration = generation
+        store.setChatStatus("running")
+        ChatLiveProgressBus.start("正在分析 Excel 表格并自动填写…")
+        val job = scope.launch(start = CoroutineStart.LAZY) {
+            try {
+                chatMutex.withLock {
+                    val result = personalAgent.fillExcelForm(asset, sourceEvent.text("content"))
+                    coroutineContext.ensureActive()
+                    synchronized(gate) {
+                        if(!chatCurrent(generation)) return@synchronized
+                        val report = buildString {
+                            append("已生成 Excel 填写副本：").append(result.asset.name)
+                            append("\n已填写 ${result.filled.size} 项").append(result.filled.joinToString("、").let { if(it.isBlank()) "" else "：$it" })
+                            if(result.missing.isNotEmpty()) append("\n未填写 ${result.missing.size} 项（资料缺失或未匹配）：").append(result.missing.joinToString("、"))
+                            append("\n原件未修改，并已保存至助理文件夹与系统「Download/PersonalAssistant」目录；点击下方卡片可预览或分享发微信。")
+                        }
+                        store.appendChat(
+                            "reply",
+                            report,
+                            attachments = kotlinx.serialization.json.JsonArray(listOf(result.asset.toJson())),
+                            operationId = "${sourceEvent.text("id")}:reply",
+                        )
+                        store.setChatStatus("idle")
+                    }
+                }
+            } catch(_: CancellationException) {
+            } catch(e: Exception) {
+                synchronized(gate) {
+                    if(chatCurrent(generation)) {
+                        store.setChatStatus("failed", specialError(e))
+                        store.appendChat("state", "Excel 自动填写失败；原 XLSX 未修改，可检查表格结构与个人资料后重试。")
+                    }
+                }
+            } finally {
+                ChatLiveProgressBus.clear()
+                synchronized(gate) { if(chatGeneration == generation) chatJob = null }
+            }
+        }
+        chatJob = job
+        job.start()
+    }
+
+    private fun routeDocumentGenerationLocked(sourceEvent: JsonObject, assets: List<AttachmentAsset>): Boolean {
+        val message = sourceEvent.text("content")
+        val targetFormat = DocumentExportSupport.detectExportFormat(message) ?: return false
+        val events = store.snapshot().objects("events")
+        val index = events.indexOfFirst { it.text("id") == sourceEvent.text("id") }
+        val (segStart, _) = activeWindowSliceLocked(events, index.coerceAtLeast(0), message, allowBackgroundDistill = false)
+        val priorEvents = if (index > segStart) events.subList(segStart, index) else emptyList()
+        val historyContext = priorEvents
+            .filter { it.text("type") in setOf("user", "reply") }
+            .takeLast(8)
+            .joinToString("\n\n") { ev ->
+                val who = if (ev.text("type") == "user") "用户" else "助理"
+                "$who：${ev.text("content").take(2500)}"
+            }
+        val generation = ++sequence
+        chatGeneration = generation
+        store.setChatStatus("running")
+        ChatLiveProgressBus.start("正在整理并生成 ${targetFormat.label}…")
+        val job = scope.launch(start = CoroutineStart.LAZY) {
+            try {
+                chatMutex.withLock {
+                    val timetableSummary = TimetableChatHelper.chatScheduleContextIfRelevant(appContext, message)
+                    val (reply, published) = personalAgent.generateDocument(
+                        userMessage = message,
+                        assets = assets,
+                        targetFormat = targetFormat,
+                        historyContext = historyContext,
+                        timetableSummary = timetableSummary,
+                    )
+                    coroutineContext.ensureActive()
+                    synchronized(gate) {
+                        if (!chatCurrent(generation)) return@synchronized
+                        store.appendChat(
+                            "reply",
+                            reply,
+                            attachments = kotlinx.serialization.json.JsonArray(listOf(published.asset.toJson())),
+                            operationId = "${sourceEvent.text("id")}:reply",
+                        )
+                        store.setChatStatus("idle")
+                    }
+                }
+            } catch (_: CancellationException) {
+            } catch (e: Exception) {
+                synchronized(gate) {
+                    if (chatCurrent(generation)) {
+                        store.setChatStatus("failed", specialError(e))
+                        store.appendChat("state", "文档生成失败：${specialError(e)}。可调整要求后点击重试。")
+                    }
+                }
+            } finally {
+                ChatLiveProgressBus.clear()
+                synchronized(gate) { if (chatGeneration == generation) chatJob = null }
+            }
+        }
+        chatJob = job
+        job.start()
+        return true
     }
 
     private fun specialError(error: Exception): String = when(error) {
@@ -862,7 +975,7 @@ class LocalRuntime(context: Context, val store: LocalStore, val settings: ModelS
 
     private fun dispatchExistingUserEventLocked(user: JsonObject) {
         val userAssets = AttachmentAsset.fromEvent(user)
-        if (!routePersonalChatLocked(user, userAssets)) {
+        if (!routePersonalChatLocked(user, userAssets) && !routeDocumentGenerationLocked(user, userAssets)) {
             if (userAssets.isNotEmpty()) startAttachmentChatLocked(user)
             else if (
                 !routeApiUsageQueryLocked(user) &&

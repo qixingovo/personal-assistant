@@ -429,6 +429,11 @@ internal fun AwardIndexView(
     var evidenceFilter by remember { mutableStateOf(0) }
     var showSource by remember { mutableStateOf(false) }
     var expandedAwardPath by remember { mutableStateOf<String?>(null) }
+    var exportedAwardAsset by remember { mutableStateOf<AttachmentAsset?>(null) }
+    val exportAwardLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("*/*")) { uri ->
+        val asset = exportedAwardAsset
+        if (uri != null && asset != null) m.exportAttachment(asset, uri)
+    }
     val awards by produceState<List<AwardRecord>>(emptyList(), m.content, m.personalDrafts.size) {
         value = withContext(Dispatchers.IO) { runCatching { m.runtime.personalStore.listAwards() }.getOrDefault(emptyList()) }
     }
@@ -443,10 +448,17 @@ internal fun AwardIndexView(
                 label = { Text("搜索奖项、级别或颁发方") })
         }
         item {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                 FilterChip(evidenceFilter == 0, { evidenceFilter = 0 }, label = { Text("全部") })
                 FilterChip(evidenceFilter == 1, { evidenceFilter = 1 }, label = { Text("有佐证") })
                 FilterChip(evidenceFilter == 2, { evidenceFilter = 2 }, label = { Text("缺佐证") })
+                Spacer(Modifier.weight(1f))
+                if (awards.isNotEmpty()) {
+                    TextButton(
+                        onClick = { m.exportConfirmedAwardsXlsx { exportedAwardAsset = it } },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                    ) { Text("导出 Excel") }
+                }
             }
         }
         items(filtered, key = { it.path }) { award ->
@@ -482,6 +494,14 @@ internal fun AwardIndexView(
                 SelectionContainer(Modifier.padding(14.dp)) { Text(m.content, style = MaterialTheme.typography.bodySmall, color = TodayPalette.Ink) }
             }
         }
+    }
+    exportedAwardAsset?.let { asset ->
+        AttachmentPreviewDialog(
+            asset = asset,
+            store = m.runtime.attachmentStore,
+            onDismiss = { exportedAwardAsset = null },
+            onExport = { exportAwardLauncher.launch(asset.name) },
+        )
     }
 }
 

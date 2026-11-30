@@ -720,6 +720,7 @@ internal fun TodayMessage(
     onRegenerate: (() -> Unit)? = null,
     onEditResend: (() -> Unit)? = null,
     onDeleteMessage: (() -> Unit)? = null,
+    onExportBubble: ((ExportDocFormat) -> Unit)? = null,
 ) {
     val isUser = type == "user"
     val isProgress = type == "state" || type == "tool_start" || type == "tool_end"
@@ -744,6 +745,7 @@ internal fun TodayMessage(
             val hasAttachments = !isUser && !isError && attachedGroups.isNotEmpty()
             var bubbleMenuOpen by remember { mutableStateOf(false) }
             var freeSelectOpen by remember { mutableStateOf(false) }
+            var exportPickerOpen by remember { mutableStateOf(false) }
             val copyBody = remember(content, isUser) {
                 if (isUser) content else DeepSeekWebTools.splitSourcesFooter(content).body
             }
@@ -1006,6 +1008,19 @@ internal fun TodayMessage(
                                                 Text("重新生成", color = Color(0xFFA8D5FF), style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Medium)
                                             }
                                         }
+                                        if (!isUser && onExportBubble != null && copyBody.isNotBlank()) {
+                                            Box(Modifier.width(1.dp).height(15.dp).background(Color.White.copy(alpha = 0.16f)))
+                                            TextButton(
+                                                onClick = {
+                                                    bubbleMenuOpen = false
+                                                    exportPickerOpen = true
+                                                },
+                                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                                modifier = Modifier.defaultMinSize(minHeight = 36.dp),
+                                            ) {
+                                                Text("导出文件", color = Color(0xFF9EF0C8), style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Medium)
+                                            }
+                                        }
                                         Box(Modifier.width(1.dp).height(15.dp).background(Color.White.copy(alpha = 0.16f)))
                                         TextButton(
                                             onClick = {
@@ -1069,6 +1084,49 @@ internal fun TodayMessage(
                             },
                             dismissButton = {
                                 TextButton(onClick = { freeSelectOpen = false }) { Text("关闭") }
+                            },
+                        )
+                    }
+                    if (exportPickerOpen && onExportBubble != null) {
+                        val hasTables = remember(copyBody) { DocumentExportSupport.extractMarkdownTables(copyBody).isNotEmpty() }
+                        AlertDialog(
+                            onDismissRequest = { exportPickerOpen = false },
+                            title = { Text("本地导出为文件（0 Token）") },
+                            text = {
+                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Text(
+                                        if (hasTables) "已检测到回复中包含表格，推荐导出为 Excel（自动分工作表与冻结表头）或 Word 文档；导出后可直接转发微信或用 WPS 打开。"
+                                        else "将这条回复本地排版为独立文件，自动归档到助理文件夹与系统下载目录，导出后可一键转发微信。",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = TodayPalette.Muted,
+                                    )
+                                    val options = listOf(
+                                        ExportDocFormat.XLSX to if (hasTables) "自动提取表格并分工作表（推荐）" else "整理为带表头的工作簿",
+                                        ExportDocFormat.DOCX to if (!hasTables) "保留标题层级与表格排版（推荐）" else "完整正文与原生 Word 表格",
+                                        ExportDocFormat.CSV to "带 UTF-8 BOM 防 Excel/WPS 乱码",
+                                        ExportDocFormat.MARKDOWN to "保留原始 Markdown 格式",
+                                        ExportDocFormat.TEXT to "简洁纯文本文件",
+                                    )
+                                    options.forEach { (fmt, desc) ->
+                                        Surface(
+                                            color = TodayPalette.CardSoft,
+                                            shape = RoundedCornerShape(10.dp),
+                                            border = BorderStroke(1.dp, TodayPalette.BorderSoft),
+                                            modifier = Modifier.fillMaxWidth().clickable {
+                                                exportPickerOpen = false
+                                                onExportBubble(fmt)
+                                            },
+                                        ) {
+                                            Column(Modifier.padding(horizontal = 12.dp, vertical = 9.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                                Text(fmt.label, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold, color = TodayPalette.Ink)
+                                                Text(desc, style = MaterialTheme.typography.labelSmall, color = TodayPalette.Muted)
+                                            }
+                                        }
+                                    }
+                                }
+                            },
+                            confirmButton = {
+                                TextButton(onClick = { exportPickerOpen = false }) { Text("取消") }
                             },
                         )
                     }
