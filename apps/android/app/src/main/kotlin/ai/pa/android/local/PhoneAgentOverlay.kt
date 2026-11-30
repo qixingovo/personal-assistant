@@ -1,6 +1,7 @@
 package ai.pa.android.local
 
 import ai.pa.android.BuildConfig
+import ai.pa.android.MainActivity
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
 import android.content.ClipData
@@ -47,6 +48,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
@@ -343,6 +345,18 @@ internal data class PhoneAgentDebugEvent(
     val detail: String = "",
 )
 
+internal data class PendingVariablePrompt(
+    val preset: PhoneAgentPreset,
+    val variables: List<PhoneScriptVariable>,
+    val triggerSource: String,
+)
+
+internal data class PendingScheduleCountdown(
+    val presetId: String,
+    val presetName: String,
+    val secondsLeft: Int,
+)
+
 internal data class PhoneAgentUiState(
     val running: Boolean = false,
     val overlayVisible: Boolean = false,
@@ -351,6 +365,9 @@ internal data class PhoneAgentUiState(
     val messages: List<PhoneAgentLogItem> = emptyList(),
     val debugEvents: List<PhoneAgentDebugEvent> = emptyList(),
     val pendingConfirm: PendingHighRiskConfirm? = null,
+    val pendingVarPrompt: PendingVariablePrompt? = null,
+    val pendingCountdown: PendingScheduleCountdown? = null,
+    val pendingUnlockPrompt: PendingUnlockAutomation? = null,
     val mode: PhoneAgentMode = PhoneAgentMode.SCRIPT_AUTO,
     val quizContinuous: Boolean = true,
     val quizKbScope: String = "",
@@ -653,6 +670,7 @@ internal object PhoneAgentEngine {
     private const val MAX_HEAL_STEPS = 14
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var activeJob: Job? = null
+    private var countdownJob: Job? = null
     @Volatile
     private var lastSubstantiveGoal: String = ""
     private val sessionConstraints = mutableListOf<String>()
@@ -791,15 +809,142 @@ internal object PhoneAgentEngine {
 
     fun stop() {
         PhoneAgentBus.resolveConfirmation(false)
+        countdownJob?.cancel()
+        countdownJob = null
         activeJob?.cancel()
         activeJob = null
-        PhoneAgentBus.update { it.copy(running = false, statusText = "已停止", stepProgress = "", pendingConfirm = null) }
+        PhoneAgentBus.update {
+            it.copy(
+                running = false,
+                statusText = "已停止",
+                stepProgress = "",
+                pendingConfirm = null,
+                pendingCountdown = null,
+                pendingVarPrompt = null,
+            )
+        }
     }
 
-    fun runPreset(context: Context, preset: PhoneAgentPreset, extraGoal: String = "") {
+    fun dismissVarPrompt() {
+        PhoneAgentBus.update {
+            it.copy(
+                pendingVarPrompt = null,
+                statusText = if (it.running) it.statusText else "就绪",
+            )
+        }
+    }
+
+    fun submitVarPrompt(context: Context, values: Map<String, String>) {
+        val pending = PhoneAgentBus.state.value.pendingVarPrompt ?: return
+        PhoneAgentBus.update { it.copy(pendingVarPrompt = null) }
+        runPreset(
+            context = context,
+            preset = pending.preset,
+            providedArgs = values,
+            triggerSource = pending.triggerSource,
+            promptVariablesIfNeeded = false,
+        )
+    }
+
+    fun startScheduledCountdown(context: Context, preset: PhoneAgentPreset) {
+        val appCtx = context.applicationContext ?: context
+        countdownJob?.cancel()
+        if (AccessibilityAgentPrefs(appCtx).isOverlayEnabled() && Settings.canDrawOverlays(appCtx)) {
+            ScreenPerceptionBridge.showOverlay(startExpanded = true)
+        }
+        countdownJob = scope.launch {
+            for (sec in 3 downTo 1) {
+                PhoneAgentBus.update {
+                    it.copy(
+                        pendingCountdown = PendingScheduleCountdown(preset.id, preset.name, sec),
+                        statusText = "定时即将执行",
+                    )
+                }
+                delay(1000L)
+            }
+            PhoneAgentBus.update { it.copy(pendingCountdown = null) }
+            runPreset(
+                context = appCtx,
+                preset = preset,
+                triggerSource = "定时",
+                promptVariablesIfNeeded = false,
+            )
+        }
+    }
+
+    fun cancelScheduledCountdown(context: Context, runNow: Boolean = false) {
+        val appCtx = context.applicationContext ?: context
+        val pending = PhoneAgentBus.state.value.pendingCountdown ?: return
+        countdownJob?.cancel()
+        countdownJob = null
+        PhoneAgentBus.update { it.copy(pendingCountdown = null, statusText = if (it.running) it.statusText else "就绪") }
+        val preset = PhoneAgentPresetStore(appCtx).findByNameOrId(pending.presetId)
+        if (runNow && preset != null) {
+            runPreset(appCtx, preset, triggerSource = "定时", promptVariablesIfNeeded = false)
+        } else {
+            PhoneAgentBus.appendMessage("step", "⏹ 已取消「${pending.presetName}」本次定时执行")
+            PhoneAgentPresetStore(appCtx).recordPresetRun(
+                pending.presetId,
+                PhoneAutomationRunRecord(
+                    timestampMs = System.currentTimeMillis(),
+                    ok = false,
+                    summary = "已手动取消定时倒计时",
+                    durationMs = 0L,
+                    triggerSource = "定时",
+                ),
+            )
+        }
+    }
+
+    fun resolveUnlockPrompt(context: Context, runNow: Boolean) {
+        val appCtx = context.applicationContext ?: context
+        val pending = PhoneAgentBus.state.value.pendingUnlockPrompt ?: return
+        PhoneAutomationScheduler.clearPendingUnlock(appCtx, pending.presetId)
+        LocalReminderScheduler.cancelNotification(appCtx, PhoneAutomationScheduler.notificationIdFor(pending.presetId))
+        PhoneAgentBus.update { it.copy(pendingUnlockPrompt = null, statusText = if (it.running) it.statusText else "就绪") }
+        val store = PhoneAgentPresetStore(appCtx)
+        val preset = store.findByNameOrId(pending.presetId)
+        if (runNow && preset != null) {
+            runPreset(appCtx, preset, triggerSource = "解锁补跑", promptVariablesIfNeeded = true)
+        } else {
+            store.recordPresetRun(
+                pending.presetId,
+                PhoneAutomationRunRecord(
+                    timestampMs = System.currentTimeMillis(),
+                    ok = false,
+                    summary = "解锁后已跳过本次补跑",
+                    durationMs = 0L,
+                    triggerSource = "解锁跳过",
+                ),
+            )
+        }
+    }
+
+    fun runPreset(
+        context: Context,
+        preset: PhoneAgentPreset,
+        extraGoal: String = "",
+        providedArgs: Map<String, String> = emptyMap(),
+        triggerSource: String = "手动",
+        promptVariablesIfNeeded: Boolean = true,
+    ) {
+        val vars = PhoneScriptTemplateEngine.extractUserVariables(preset)
+        if (promptVariablesIfNeeded && vars.isNotEmpty() && providedArgs.isEmpty()) {
+            if (AccessibilityAgentPrefs(context).isOverlayEnabled() && Settings.canDrawOverlays(context)) {
+                ScreenPerceptionBridge.showOverlay(startExpanded = true)
+            }
+            PhoneAgentBus.update {
+                it.copy(
+                    pendingVarPrompt = PendingVariablePrompt(preset, vars, triggerSource),
+                    statusText = "请填写脚本参数",
+                )
+            }
+            return
+        }
+        val resolvedPreset = PhoneScriptTemplateEngine.applyVariables(preset, providedArgs, context)
         val goal = buildString {
-            append("【预设：").append(preset.name).append("】")
-            val promptPart = preset.prompt.ifBlank { preset.description }
+            append("【预设：").append(resolvedPreset.name).append("】")
+            val promptPart = resolvedPreset.prompt.ifBlank { resolvedPreset.description }
             if (promptPart.isNotBlank()) append(' ').append(promptPart)
             if (extraGoal.isNotBlank()) append("\n补充要求：").append(extraGoal.trim())
         }
@@ -811,10 +956,13 @@ internal object PhoneAgentEngine {
             context = context,
             displayUserPrompt = goal,
             goalForModel = goal,
-            modeOverride = preset.mode,
-            initialScript = preset.steps,
-            initialScriptName = preset.name,
-            initialHandoffToAi = preset.handoffToAi,
+            modeOverride = resolvedPreset.mode,
+            initialScript = resolvedPreset.steps,
+            initialScriptName = resolvedPreset.name,
+            initialHandoffToAi = resolvedPreset.handoffToAi,
+            presetId = resolvedPreset.id,
+            allowAiSelfHeal = resolvedPreset.allowAiSelfHeal,
+            triggerSource = triggerSource,
         )
     }
 
@@ -883,6 +1031,8 @@ internal object PhoneAgentEngine {
         goal: String,
         presetName: String = "",
         modeOverride: PhoneAgentMode? = null,
+        providedArgs: Map<String, String> = emptyMap(),
+        triggerSource: String = "主对话",
         timeoutMs: Long = 45_000L,
     ): PhoneAgentRunResult {
         val appCtx = context.applicationContext ?: context
@@ -895,8 +1045,12 @@ internal object PhoneAgentEngine {
             )
         }
         val store = PhoneAgentPresetStore(appCtx)
-        val matchedPreset = presetName.takeIf { it.isNotBlank() }?.let { store.findByNameOrId(it) }
+        val rawMatched = presetName.takeIf { it.isNotBlank() }?.let { store.findByNameOrId(it) }
         val cleanGoal = goal.trim()
+        val matchedPreset = if (rawMatched != null) {
+            val autoArgs = PhoneScriptTemplateEngine.extractArgsFromNaturalLanguage(cleanGoal, rawMatched)
+            PhoneScriptTemplateEngine.applyVariables(rawMatched, autoArgs + providedArgs, appCtx)
+        } else null
         val effectiveMode = modeOverride ?: matchedPreset?.mode ?: store.getMode()
         val display = if (matchedPreset != null) {
             "【预设：${matchedPreset.name}】" + if (cleanGoal.isNotBlank()) " $cleanGoal" else ""
@@ -919,6 +1073,9 @@ internal object PhoneAgentEngine {
             initialScript = matchedPreset?.steps.orEmpty(),
             initialScriptName = matchedPreset?.name.orEmpty(),
             initialHandoffToAi = matchedPreset?.handoffToAi ?: false,
+            presetId = matchedPreset?.id.orEmpty(),
+            allowAiSelfHeal = matchedPreset?.allowAiSelfHeal ?: true,
+            triggerSource = triggerSource,
             onComplete = { res -> if (!deferred.isCompleted) deferred.complete(res) },
         )
         return withTimeoutOrNull(timeoutMs) { deferred.await() }
@@ -937,6 +1094,9 @@ internal object PhoneAgentEngine {
         initialScript: List<PhoneScriptStep>,
         initialScriptName: String,
         initialHandoffToAi: Boolean = false,
+        presetId: String = "",
+        allowAiSelfHeal: Boolean = true,
+        triggerSource: String = "手动",
         onComplete: ((PhoneAgentRunResult) -> Unit)? = null,
     ) {
         stop()
@@ -962,6 +1122,7 @@ internal object PhoneAgentEngine {
         PhoneAgentBus.appendMessage("user", displayUserPrompt)
 
         activeJob = scope.launch {
+            val startedAtMs = System.currentTimeMillis()
             val trace = mutableListOf<String>()
             val recordedSteps = mutableListOf<PhoneScriptStep>()
             val visionBlocked = BooleanArray(1)
@@ -972,17 +1133,39 @@ internal object PhoneAgentEngine {
             delay(350L)
             try {
                 val settings = ModelSettings(appCtx)
-                val config = runCatching { settings.load() }.getOrNull()
-                if (config == null || !config.configured) {
+                val loadedConfig = runCatching { settings.load() }.getOrNull()
+                val needsAiConfig = modeOverride != PhoneAgentMode.SCRIPT_AUTO ||
+                    initialScript.isEmpty() ||
+                    initialHandoffToAi ||
+                    allowAiSelfHeal ||
+                    initialScript.any { PhoneAgentSafety.canonicalAction(it.action) == "read_screen" }
+                if (needsAiConfig && (loadedConfig == null || !loadedConfig.configured)) {
                     val err = "尚未配置云端模型 API Key，请先在个人助理「设置 → 模型与电脑连接」完成配置。"
                     PhoneAgentBus.appendMessage("error", err)
+                    finalOk = false
+                    finalAgentSay = err
+                    if (presetId.isNotBlank()) {
+                        PhoneAgentPresetStore(appCtx).recordPresetRun(
+                            presetId,
+                            PhoneAutomationRunRecord(System.currentTimeMillis(), false, err.take(120), 0L, triggerSource),
+                        )
+                    }
                     onComplete?.invoke(PhoneAgentRunResult(false, err, trace, needsSetup = true))
                     return@launch
                 }
+                val config = loadedConfig ?: ModelConfig()
                 val svc = ScreenPerceptionBridge.currentService()
                 if (svc == null) {
                     val err = "无障碍服务尚未连接，请在系统无障碍设置中开启「个人助理屏幕感知（实验）」。"
                     PhoneAgentBus.appendMessage("error", err)
+                    finalOk = false
+                    finalAgentSay = err
+                    if (presetId.isNotBlank()) {
+                        PhoneAgentPresetStore(appCtx).recordPresetRun(
+                            presetId,
+                            PhoneAutomationRunRecord(System.currentTimeMillis(), false, err.take(120), 0L, triggerSource),
+                        )
+                    }
                     onComplete?.invoke(PhoneAgentRunResult(false, err, trace, needsSetup = true))
                     return@launch
                 }
@@ -1031,18 +1214,24 @@ internal object PhoneAgentEngine {
                                 finalAgentSay = scriptRes.message
                                 finalOk = false
                             } else if (scriptRes.needsHeal) {
-                                PhoneAgentBus.appendMessage("step", "⚡ ${scriptRes.message}，自动切换 AI 观察继续…")
-                                finalAgentSay = runStepByStepLoop(
-                                    svc = svc,
-                                    cloud = cloud,
-                                    config = config,
-                                    goal = goalForModel,
-                                    trace = trace,
-                                    maxSteps = MAX_HEAL_STEPS,
-                                    healNote = scriptRes.message,
-                                    recordedSteps = recordedSteps,
-                                    recentContext = recentDialogContext,
-                                )
+                                if (!allowAiSelfHeal) {
+                                    finalAgentSay = "⏹ 纯确定模式已停在阻塞处：${scriptRes.message}"
+                                    finalOk = false
+                                    PhoneAgentBus.appendMessage("agent", finalAgentSay)
+                                } else {
+                                    PhoneAgentBus.appendMessage("step", "⚡ ${scriptRes.message}，自动切换 AI 观察继续…")
+                                    finalAgentSay = runStepByStepLoop(
+                                        svc = svc,
+                                        cloud = cloud,
+                                        config = config,
+                                        goal = goalForModel,
+                                        trace = trace,
+                                        maxSteps = MAX_HEAL_STEPS,
+                                        healNote = scriptRes.message,
+                                        recordedSteps = recordedSteps,
+                                        recentContext = recentDialogContext,
+                                    )
+                                }
                             } else {
                                 finalAgentSay = runStepByStepLoop(
                                     svc = svc,
@@ -1071,7 +1260,7 @@ internal object PhoneAgentEngine {
 
                     PhoneAgentMode.SCRIPT_AUTO -> {
                         if (initialScript.isNotEmpty()) {
-                            finalAgentSay = runPresetOrGeneratedScript(
+                            val res = runPresetOrGeneratedScript(
                                 svc = svc,
                                 cloud = cloud,
                                 config = config,
@@ -1081,10 +1270,13 @@ internal object PhoneAgentEngine {
                                 isDynamic = false,
                                 trace = trace,
                                 handoffToAi = initialHandoffToAi,
+                                allowAiSelfHeal = allowAiSelfHeal,
                                 recordedSteps = recordedSteps,
                                 recentContext = recentDialogContext,
                                 visionBlocked = visionBlocked,
                             )
+                            finalOk = res.first
+                            finalAgentSay = res.second
                         } else {
                             PhoneAgentBus.update { it.copy(statusText = "规划脚本…", stepProgress = "规划中") }
                             val dump = svc.captureStructuredScreenReliably()
@@ -1161,7 +1353,7 @@ internal object PhoneAgentEngine {
                                     PhoneAgentBus.update { it.copy(lastGeneratedScript = immediatePreset) }
                                     hasPlannedScript = true
                                     PhoneAgentBus.appendMessage("step", "⚡ 已设计脚本「$plannedName」（共 ${planned.steps.size} 步）")
-                                    finalAgentSay = runPresetOrGeneratedScript(
+                                    val res = runPresetOrGeneratedScript(
                                         svc = svc,
                                         cloud = cloud,
                                         config = config,
@@ -1171,10 +1363,13 @@ internal object PhoneAgentEngine {
                                         isDynamic = true,
                                         trace = trace,
                                         handoffToAi = planned.handoffToAi,
+                                        allowAiSelfHeal = allowAiSelfHeal,
                                         recordedSteps = recordedSteps,
                                         recentContext = recentDialogContext,
                                         visionBlocked = visionBlocked,
                                     )
+                                    finalOk = res.first
+                                    finalAgentSay = res.second
                                 }
                                 planned.singleAction != null && planned.singleAction.action !in setOf("done", "none") -> {
                                     finalAgentSay = runStepByStepLoop(
@@ -1203,7 +1398,7 @@ internal object PhoneAgentEngine {
                         category = "自定义",
                         mode = modeOverride,
                         prompt = goalForModel,
-                        steps = recordedSteps.take(20),
+                        steps = recordedSteps.take(PhoneAgentScriptCodec.MAX_SCRIPT_STEPS),
                         builtIn = false,
                         createdAt = System.currentTimeMillis(),
                     )
@@ -1214,13 +1409,49 @@ internal object PhoneAgentEngine {
                     else if (trace.isNotEmpty()) append(trace.last())
                     else append("已完成当前手机操作。")
                 }
+                if (presetId.isNotBlank()) {
+                    PhoneAgentPresetStore(appCtx).recordPresetRun(
+                        presetId,
+                        PhoneAutomationRunRecord(
+                            timestampMs = System.currentTimeMillis(),
+                            ok = finalOk,
+                            summary = sanitizeUtf16(summary, 120),
+                            durationMs = (System.currentTimeMillis() - startedAtMs).coerceAtLeast(1L),
+                            triggerSource = triggerSource,
+                        ),
+                    )
+                }
                 onComplete?.invoke(PhoneAgentRunResult(finalOk, summary, trace.toList()))
             } catch (e: CancellationException) {
+                if (presetId.isNotBlank()) {
+                    PhoneAgentPresetStore(appCtx).recordPresetRun(
+                        presetId,
+                        PhoneAutomationRunRecord(
+                            timestampMs = System.currentTimeMillis(),
+                            ok = false,
+                            summary = "执行被中断或取消",
+                            durationMs = (System.currentTimeMillis() - startedAtMs).coerceAtLeast(1L),
+                            triggerSource = triggerSource,
+                        ),
+                    )
+                }
                 onComplete?.invoke(PhoneAgentRunResult(false, "已停止手机操控。", trace.toList()))
                 throw e
             } catch (e: Exception) {
                 val err = "执行出错：${e.message ?: "请检查网络或模型配置"}"
                 PhoneAgentBus.appendMessage("error", err)
+                if (presetId.isNotBlank()) {
+                    PhoneAgentPresetStore(appCtx).recordPresetRun(
+                        presetId,
+                        PhoneAutomationRunRecord(
+                            timestampMs = System.currentTimeMillis(),
+                            ok = false,
+                            summary = sanitizeUtf16(err, 120),
+                            durationMs = (System.currentTimeMillis() - startedAtMs).coerceAtLeast(1L),
+                            triggerSource = triggerSource,
+                        ),
+                    )
+                }
                 onComplete?.invoke(PhoneAgentRunResult(false, err, trace.toList()))
             } finally {
                 PhoneAgentBus.update { it.copy(running = false, statusText = "就绪", stepProgress = "", pendingConfirm = null) }
@@ -1374,16 +1605,22 @@ internal object PhoneAgentEngine {
         isDynamic: Boolean,
         trace: MutableList<String>,
         handoffToAi: Boolean = false,
+        allowAiSelfHeal: Boolean = true,
         recordedSteps: MutableList<PhoneScriptStep>? = null,
         recentContext: String = "",
         visionBlocked: BooleanArray? = null,
-    ): String {
+    ): Pair<Boolean, String> {
         val outcome = executeScriptSteps(svc, steps, goal, trace, scriptName.ifBlank { "脚本" })
         if (outcome.userCancelled || outcome.sensitiveBlocked) {
-            return outcome.message
+            return false to outcome.message
         }
         if (handoffToAi) {
             recordedSteps?.addAll(steps)
+        }
+        if (outcome.needsHeal && !allowAiSelfHeal && !handoffToAi) {
+            val stopMsg = "⏹ 纯确定模式已停在阻塞处：${outcome.message}"
+            PhoneAgentBus.appendMessage("agent", stopMsg)
+            return false to stopMsg
         }
         if (outcome.needsHeal || handoffToAi) {
             val note = if (outcome.needsHeal) {
@@ -1393,7 +1630,7 @@ internal object PhoneAgentEngine {
                 PhoneAgentBus.appendMessage("step", "⚡ 前置脚本已就位，切换 AI 观察动态推进…")
                 "前置脚本已执行完成，请基于当前画面继续完成剩余动态步骤"
             }
-            return runStepByStepLoop(
+            val say = runStepByStepLoop(
                 svc = svc,
                 cloud = cloud,
                 config = config,
@@ -1405,6 +1642,7 @@ internal object PhoneAgentEngine {
                 recentContext = recentContext,
                 visionBlocked = visionBlocked,
             )
+            return true to say
         }
         if (isDynamic && outcome.executedMutatingOrDone >= 1) {
             val saveCandidate = PhoneAgentPreset(
@@ -1431,11 +1669,11 @@ internal object PhoneAgentEngine {
             )
             val say = PhoneAgentScriptCodec.parsePlannerResponse(raw).say.ifBlank { raw.trim() }
             PhoneAgentBus.appendMessage("agent", say)
-            return say
+            return true to say
         }
         val msg = if (outcome.message.isNotBlank()) outcome.message else "脚本「${scriptName.ifBlank { "操控" }}」已执行完毕。"
         PhoneAgentBus.appendMessage("agent", msg)
-        return msg
+        return true to msg
     }
 
     private suspend fun executeScriptSteps(
@@ -2026,9 +2264,13 @@ internal class PhoneAgentOverlayWindow(private val service: PaAccessibilityServi
     private var layoutParams: WindowManager.LayoutParams? = null
     private var orbView: TextView? = null
     private var panelView: LinearLayout? = null
+    private var recordingPillView: LinearLayout? = null
+    private var recordingStatusTv: TextView? = null
+    private var recordingPauseBtn: TextView? = null
     private var statusBadge: TextView? = null
     private var modeButtons: Map<PhoneAgentMode, TextView> = emptyMap()
     private var savePresetBtn: TextView? = null
+    private var editDraftBtn: TextView? = null
     private var quizSubModeBtn: TextView? = null
     private var quizKbScopeBtn: TextView? = null
     private var presetContainer: LinearLayout? = null
@@ -2037,6 +2279,16 @@ internal class PhoneAgentOverlayWindow(private val service: PaAccessibilityServi
     private var messagesScroll: ScrollView? = null
     private var confirmBar: LinearLayout? = null
     private var confirmText: TextView? = null
+    private var countdownBar: LinearLayout? = null
+    private var countdownText: TextView? = null
+    private var countdownCancelBtn: TextView? = null
+    private var countdownRunBtn: TextView? = null
+    private var varFormBar: LinearLayout? = null
+    private var varFormTitle: TextView? = null
+    private var varFormFieldsContainer: LinearLayout? = null
+    private val varInputMap = LinkedHashMap<String, EditText>()
+    private var renderedVarPromptKey: String = ""
+    private var lastRecordingActive: Boolean = false
     private var inputField: EditText? = null
     private var sendBtn: TextView? = null
     private var stopOrClearBtn: TextView? = null
@@ -2070,9 +2322,12 @@ internal class PhoneAgentOverlayWindow(private val service: PaAccessibilityServi
         val root = FrameLayout(service)
         val orb = buildOrbView()
         val panel = buildPanelView()
+        val recPill = buildRecordingPillView()
         panel.visibility = View.GONE
+        recPill.visibility = View.GONE
         root.addView(orb)
         root.addView(panel)
+        root.addView(recPill)
 
         val dm = service.resources.displayMetrics
         savedOrbX = (dm.widthPixels - dp(68)).coerceAtLeast(dp(12))
@@ -2097,6 +2352,8 @@ internal class PhoneAgentOverlayWindow(private val service: PaAccessibilityServi
         layoutParams = lp
         orbView = orb
         panelView = panel
+        recordingPillView = recPill
+        lastRecordingActive = false
         expanded = false
         PhoneAgentBus.update { it.copy(overlayVisible = true, expanded = false) }
         startStateCollection()
@@ -2112,9 +2369,24 @@ internal class PhoneAgentOverlayWindow(private val service: PaAccessibilityServi
         layoutParams = null
         orbView = null
         panelView = null
+        recordingPillView = null
+        recordingStatusTv = null
+        recordingPauseBtn = null
         modeButtons = emptyMap()
         quizSubModeBtn = null
         quizKbScopeBtn = null
+        savePresetBtn = null
+        editDraftBtn = null
+        countdownBar = null
+        countdownText = null
+        countdownCancelBtn = null
+        countdownRunBtn = null
+        varFormBar = null
+        varFormTitle = null
+        varFormFieldsContainer = null
+        varInputMap.clear()
+        renderedVarPromptKey = ""
+        lastRecordingActive = false
         presetContainer = null
         expanded = false
         if (v != null) runCatching { wm.removeView(v) }
@@ -2148,13 +2420,48 @@ internal class PhoneAgentOverlayWindow(private val service: PaAccessibilityServi
     private fun startStateCollection() {
         collectorJob?.cancel()
         collectorJob = uiScope.launch {
-            PhoneAgentBus.state.collect { st ->
-                renderState(st)
+            combine(PhoneAgentBus.state, PhoneAutomationRecorder.state) { st, rec ->
+                st to rec
+            }.collect { (st, rec) ->
+                renderState(st, rec)
             }
         }
     }
 
-    private fun renderState(st: PhoneAgentUiState) {
+    private fun renderState(st: PhoneAgentUiState, rec: PhoneRecorderState) {
+        if (rec.recording != lastRecordingActive) {
+            lastRecordingActive = rec.recording
+            val root = rootView
+            val lp = layoutParams
+            if (root != null && lp != null) {
+                if (rec.recording) {
+                    hideKeyboard()
+                    orbView?.visibility = View.GONE
+                    panelView?.visibility = View.GONE
+                    recordingPillView?.visibility = View.VISIBLE
+                    lp.width = WindowManager.LayoutParams.WRAP_CONTENT
+                    lp.height = WindowManager.LayoutParams.WRAP_CONTENT
+                    lp.gravity = Gravity.TOP or Gravity.START
+                    lp.x = dp(12)
+                    lp.y = savedOrbY
+                    lp.flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                    runCatching { wm.updateViewLayout(root, lp) }
+                } else {
+                    recordingPillView?.visibility = View.GONE
+                    setExpanded(expanded)
+                }
+            }
+        }
+        if (rec.recording) {
+            recordingStatusTv?.text = if (rec.paused) {
+                "⏸ 暂停 (${rec.steps.size}步)"
+            } else {
+                "🔴 录 ${rec.steps.size} 步"
+            }
+            recordingPauseBtn?.text = if (rec.paused) "▶" else "⏸"
+            return
+        }
+
         statusBadge?.text = st.stepProgress.ifBlank { st.statusText }
         val orb = orbView
         if (orb != null) {
@@ -2206,7 +2513,9 @@ internal class PhoneAgentOverlayWindow(private val service: PaAccessibilityServi
                 kBtn.visibility = View.GONE
             }
         }
-        savePresetBtn?.visibility = if (!st.running && st.lastGeneratedScript != null) View.VISIBLE else View.GONE
+        val hasDraft = !st.running && st.lastGeneratedScript != null
+        savePresetBtn?.visibility = if (hasDraft) View.VISIBLE else View.GONE
+        editDraftBtn?.visibility = if (hasDraft) View.VISIBLE else View.GONE
 
         if (lastPresetsVersion != st.presetsVersion) {
             lastPresetsVersion = st.presetsVersion
@@ -2230,6 +2539,79 @@ internal class PhoneAgentOverlayWindow(private val service: PaAccessibilityServi
                 confirmText?.text = pending.summary
             } else {
                 bar.visibility = View.GONE
+            }
+        }
+
+        val cDownBar = countdownBar
+        if (cDownBar != null) {
+            val cd = st.pendingCountdown
+            val ul = st.pendingUnlockPrompt
+            when {
+                cd != null -> {
+                    cDownBar.visibility = View.VISIBLE
+                    countdownText?.text = "⏰ ${cd.secondsLeft} 秒后自动执行「${cd.presetName}」"
+                    countdownCancelBtn?.text = "取消"
+                    countdownCancelBtn?.setOnClickListener {
+                        PhoneAgentEngine.cancelScheduledCountdown(service, runNow = false)
+                    }
+                    countdownRunBtn?.setOnClickListener {
+                        PhoneAgentEngine.cancelScheduledCountdown(service, runNow = true)
+                    }
+                }
+                ul != null -> {
+                    cDownBar.visibility = View.VISIBLE
+                    countdownText?.text = "⏰ 锁屏期间「${ul.presetName}」已到点，是否现在运行？"
+                    countdownCancelBtn?.text = "跳过"
+                    countdownCancelBtn?.setOnClickListener {
+                        PhoneAgentEngine.resolveUnlockPrompt(service, runNow = false)
+                    }
+                    countdownRunBtn?.setOnClickListener {
+                        PhoneAgentEngine.resolveUnlockPrompt(service, runNow = true)
+                    }
+                }
+                else -> cDownBar.visibility = View.GONE
+            }
+        }
+
+        val vBar = varFormBar
+        val vContainer = varFormFieldsContainer
+        if (vBar != null && vContainer != null) {
+            val vp = st.pendingVarPrompt
+            if (vp != null && vp.variables.isNotEmpty()) {
+                val promptKey = "${vp.preset.id}:${vp.variables.joinToString(",") { "${it.name}=${it.defaultValue}" }}"
+                if (promptKey != renderedVarPromptKey) {
+                    renderedVarPromptKey = promptKey
+                    varFormTitle?.text = "填写「${vp.preset.name}」参数"
+                    vContainer.removeAllViews()
+                    varInputMap.clear()
+                    vp.variables.forEach { v ->
+                        val et = EditText(service).apply {
+                            hint = v.label.ifBlank { v.name }
+                            setText(v.defaultValue)
+                            setTextColor(Color.parseColor("#182230"))
+                            setHintTextColor(Color.parseColor("#98A2B3"))
+                            textSize = 12.5f
+                            isSingleLine = true
+                            setPadding(dp(8), dp(6), dp(8), dp(6))
+                            background = GradientDrawable().apply {
+                                cornerRadius = dp(8).toFloat()
+                                setColor(Color.WHITE)
+                                setStroke(dp(1), Color.parseColor("#D0D5DD"))
+                            }
+                            layoutParams = LinearLayout.LayoutParams(
+                                LinearLayout.LayoutParams.MATCH_PARENT,
+                                LinearLayout.LayoutParams.WRAP_CONTENT,
+                            ).apply { setMargins(0, dp(4), 0, 0) }
+                        }
+                        varInputMap[v.name] = et
+                        vContainer.addView(et)
+                    }
+                }
+                vBar.visibility = View.VISIBLE
+            } else {
+                renderedVarPromptKey = ""
+                varInputMap.clear()
+                vBar.visibility = View.GONE
             }
         }
 
@@ -2325,6 +2707,7 @@ internal class PhoneAgentOverlayWindow(private val service: PaAccessibilityServi
         val dm = service.resources.displayMetrics
         if (next) {
             orbView?.visibility = View.GONE
+            recordingPillView?.visibility = View.GONE
             panelView?.visibility = View.VISIBLE
             lp.width = (dm.widthPixels * 0.90f).toInt()
             lp.height = WindowManager.LayoutParams.WRAP_CONTENT
@@ -2336,6 +2719,7 @@ internal class PhoneAgentOverlayWindow(private val service: PaAccessibilityServi
         } else {
             hideKeyboard()
             panelView?.visibility = View.GONE
+            recordingPillView?.visibility = View.GONE
             orbView?.visibility = View.VISIBLE
             lp.width = WindowManager.LayoutParams.WRAP_CONTENT
             lp.height = WindowManager.LayoutParams.WRAP_CONTENT
@@ -2407,6 +2791,89 @@ internal class PhoneAgentOverlayWindow(private val service: PaAccessibilityServi
                 }
             }
         }
+    }
+
+    private fun buildRecordingPillView(): LinearLayout {
+        val touchSlop = ViewConfiguration.get(service).scaledTouchSlop
+        var downRawX = 0f
+        var downRawY = 0f
+        var startX = 0
+        var startY = 0
+        var moved = false
+
+        val pill = LinearLayout(service).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            elevation = dp(10).toFloat()
+            setPadding(dp(10), dp(6), dp(8), dp(6))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(20).toFloat()
+                setColor(Color.parseColor("#182230"))
+                setStroke(dp(1), Color.parseColor("#F04438"))
+            }
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+            )
+            setOnTouchListener { _, event ->
+                layoutParams ?: return@setOnTouchListener false
+                when (event.action) {
+                    MotionEvent.ACTION_DOWN -> {
+                        downRawX = event.rawX
+                        downRawY = event.rawY
+                        startX = this@PhoneAgentOverlayWindow.layoutParams?.x ?: 0
+                        startY = this@PhoneAgentOverlayWindow.layoutParams?.y ?: 0
+                        moved = false
+                        true
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        val dx = (event.rawX - downRawX).toInt()
+                        val dy = (event.rawY - downRawY).toInt()
+                        if (abs(dx) > touchSlop || abs(dy) > touchSlop) moved = true
+                        if (moved) {
+                            val wlp = this@PhoneAgentOverlayWindow.layoutParams ?: return@setOnTouchListener true
+                            wlp.x = startX + dx
+                            wlp.y = (startY + dy).coerceAtLeast(dp(24))
+                            savedOrbY = wlp.y
+                            rootView?.let { rv -> runCatching { wm.updateViewLayout(rv, wlp) } }
+                        }
+                        true
+                    }
+                    else -> moved
+                }
+            }
+        }
+
+        val statusTv = TextView(service).apply {
+            text = "🔴 录 0 步"
+            setTextColor(Color.WHITE)
+            textSize = 12f
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(0, 0, dp(6), 0)
+        }
+        recordingStatusTv = statusTv
+        pill.addView(statusTv)
+
+        val pauseBtn = makeMiniButton("⏸", "#182230", "#F2F4F7", leftMargin = false) {
+            PhoneAutomationRecorder.togglePause()
+        }
+        recordingPauseBtn = pauseBtn
+        pill.addView(pauseBtn)
+
+        val stopRecBtn = makeMiniButton("⏹ 完成", "#FFFFFF", "#F04438") {
+            val draft = PhoneAutomationRecorder.stop(service)
+            setExpanded(true)
+            if (draft != null) {
+                PhoneAgentBus.appendMessage(
+                    "step",
+                    "✅ 已录制 ${draft.steps.size} 步操作，可点「★ 存为预设」快速保存，或点「✎ 精细编辑」设变量/AI 优化",
+                )
+            } else {
+                PhoneAgentBus.appendMessage("agent", "未录制到有效操作（已自动过滤密码框与系统键盘点击）。")
+            }
+        }
+        pill.addView(stopRecBtn)
+        return pill
     }
 
     private fun buildPanelView(): LinearLayout {
@@ -2548,6 +3015,35 @@ internal class PhoneAgentOverlayWindow(private val service: PaAccessibilityServi
         }
         savePresetBtn = saveBtn
         modeRow.addView(saveBtn)
+
+        val eDraftBtn = TextView(service).apply {
+            text = "✎ 精细编辑"
+            setTextColor(Color.parseColor("#1F6FEB"))
+            textSize = 11.5f
+            visibility = View.GONE
+            setPadding(dp(9), dp(3), dp(9), dp(3))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(10).toFloat()
+                setColor(Color.parseColor("#EAF2FE"))
+                setStroke(dp(1), Color.parseColor("#C5DCFC"))
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { setMargins(dp(5), 0, 0, 0) }
+            setOnClickListener {
+                setExpanded(false)
+                val openIntent = Intent(service, MainActivity::class.java).apply {
+                    action = Intent.ACTION_VIEW
+                    putExtra(PhoneAutomationScheduler.EXTRA_OPEN_DRAFT_EDITOR, true)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                }
+                runCatching { service.startActivity(openIntent) }
+            }
+        }
+        editDraftBtn = eDraftBtn
+        modeRow.addView(eDraftBtn)
+
         modeScroll.addView(modeRow)
         panel.addView(modeScroll)
 
@@ -2603,6 +3099,91 @@ internal class PhoneAgentOverlayWindow(private val service: PaAccessibilityServi
         confirmBar = cBar
         panel.addView(cBar)
 
+        // Countdown / Unlock deferred prompt bar (hidden by default)
+        val cdBar = LinearLayout(service).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(12).toFloat()
+                setColor(Color.parseColor("#EFF8FF"))
+                setStroke(dp(1), Color.parseColor("#84CAFF"))
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { setMargins(0, 0, 0, dp(6)) }
+        }
+        val cdText = TextView(service).apply {
+            setTextColor(Color.parseColor("#175CD3"))
+            textSize = 12f
+        }
+        countdownText = cdText
+        val cdBtns = LinearLayout(service).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+            setPadding(0, dp(4), 0, 0)
+        }
+        val cdCancel = makeMiniButton("取消", "#B42318", "#FDECEC") { }
+        val cdRun = makeMiniButton("立即执行", "#FFFFFF", "#1F6FEB") { }
+        countdownCancelBtn = cdCancel
+        countdownRunBtn = cdRun
+        cdBtns.addView(cdCancel)
+        cdBtns.addView(cdRun)
+        cdBar.addView(cdText)
+        cdBar.addView(cdBtns)
+        countdownBar = cdBar
+        panel.addView(cdBar)
+
+        // Inline Variable Input Form Bar (hidden by default)
+        val vfBar = LinearLayout(service).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(12).toFloat()
+                setColor(Color.parseColor("#F9FAFB"))
+                setStroke(dp(1), Color.parseColor("#D0D5DD"))
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { setMargins(0, 0, 0, dp(6)) }
+        }
+        val vfTitle = TextView(service).apply {
+            setTextColor(Color.parseColor("#182230"))
+            textSize = 12f
+            typeface = Typeface.DEFAULT_BOLD
+        }
+        varFormTitle = vfTitle
+        val vfFields = LinearLayout(service).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            )
+        }
+        varFormFieldsContainer = vfFields
+        val vfBtns = LinearLayout(service).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+            setPadding(0, dp(6), 0, 0)
+        }
+        vfBtns.addView(makeMiniButton("取消", "#475467", "#EEF2F7") {
+            hideKeyboard()
+            PhoneAgentEngine.dismissVarPrompt()
+        })
+        vfBtns.addView(makeMiniButton("立即运行", "#FFFFFF", "#1F6FEB") {
+            hideKeyboard()
+            val values = varInputMap.mapValues { (_, et) -> et.text?.toString().orEmpty() }
+            PhoneAgentEngine.submitVarPrompt(service, values)
+        })
+        vfBar.addView(vfTitle)
+        vfBar.addView(vfFields)
+        vfBar.addView(vfBtns)
+        varFormBar = vfBar
+        panel.addView(vfBar)
+
         // Horizontal scrollable preset chips bar
         val presetScroll = HorizontalScrollView(service).apply {
             isHorizontalScrollBarEnabled = false
@@ -2639,6 +3220,10 @@ internal class PhoneAgentOverlayWindow(private val service: PaAccessibilityServi
         quickRow.addView(makeMiniButton("最近", "#344054", "#F2F4F7") {
             service.performGlobalAction(AccessibilityService.GLOBAL_ACTION_RECENTS)
             PhoneAgentBus.appendMessage("step", "⚡ 已打开最近任务")
+        })
+        quickRow.addView(makeMiniButton("🔴 录制", "#B42318", "#FEF3F2") {
+            hideKeyboard()
+            PhoneAutomationRecorder.start(service)
         })
         val copyBtn = makeMiniButton("复制", "#1F6FEB", "#EAF2FE") {
             val text = PhoneAgentBus.exportMessagesForClipboard(3600)

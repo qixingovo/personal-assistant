@@ -373,6 +373,7 @@ class ReminderBootReceiver : BroadcastReceiver() {
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
             try {
                 TimetableWidgets.refreshAll(appContext)
+                PhoneAutomationScheduler.syncAll(appContext)
                 val summary = LocalReminderScheduler.syncAll(appContext)
                 ReminderSettings(appContext).appendLog(
                     kind = "系统恢复",

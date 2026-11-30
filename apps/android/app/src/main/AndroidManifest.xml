@@ -111,6 +111,10 @@
             android:exported="false" />
 
         <receiver
+            android:name=".local.PhoneAutomationReceiver"
+            android:exported="false" />
+
+        <receiver
             android:name=".local.ReminderBootReceiver"
             android:exported="true">
             <intent-filter>

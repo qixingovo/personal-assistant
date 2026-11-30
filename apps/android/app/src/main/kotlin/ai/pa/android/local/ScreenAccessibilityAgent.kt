@@ -1,11 +1,14 @@
 package ai.pa.android.local
 
 import android.accessibilityservice.AccessibilityService
+import android.app.Activity
+import android.content.BroadcastReceiver
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.graphics.Bitmap
 import android.graphics.Rect
 import android.net.Uri
@@ -17,8 +20,10 @@ import android.view.Display
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import androidx.activity.compose.BackHandler
+import androidx.core.content.ContextCompat
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -183,11 +188,36 @@ internal object ScreenPerceptionBridge {
 
 class PaAccessibilityService : AccessibilityService() {
     private var overlay: PhoneAgentOverlayWindow? = null
+    private var unlockReceiver: BroadcastReceiver? = null
 
     override fun onServiceConnected() {
         super.onServiceConnected()
         overlay = PhoneAgentOverlayWindow(this)
         ScreenPerceptionBridge.attach(this)
+        registerUnlockPromptReceiver()
+    }
+
+    private fun registerUnlockPromptReceiver() {
+        if (unlockReceiver != null) return
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                if (intent?.action != Intent.ACTION_USER_PRESENT) return
+                val svc = this@PaAccessibilityService
+                val pending = PhoneAutomationScheduler.peekFreshPendingUnlock(svc) ?: return
+                if (!AccessibilityAgentPrefs(svc).isEnabled() || !Settings.canDrawOverlays(svc)) return
+                showAgentOverlay(startExpanded = true)
+                PhoneAgentBus.update { it.copy(pendingUnlockPrompt = pending, statusText = "有待执行定时脚本") }
+            }
+        }
+        runCatching {
+            ContextCompat.registerReceiver(
+                this,
+                receiver,
+                IntentFilter(Intent.ACTION_USER_PRESENT),
+                ContextCompat.RECEIVER_EXPORTED,
+            )
+            unlockReceiver = receiver
+        }
     }
 
     internal fun showAgentOverlay(startExpanded: Boolean = false): Boolean {
@@ -660,6 +690,9 @@ class PaAccessibilityService : AccessibilityService() {
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
+        if (PhoneAutomationRecorder.state.value.recording) {
+            PhoneAutomationRecorder.onAccessibilityEvent(this, event)
+        }
         if (!AccessibilityAgentPrefs(applicationContext).isEnabled()) return
         val pkg = event.packageName?.toString().orEmpty()
         if (pkg.isBlank() || pkg == packageName || pkg == "com.android.systemui") return
@@ -695,6 +728,9 @@ class PaAccessibilityService : AccessibilityService() {
     override fun onInterrupt() = Unit
 
     override fun onDestroy() {
+        unlockReceiver?.let { r -> runCatching { unregisterReceiver(r) } }
+        unlockReceiver = null
+        PhoneAutomationRecorder.stop(this)
         PhoneAgentEngine.stop()
         hideAgentOverlay()
         ScreenPerceptionBridge.detach(this)
@@ -721,34 +757,28 @@ internal fun AccessibilityAgentScreen(
     var presets by remember(agentState.presetsVersion) { mutableStateOf(presetStore.listAll()) }
     var bannerMsg by remember { mutableStateOf<String?>(null) }
 
-    // Preset Create / Edit dialog state
+    // Preset Create / Edit / Schedule / Variable launch dialog state
     var showPresetEditor by remember { mutableStateOf(false) }
-    var editingPresetId by remember { mutableStateOf("") }
-    var draftName by remember { mutableStateOf("") }
-    var draftDesc by remember { mutableStateOf("") }
-    var draftMode by remember { mutableStateOf(PhoneAgentMode.SCRIPT_AUTO) }
-    var draftPrompt by remember { mutableStateOf("") }
-    var draftStepsJson by remember { mutableStateOf("") }
-    var draftHandoffToAi by remember { mutableStateOf(false) }
-    var draftError by remember { mutableStateOf<String?>(null) }
-    var generatingDraft by remember { mutableStateOf(false) }
+    var editingSourcePreset by remember { mutableStateOf<PhoneAgentPreset?>(null) }
+    var editorCopyAsNew by remember { mutableStateOf(false) }
+    var schedulingPreset by remember { mutableStateOf<PhoneAgentPreset?>(null) }
+    var runningVarPreset by remember { mutableStateOf<PhoneAgentPreset?>(null) }
     var showAllLogs by remember { mutableStateOf(false) }
     var showDebugDetails by remember { mutableStateOf(false) }
-    val uiScope = rememberCoroutineScope()
 
     LaunchedEffect(Unit) {
         PhoneAgentBus.syncMode(presetStore.getMode())
+        PhoneAutomationRecorder.consumeFinishedDraft()?.let { recordedDraft ->
+            editingSourcePreset = recordedDraft
+            editorCopyAsNew = false
+            showPresetEditor = true
+            bannerMsg = "已载入刚录制的 ${recordedDraft.steps.size} 步脚本，可直观调整步骤、设为变量或 AI 泛化优化后保存。"
+        }
     }
 
     fun openEditor(source: PhoneAgentPreset?, copyAsNew: Boolean) {
-        editingPresetId = if (source == null || copyAsNew || source.builtIn) "" else source.id
-        draftName = if (source == null) "" else if (copyAsNew || source.builtIn) "${source.name} 副本" else source.name
-        draftDesc = source?.description.orEmpty()
-        draftMode = source?.mode ?: agentState.mode
-        draftPrompt = source?.prompt.orEmpty()
-        draftStepsJson = if (source != null && source.steps.isNotEmpty()) PhoneAgentScriptCodec.encodeSteps(source.steps, pretty = true) else ""
-        draftHandoffToAi = source?.handoffToAi ?: false
-        draftError = null
+        editingSourcePreset = source
+        editorCopyAsNew = copyAsNew
         showPresetEditor = true
     }
 
@@ -910,17 +940,42 @@ internal fun AccessibilityAgentScreen(
         Surface(color = TodayPalette.CardPure, shape = RoundedCornerShape(16.dp), border = BorderStroke(1.dp, TodayPalette.BorderSubtle), modifier = Modifier.fillMaxWidth()) {
             Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-                    Column {
+                    Column(Modifier.weight(1f)) {
                         Text("预设脚本库（${presets.size}）", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, color = TodayPalette.Ink)
-                        Text("脚本确定性执行，失败或界面停滞自动由 AI 自愈；可在悬浮窗一键存为预设。", style = MaterialTheme.typography.labelSmall, color = TodayPalette.Muted)
+                        Text("支持悬浮交互录制、模板变量、定时自动执行与桌面快捷方式。", style = MaterialTheme.typography.labelSmall, color = TodayPalette.Muted)
                     }
-                    TextButton(onClick = { openEditor(null, copyAsNew = false) }, contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)) {
-                        Text("＋ 新建", style = MaterialTheme.typography.labelLarge)
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                        TextButton(
+                            onClick = {
+                                sysEnabled = ScreenPerceptionBridge.isSystemServiceEnabled(context)
+                                canOverlay = Settings.canDrawOverlays(context)
+                                val svc = ScreenPerceptionBridge.currentService()
+                                if (!enabled || !sysEnabled || svc == null) {
+                                    bannerMsg = "请先启用「屏幕感知与 Agent 控制」及系统无障碍服务，再开始录制。"
+                                } else if (!canOverlay) {
+                                    bannerMsg = "请先授予「悬浮窗」权限后再开始交互录制。"
+                                    openOverlayPermissionSettings(context)
+                                } else {
+                                    overlayEnabled = true
+                                    prefs.setOverlayEnabled(true)
+                                    ScreenPerceptionBridge.showOverlay(startExpanded = false)
+                                    PhoneAutomationRecorder.start(svc)
+                                    (context as? Activity)?.moveTaskToBack(true)
+                                }
+                            },
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                        ) { Text("🔴 录制", color = TodayPalette.Danger.text, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold) }
+                        TextButton(onClick = { openEditor(null, copyAsNew = false) }, contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)) {
+                            Text("＋ 新建", style = MaterialTheme.typography.labelLarge)
+                        }
                     }
                 }
                 presets.forEach { preset ->
+                    val userVars = remember(preset) { PhoneScriptTemplateEngine.extractUserVariables(preset) }
+                    val activeSched = preset.schedule?.takeIf { it.enabled }
+                    val lastRun = preset.lastRun
                     Surface(color = TodayPalette.CardSoft, shape = RoundedCornerShape(12.dp), border = BorderStroke(1.dp, TodayPalette.BorderSoft), modifier = Modifier.fillMaxWidth()) {
-                        Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
                             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
                                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.weight(1f)) {
                                     Text(preset.name, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold, color = TodayPalette.Ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -935,8 +990,8 @@ internal fun AccessibilityAgentScreen(
                                 }
                                 Text(
                                     when {
-                                        preset.steps.isNotEmpty() && preset.handoffToAi -> "${preset.steps.size} 步 + AI 续跑"
-                                        preset.steps.isNotEmpty() -> "${preset.steps.size} 步脚本"
+                                        preset.steps.isNotEmpty() && preset.handoffToAi -> "${preset.steps.size} 步 + AI"
+                                        preset.steps.isNotEmpty() -> "${preset.steps.size} 步"
                                         else -> "AI 规划"
                                     },
                                     style = MaterialTheme.typography.labelSmall,
@@ -946,21 +1001,74 @@ internal fun AccessibilityAgentScreen(
                             if (preset.description.isNotBlank()) {
                                 Text(preset.description, style = MaterialTheme.typography.labelSmall, color = TodayPalette.Muted, maxLines = 2, overflow = TextOverflow.Ellipsis)
                             }
-                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End, verticalAlignment = Alignment.CenterVertically) {
+                            if (userVars.isNotEmpty() || activeSched != null || !preset.allowAiSelfHeal) {
+                                Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    if (userVars.isNotEmpty()) {
+                                        Surface(color = TodayPalette.CardPure, shape = RoundedCornerShape(6.dp), border = BorderStroke(1.dp, TodayPalette.BorderSoft)) {
+                                            Text("{{${userVars.size} 变量}}", style = MaterialTheme.typography.labelSmall, color = TodayPalette.Primary, modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp))
+                                        }
+                                    }
+                                    if (activeSched != null) {
+                                        Surface(color = TodayPalette.CardPure, shape = RoundedCornerShape(6.dp), border = BorderStroke(1.dp, TodayPalette.BorderSoft)) {
+                                            Text("⏰ ${activeSched.summaryLabel()}", style = MaterialTheme.typography.labelSmall, color = TodayPalette.Success.text, modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp))
+                                        }
+                                    }
+                                    if (!preset.allowAiSelfHeal) {
+                                        Surface(color = TodayPalette.CardPure, shape = RoundedCornerShape(6.dp), border = BorderStroke(1.dp, TodayPalette.BorderSoft)) {
+                                            Text("纯确定 0 Token", style = MaterialTheme.typography.labelSmall, color = TodayPalette.Muted, modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp))
+                                        }
+                                    }
+                                }
+                            }
+                            if (lastRun != null) {
+                                val runTime = SmsConnector.formatTime(lastRun.timestampMs)
+                                val statusMark = if (lastRun.ok) "✓" else "✗"
+                                Text(
+                                    "最近：$statusMark $runTime · ${lastRun.triggerSource} · ${lastRun.summary}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (lastRun.ok) TodayPalette.Success.text else TodayPalette.Danger.text,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            Row(
+                                Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.End,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                TextButton(
+                                    onClick = { schedulingPreset = preset },
+                                    contentPadding = PaddingValues(horizontal = 7.dp, vertical = 0.dp),
+                                    modifier = Modifier.height(28.dp),
+                                ) { Text(if (activeSched != null) "改定时" else "定时", style = MaterialTheme.typography.labelSmall) }
+                                TextButton(
+                                    onClick = {
+                                        PhoneAutomationScheduler.requestPinPresetShortcut(context, preset)
+                                            .onSuccess { added ->
+                                                bannerMsg = if (added) "已向桌面发起固定快捷方式「${preset.name}」，如系统弹窗请确认添加。" else "已发起桌面快捷方式请求，请在系统提示中确认。"
+                                            }
+                                            .onFailure { e ->
+                                                bannerMsg = e.message ?: "无法创建桌面快捷方式"
+                                            }
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 7.dp, vertical = 0.dp),
+                                    modifier = Modifier.height(28.dp),
+                                ) { Text("桌面图标", style = MaterialTheme.typography.labelSmall) }
                                 if (!preset.builtIn) {
                                     TextButton(
                                         onClick = {
                                             presetStore.deleteCustomPreset(preset.id)
+                                            PhoneAutomationScheduler.syncAll(context)
                                             presets = presetStore.listAll()
                                             bannerMsg = "已删除预设「${preset.name}」。"
                                         },
-                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                        contentPadding = PaddingValues(horizontal = 7.dp, vertical = 0.dp),
                                         modifier = Modifier.height(28.dp),
                                     ) { Text("删除", color = TodayPalette.Danger.text, style = MaterialTheme.typography.labelSmall) }
                                 }
                                 TextButton(
                                     onClick = { openEditor(preset, copyAsNew = preset.builtIn) },
-                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                    contentPadding = PaddingValues(horizontal = 7.dp, vertical = 0.dp),
                                     modifier = Modifier.height(28.dp),
                                 ) { Text(if (preset.builtIn) "复制编辑" else "编辑", style = MaterialTheme.typography.labelSmall) }
                                 TextButton(
@@ -968,17 +1076,19 @@ internal fun AccessibilityAgentScreen(
                                         val svc = ScreenPerceptionBridge.currentService()
                                         if (!enabled || svc == null) {
                                             bannerMsg = "请先启用「屏幕感知与 Agent 控制」及系统无障碍服务，再运行预设。"
+                                        } else if (userVars.isNotEmpty()) {
+                                            runningVarPreset = preset
                                         } else {
                                             if (canOverlay) {
                                                 overlayEnabled = true
                                                 prefs.setOverlayEnabled(true)
                                                 ScreenPerceptionBridge.showOverlay(startExpanded = true)
                                             }
-                                            PhoneAgentEngine.runPreset(context, preset)
+                                            PhoneAgentEngine.runPreset(context, preset, promptVariablesIfNeeded = false)
                                             bannerMsg = "已启动预设「${preset.name}」。"
                                         }
                                     },
-                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                    contentPadding = PaddingValues(horizontal = 9.dp, vertical = 0.dp),
                                     modifier = Modifier.height(28.dp),
                                 ) { Text("运行 ›", fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.labelSmall) }
                             }
@@ -1116,130 +1226,57 @@ internal fun AccessibilityAgentScreen(
     }
 
     if (showPresetEditor) {
-        AlertDialog(
-            onDismissRequest = { showPresetEditor = false },
-            title = { Text(if (editingPresetId.isBlank()) "新建预设脚本" else "编辑预设脚本", fontSize = 17.sp, fontWeight = FontWeight.SemiBold) },
-            text = {
-                Column(
-                    Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    OutlinedTextField(
-                        value = draftName,
-                        onValueChange = { draftName = it; draftError = null },
-                        label = { Text("预设名称") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    OutlinedTextField(
-                        value = draftDesc,
-                        onValueChange = { draftDesc = it },
-                        label = { Text("简要说明") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        PhoneAgentMode.entries.forEach { mode ->
-                            FilterChip(
-                                selected = draftMode == mode,
-                                onClick = { draftMode = mode },
-                                label = { Text(mode.label, fontSize = 12.sp) },
-                            )
-                        }
-                    }
-                    OutlinedTextField(
-                        value = draftPrompt,
-                        onValueChange = { draftPrompt = it; draftError = null },
-                        label = { Text("指令提示词 / 读屏汇总要求") },
-                        minLines = 2,
-                        maxLines = 4,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-                        Text("脚本步骤 JSON（可选）", style = MaterialTheme.typography.labelMedium, color = TodayPalette.InkSecondary)
-                        TextButton(
-                            enabled = !generatingDraft,
-                            onClick = {
-                                if (draftPrompt.isBlank()) {
-                                    draftError = "请先在上方填写指令提示词或流程描述，再点击 AI 生成步骤"
-                                    return@TextButton
-                                }
-                                generatingDraft = true
-                                draftError = null
-                                uiScope.launch {
-                                    val res = PhoneAgentEngine.generateScriptDraft(context, draftPrompt, draftMode)
-                                    generatingDraft = false
-                                    res.onSuccess { generated ->
-                                        draftStepsJson = PhoneAgentScriptCodec.encodeSteps(generated.steps, pretty = true)
-                                        draftHandoffToAi = generated.handoffToAi
-                                        if (draftName.isBlank()) draftName = generated.name
-                                        draftMode = generated.mode
-                                    }.onFailure { err ->
-                                        draftError = err.message ?: "生成脚本失败，请检查模型配置"
-                                    }
-                                }
-                            },
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                            modifier = Modifier.height(28.dp),
-                        ) { Text(if (generatingDraft) "生成中…" else "✨ AI 生成步骤", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold) }
-                    }
-                    OutlinedTextField(
-                        value = draftStepsJson,
-                        onValueChange = { draftStepsJson = it; draftError = null },
-                        label = { Text("留空则由 AI 动态规划") },
-                        textStyle = LocalTextStyle.current.copy(fontFamily = FontFamily.Monospace, fontSize = 11.5.sp),
-                        minLines = 4,
-                        maxLines = 8,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    draftError?.let { err ->
-                        Text(err, color = TodayPalette.Danger.text, style = MaterialTheme.typography.labelSmall)
-                    }
+        PhoneAutomationEditorDialog(
+            initialSource = editingSourcePreset,
+            copyAsNew = editorCopyAsNew,
+            onDismiss = { showPresetEditor = false },
+            onSave = { draft ->
+                val saved = presetStore.saveCustomPreset(draft)
+                PhoneAutomationScheduler.syncAll(context)
+                presets = presetStore.listAll()
+                bannerMsg = "已保存预设「${saved.name}」（共 ${saved.steps.size} 步）。"
+                showPresetEditor = false
+            },
+        )
+    }
+
+    schedulingPreset?.let { targetPreset ->
+        PhonePresetScheduleDialog(
+            preset = targetPreset,
+            onDismiss = { schedulingPreset = null },
+            onSave = { sched ->
+                presetStore.updatePresetSchedule(targetPreset.id, sched)
+                PhoneAutomationScheduler.syncAll(context)
+                presets = presetStore.listAll()
+                bannerMsg = when {
+                    sched == null || !sched.enabled -> "已关闭「${targetPreset.name}」的定时执行。"
+                    else -> "已设置「${targetPreset.name}」定时：${sched.summaryLabel()}。"
                 }
+                schedulingPreset = null
             },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        val name = draftName.trim()
-                        if (name.isBlank()) {
-                            draftError = "请填写预设名称"
-                            return@TextButton
-                        }
-                        val parsedSteps = if (draftStepsJson.isBlank()) {
-                            emptyList()
-                        } else {
-                            val res = PhoneAgentScriptCodec.parseSteps(draftStepsJson)
-                            if (res.isFailure) {
-                                draftError = res.exceptionOrNull()?.message ?: "脚本 JSON 格式不合法"
-                                return@TextButton
-                            }
-                            res.getOrThrow()
-                        }
-                        if (draftPrompt.isBlank() && parsedSteps.isEmpty()) {
-                            draftError = "请至少填写指令提示词或脚本步骤 JSON"
-                            return@TextButton
-                        }
-                        val saved = presetStore.saveCustomPreset(
-                            PhoneAgentPreset(
-                                id = editingPresetId,
-                                name = name,
-                                description = draftDesc.trim(),
-                                category = "自定义",
-                                mode = draftMode,
-                                prompt = draftPrompt.trim(),
-                                steps = parsedSteps,
-                                builtIn = false,
-                                handoffToAi = draftHandoffToAi,
-                            ),
-                        )
-                        presets = presetStore.listAll()
-                        bannerMsg = "已保存预设「${saved.name}」。"
-                        showPresetEditor = false
-                    },
-                ) { Text("保存") }
-            },
-            dismissButton = {
-                TextButton(onClick = { showPresetEditor = false }) { Text("取消") }
+        )
+    }
+
+    runningVarPreset?.let { targetPreset ->
+        PhonePresetVariableLaunchDialog(
+            preset = targetPreset,
+            triggerSource = "手动",
+            onDismiss = { runningVarPreset = null },
+            onRun = { args ->
+                runningVarPreset = null
+                if (canOverlay) {
+                    overlayEnabled = true
+                    prefs.setOverlayEnabled(true)
+                    ScreenPerceptionBridge.showOverlay(startExpanded = true)
+                }
+                PhoneAgentEngine.runPreset(
+                    context = context,
+                    preset = targetPreset,
+                    providedArgs = args,
+                    triggerSource = "手动",
+                    promptVariablesIfNeeded = false,
+                )
+                bannerMsg = "已启动预设「${targetPreset.name}」。"
             },
         )
     }

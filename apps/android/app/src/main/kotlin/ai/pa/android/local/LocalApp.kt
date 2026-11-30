@@ -85,6 +85,8 @@ internal fun LocalApp(
     onNavConsumed: () -> Unit = {},
     sharePayload: IncomingSharePayload? = null,
     onShareConsumed: () -> Unit = {},
+    automationLaunch: PhoneAutomationLaunchRequest? = null,
+    onAutomationConsumed: () -> Unit = {},
 ) {
     var settings by rememberSaveable { mutableStateOf(false) }
     var settingsHome by rememberSaveable { mutableStateOf(false) }
@@ -100,6 +102,7 @@ internal fun LocalApp(
     var widgetManager by rememberSaveable { mutableStateOf(false) }
     var routineTemplates by rememberSaveable { mutableStateOf(false) }
     var activeCard by remember { mutableStateOf<InteractiveCard?>(null) }
+    var pendingShortcutVarPreset by remember { mutableStateOf<Pair<PhoneAgentPreset, String>?>(null) }
     var newItem by rememberSaveable { mutableStateOf("") }
     var discard by remember { mutableStateOf<(() -> Unit)?>(null) }
     var searching by rememberSaveable { mutableStateOf(false) }
@@ -227,6 +230,45 @@ internal fun LocalApp(
     val scope = rememberCoroutineScope()
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val activeReminderAlert by InAppReminderBus.current.collectAsState()
+    LaunchedEffect(automationLaunch?.requestId) {
+        val req = automationLaunch ?: return@LaunchedEffect
+        clearSubScreens()
+        searching = false
+        if (req.openDraftEditor) {
+            accessibilityHub = true
+            onAutomationConsumed()
+            return@LaunchedEffect
+        }
+        if (req.presetId.isNotBlank()) {
+            PhoneAutomationScheduler.clearPendingUnlock(context, req.presetId)
+            LocalReminderScheduler.cancelNotification(context, PhoneAutomationScheduler.notificationIdFor(req.presetId))
+            PhoneAgentBus.update { cur ->
+                if (cur.pendingUnlockPrompt?.presetId == req.presetId) cur.copy(pendingUnlockPrompt = null) else cur
+            }
+            val preset = PhoneAgentPresetStore(context).findByNameOrId(req.presetId)
+            if (preset == null) {
+                accessibilityHub = true
+                m.error = "未找到对应的手机自动化脚本（可能已被删除）。"
+            } else if (!AccessibilityAgentPrefs(context).isEnabled() || ScreenPerceptionBridge.currentService() == null) {
+                accessibilityHub = true
+                m.error = "请先开启「屏幕感知与 Agent 控制」及系统无障碍服务后再运行脚本「${preset.name}」。"
+            } else if (PhoneScriptTemplateEngine.extractUserVariables(preset).isNotEmpty()) {
+                pendingShortcutVarPreset = preset to req.triggerSource
+            } else {
+                if (AccessibilityAgentPrefs(context).isOverlayEnabled() && android.provider.Settings.canDrawOverlays(context)) {
+                    ScreenPerceptionBridge.showOverlay(startExpanded = false)
+                }
+                PhoneAgentEngine.runPreset(
+                    context = context,
+                    preset = preset,
+                    triggerSource = req.triggerSource,
+                    promptVariablesIfNeeded = false,
+                )
+                (context as? android.app.Activity)?.moveTaskToBack(true)
+            }
+        }
+        onAutomationConsumed()
+    }
     LaunchedEffect(Unit) {
         InAppReminderBus.refreshEvents.collect { m.refresh() }
     }
@@ -730,6 +772,27 @@ internal fun LocalApp(
             text = { Text("当前文档尚未保存。选择离开会丢弃这次输入。") },
             confirmButton = { TextButton(onClick = { m.closeFile(); action(); discard = null }) { Text("放弃编辑并离开") } },
             dismissButton = { TextButton(onClick = { discard = null }) { Text("继续编辑") } }) }
+        pendingShortcutVarPreset?.let { (targetPreset, triggerSource) ->
+            PhonePresetVariableLaunchDialog(
+                preset = targetPreset,
+                triggerSource = triggerSource,
+                onDismiss = { pendingShortcutVarPreset = null },
+                onRun = { args ->
+                    pendingShortcutVarPreset = null
+                    if (AccessibilityAgentPrefs(context).isOverlayEnabled() && android.provider.Settings.canDrawOverlays(context)) {
+                        ScreenPerceptionBridge.showOverlay(startExpanded = false)
+                    }
+                    PhoneAgentEngine.runPreset(
+                        context = context,
+                        preset = targetPreset,
+                        providedArgs = args,
+                        triggerSource = triggerSource,
+                        promptVariablesIfNeeded = false,
+                    )
+                    (context as? android.app.Activity)?.moveTaskToBack(true)
+                },
+            )
+        }
     }
 }
 

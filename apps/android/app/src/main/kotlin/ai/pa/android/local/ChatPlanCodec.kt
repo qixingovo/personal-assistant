@@ -12,7 +12,12 @@ internal object ChatPlanCodec {
     data class AlarmSpec(val hour: Int, val minute: Int, val label: String, val dayOffset: Int = 0)
     data class TimerSpec(val seconds: Int, val label: String)
     data class PcActionSpec(val action: String, val args: JsonObject = JsonObject(emptyMap()), val reason: String = "")
-    data class PhoneActionSpec(val goal: String, val preset: String = "", val mode: String = "")
+    data class PhoneActionSpec(
+        val goal: String,
+        val preset: String = "",
+        val mode: String = "",
+        val args: Map<String, String> = emptyMap(),
+    )
     data class Plan(
         val reply: String,
         val tasks: List<TaskSpec> = emptyList(),
@@ -53,8 +58,13 @@ internal object ChatPlanCodec {
             val goal = obj.text("goal").trim().take(400)
             val preset = obj.text("preset").trim().take(60)
             val mode = obj.text("mode").trim().lowercase().take(20)
+            val args = (obj["args"] as? JsonObject)?.entries?.mapNotNull { (k, v) ->
+                val cleanK = k.trim().take(32)
+                val cleanV = (v as? JsonPrimitive)?.contentOrNull?.trim()?.take(200)
+                if (cleanK.isNotEmpty() && cleanV != null) cleanK to cleanV else null
+            }?.toMap().orEmpty()
             if (goal.isNotEmpty() || preset.isNotEmpty()) {
-                PhoneActionSpec(goal = goal, preset = preset, mode = mode)
+                PhoneActionSpec(goal = goal, preset = preset, mode = mode, args = args)
             } else null
         }
         val emptyOrAbsent = { key: String ->

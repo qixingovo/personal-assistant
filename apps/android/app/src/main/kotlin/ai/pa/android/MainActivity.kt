@@ -32,11 +32,13 @@ class MainActivity : ComponentActivity() {
     private lateinit var client: PaClient
     private val pendingNav = mutableStateOf<ai.pa.android.local.ReminderNavTarget?>(null)
     private val pendingShare = mutableStateOf<ai.pa.android.local.IncomingSharePayload?>(null)
+    private val pendingAutomation = mutableStateOf<ai.pa.android.local.PhoneAutomationLaunchRequest?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         pendingNav.value = ai.pa.android.local.LocalReminderScheduler.extractNavTarget(intent)
         pendingShare.value = ai.pa.android.local.ShareIntentExtractor.extract(intent)
+        pendingAutomation.value = ai.pa.android.local.PhoneAutomationScheduler.extractLaunchRequest(intent)
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.light(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.light(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT),
@@ -49,6 +51,8 @@ class MainActivity : ComponentActivity() {
                 onNavConsumed = { pendingNav.value = null },
                 sharePayload = pendingShare.value,
                 onShareConsumed = { pendingShare.value = null },
+                automationLaunch = pendingAutomation.value,
+                onAutomationConsumed = { pendingAutomation.value = null },
             )
         }
     }
@@ -68,6 +72,7 @@ class MainActivity : ComponentActivity() {
         setIntent(intent)
         ai.pa.android.local.LocalReminderScheduler.extractNavTarget(intent)?.let { pendingNav.value = it }
         ai.pa.android.local.ShareIntentExtractor.extract(intent)?.let { pendingShare.value = it }
+        ai.pa.android.local.PhoneAutomationScheduler.extractLaunchRequest(intent)?.let { pendingAutomation.value = it }
     }
 }
 

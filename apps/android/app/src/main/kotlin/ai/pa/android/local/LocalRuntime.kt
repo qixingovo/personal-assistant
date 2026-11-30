@@ -1154,7 +1154,10 @@ class LocalRuntime(context: Context, val store: LocalStore, val settings: ModelS
                     val combinedReadonlyContext = listOf(connectorContext, screenContext, timetableContext).filter { it.isNotBlank() }.joinToString("\n\n")
                     val phoneEnabled = AccessibilityAgentPrefs(appContext).isEnabled()
                     val phoneConnected = ScreenPerceptionBridge.currentService() != null
-                    val phonePresets = PhoneAgentPresetStore(appContext).listAll().joinToString("、") { it.name }
+                    val phonePresets = PhoneAgentPresetStore(appContext).listAll().joinToString("、") { p ->
+                        val vars = PhoneScriptTemplateEngine.extractUserVariables(p)
+                        if (vars.isEmpty()) p.name else "${p.name}(参数:${vars.joinToString(",") { it.name }})"
+                    }
                     val phoneAgentLine = if (phoneEnabled && phoneConnected) {
                         "\n手机端无障碍操控 Agent 状态：已开启并就绪（当前模式：${PhoneAgentPresetStore(appContext).getMode().label}；可用预设：$phonePresets）。"
                     } else {
@@ -1973,12 +1976,33 @@ class LocalRuntime(context: Context, val store: LocalStore, val settings: ModelS
             val goal = onPhoneMatch.groupValues[1].trim()
             if (goal.isNotEmpty()) return ChatPlanCodec.PhoneActionSpec(goal = goal)
         }
-        val presetMatch = Regex("^(?:帮我|请)?(?:运行|执行|跑一下|启动)\\s*[「“]?([^」”\\s]+?)[」”]?\\s*(?:手机)?(?:预设|脚本)$").matchEntire(clean)
+        val presetMatch = Regex("^(?:帮我|请)?(?:运行|执行|跑一下|启动)\\s*[「“\"]?([^」”\"，,\\s]+?)[」”\"]?\\s*(?:手机)?(?:预设|脚本|自动化)?(?:[，,：:\\s]+(.*))?$").matchEntire(clean)
         if (presetMatch != null) {
             val targetName = presetMatch.groupValues[1].trim()
+            val trailing = presetMatch.groupValues.getOrNull(2)?.trim().orEmpty()
             val matched = PhoneAgentPresetStore(appContext).findByNameOrId(targetName)
             if (matched != null) {
-                return ChatPlanCodec.PhoneActionSpec(goal = clean, preset = matched.name, mode = matched.mode.code)
+                val args = PhoneScriptTemplateEngine.extractArgsFromNaturalLanguage(clean, matched)
+                return ChatPlanCodec.PhoneActionSpec(
+                    goal = trailing.ifBlank { clean },
+                    preset = matched.name,
+                    mode = matched.mode.code,
+                    args = args,
+                )
+            }
+        }
+        val customPresets = PhoneAgentPresetStore(appContext).listCustom()
+        val imperativePrefix = Regex("^(?:帮我|请|用|按)").containsMatchIn(clean)
+        if (imperativePrefix) {
+            val mentioned = customPresets.firstOrNull { it.name.length >= 2 && clean.contains(it.name, ignoreCase = true) }
+            if (mentioned != null) {
+                val args = PhoneScriptTemplateEngine.extractArgsFromNaturalLanguage(clean, mentioned)
+                return ChatPlanCodec.PhoneActionSpec(
+                    goal = clean,
+                    preset = mentioned.name,
+                    mode = mentioned.mode.code,
+                    args = args,
+                )
             }
         }
         return null
@@ -2002,6 +2026,8 @@ class LocalRuntime(context: Context, val store: LocalStore, val settings: ModelS
             goal = spec.goal,
             presetName = spec.preset,
             modeOverride = modeOverride,
+            providedArgs = spec.args,
+            triggerSource = "主对话",
         )
     }
 
@@ -2039,7 +2065,7 @@ class LocalRuntime(context: Context, val store: LocalStore, val settings: ModelS
 - 短问答、日常建议、中短篇文案、代码片段讲解直接在 reply 内一次完成，tasks 填 []；仅当用户明确要求长篇深度报告、多阶段完整规划、或需后台/电脑执行时才建立 tasks。
 - 按交付方式选 kind：纯云端长文撰写/方案拆解用 general；结构化深度梳理（无实时联网工具，需区分已知与待核实）用 research；需要操作用户电脑文件、运行脚本、编译测试或改代码仓库时用 coding。
 - 电脑在线且需求明确非破坏性时，coding 任务会自动派发到电脑执行并把结果回传对话；若涉及删库/删文件/强推分支/生产部署等高危动作，先在 reply 中向用户确认，暂不建任务。每个 task.prompt 必须自包含必要背景。
-- 手机端操控（phone_action）：当用户明确要求操控手机界面、打开本机 App、读屏或运行手机预设脚本（如“帮我操作手机打开…/跑一下查菜鸟快递预设”）时，输出 `"phone_action":{"goal":"具体操控目标","preset":"可选预设名","mode":"script|step|read_only"}`，并将 reply 置为 ""、tasks/memory/todos 均置为 []；若手机操控 Agent 未开启，也如实引导开启，绝不编造已点击或已查看屏幕。
+- 手机端操控（phone_action）：当用户明确要求操控手机界面、打开本机 App、读屏或运行手机预设脚本（如“帮我操作手机打开…/跑一下查菜鸟快递预设”）时，输出 `"phone_action":{"goal":"具体操控目标","preset":"可选预设名","mode":"script|step|read_only","args":{"参数名":"提取的值"}}`，并将 reply 置为 ""、tasks/memory/todos 均置为 []；若手机操控 Agent 未开启，也如实引导开启，绝不编造已点击或已查看屏幕。
 
 【4. 长期记忆（memory）】
 - 仅在用户明确表达记录/记住意图（如“记住…”“记入资料”“更新我的偏好”）或存在值得请用户确认的关键长期个人信息时输出；日常随口自述（如“今天吃了个鸡蛋”）自然接话即可，memory 填 []。
