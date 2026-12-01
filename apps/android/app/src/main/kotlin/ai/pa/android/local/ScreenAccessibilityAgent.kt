@@ -1,6 +1,7 @@
 package ai.pa.android.local
 
 import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.AccessibilityServiceInfo
 import android.app.Activity
 import android.content.BroadcastReceiver
 import android.content.ClipData
@@ -14,9 +15,13 @@ import android.graphics.Rect
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
 import android.provider.Settings
 import android.util.Base64
 import android.view.Display
+import android.view.KeyEvent
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import androidx.activity.compose.BackHandler
@@ -188,13 +193,68 @@ internal object ScreenPerceptionBridge {
 
 class PaAccessibilityService : AccessibilityService() {
     private var overlay: PhoneAgentOverlayWindow? = null
+    private var touchHighlight: PhoneTouchHighlightOverlay? = null
     private var unlockReceiver: BroadcastReceiver? = null
+    private val volumeStopDetector = VolumeDoublePressDetector()
+    @Volatile
+    private var emergencyKeyFilterActive = false
 
     override fun onServiceConnected() {
         super.onServiceConnected()
         overlay = PhoneAgentOverlayWindow(this)
+        touchHighlight = PhoneTouchHighlightOverlay(this)
         ScreenPerceptionBridge.attach(this)
         registerUnlockPromptReceiver()
+    }
+
+    internal fun setEmergencyKeyFilterActive(active: Boolean) {
+        emergencyKeyFilterActive = active
+        volumeStopDetector.reset()
+        runCatching {
+            val info = serviceInfo ?: return
+            val nextFlags = if (active) {
+                info.flags or AccessibilityServiceInfo.FLAG_REQUEST_FILTER_KEY_EVENTS
+            } else {
+                info.flags and AccessibilityServiceInfo.FLAG_REQUEST_FILTER_KEY_EVENTS.inv()
+            }
+            if (info.flags != nextFlags) {
+                info.flags = nextFlags
+                serviceInfo = info
+            }
+        }
+    }
+
+    override fun onKeyEvent(event: KeyEvent?): Boolean {
+        if (!emergencyKeyFilterActive || event == null) return false
+        if (event.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN &&
+            event.action == KeyEvent.ACTION_DOWN &&
+            event.repeatCount == 0
+        ) {
+            val st = PhoneAgentBus.state.value
+            if (st.running || st.pendingCountdown != null || st.pendingTakeover != null || st.pendingAppFence != null) {
+                if (volumeStopDetector.onVolumeDownPressed(System.currentTimeMillis())) {
+                    triggerEmergencyVibration()
+                    PhoneAgentEngine.stop()
+                    PhoneAgentBus.appendMessage("error", "🛑 已通过双击音量减键触发物理急停")
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    @Suppress("DEPRECATION")
+    private fun triggerEmergencyVibration() {
+        runCatching {
+            val effect = VibrationEffect.createWaveform(longArrayOf(0L, 120L, 80L, 160L), -1)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val vm = getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager
+                vm?.defaultVibrator?.vibrate(effect)
+            } else {
+                val v = getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+                v?.vibrate(effect)
+            }
+        }
     }
 
     private fun registerUnlockPromptReceiver() {
@@ -368,9 +428,15 @@ class PaAccessibilityService : AccessibilityService() {
         }
     }
 
-    internal suspend fun performNodeClickOrTap(target: CapturedUiNode): Boolean {
+    internal suspend fun performNodeClickOrTap(target: CapturedUiNode, visualLabel: String = ""): Boolean {
         val w = overlay
+        val labelHint = visualLabel.ifBlank { target.displayLabel().take(12) }
+        val cx = target.bounds.centerX().toFloat()
+        val cy = target.bounds.centerY().toFloat()
         val runClick: suspend () -> Boolean = {
+            if (cx > 0f && cy > 0f) {
+                touchHighlight?.showTap(cx, cy, labelHint, isLongPress = false)
+            }
             val clickedByNode = withContext(Dispatchers.Main) {
                 val (_, roots) = findTargetAppRoots()
                 val label = target.text.ifBlank { target.desc }
@@ -398,8 +464,6 @@ class PaAccessibilityService : AccessibilityService() {
                 ok
             }
             if (clickedByNode) true else {
-                val cx = target.bounds.centerX().toFloat()
-                val cy = target.bounds.centerY().toFloat()
                 if (cx > 0f && cy > 0f) withContext(Dispatchers.Main) { dispatchTapGesture(cx, cy) } else false
             }
         }
@@ -433,7 +497,7 @@ class PaAccessibilityService : AccessibilityService() {
         return performNodeClickOrTap(match)
     }
 
-    internal suspend fun performNormalizedTap(normX: Int, normY: Int): Boolean {
+    internal suspend fun performNormalizedTap(normX: Int, normY: Int, visualLabel: String = ""): Boolean {
         if (normX !in 0..1000 || normY !in 0..1000) return false
         val w = overlay
         val runTap: suspend () -> Boolean = {
@@ -441,6 +505,7 @@ class PaAccessibilityService : AccessibilityService() {
                 val dm = resources.displayMetrics
                 val px = (dm.widthPixels * (normX / 1000f)).coerceIn(2f, (dm.widthPixels - 2).toFloat())
                 val py = (dm.heightPixels * (normY / 1000f)).coerceIn(2f, (dm.heightPixels - 2).toFloat())
+                touchHighlight?.showTap(px, py, visualLabel.ifBlank { "点击" }, isLongPress = false)
                 dispatchTapGesture(px, py)
             }
         }
@@ -452,6 +517,7 @@ class PaAccessibilityService : AccessibilityService() {
         normX: Int,
         normY: Int,
         durationMs: Long = 650L,
+        visualLabel: String = "",
     ): Boolean {
         val w = overlay
         val dur = durationMs.coerceIn(450L, 1500L)
@@ -468,7 +534,15 @@ class PaAccessibilityService : AccessibilityService() {
                     normY in 0..1000 -> (dm.heightPixels * (normY / 1000f)).coerceIn(2f, (dm.heightPixels - 2).toFloat())
                     else -> -1f
                 }
-                if (px > 0f && py > 0f) dispatchLongPressGesture(px, py, dur) else false
+                if (px > 0f && py > 0f) {
+                    touchHighlight?.showTap(
+                        px,
+                        py,
+                        visualLabel.ifBlank { target?.displayLabel()?.take(10).orEmpty().ifBlank { "长按" } },
+                        isLongPress = true,
+                    )
+                    dispatchLongPressGesture(px, py, dur)
+                } else false
             }
         }
         return if (w != null && w.isShowing()) w.withTemporarilyHidden(runPress) else runPress()
@@ -595,10 +669,31 @@ class PaAccessibilityService : AccessibilityService() {
         endX: Int = -1,
         endY: Int = -1,
         durationMs: Long = 0L,
+        visualLabel: String = "",
     ): Boolean {
         val w = overlay
         val runSwipe: suspend () -> Boolean = {
             withContext(Dispatchers.Main) {
+                val dm = resources.displayMetrics
+                val spec = computeSwipeGestureSpec(
+                    widthPx = dm.widthPixels.toFloat(),
+                    heightPx = dm.heightPixels.toFloat(),
+                    direction = direction,
+                    startNormX = startX,
+                    startNormY = startY,
+                    endNormX = endX,
+                    endNormY = endY,
+                    durationMs = durationMs,
+                )
+                val dirLabel = visualLabel.ifBlank {
+                    when (direction) {
+                        "up" -> "上滑"
+                        "left" -> "左滑"
+                        "right" -> "右滑"
+                        else -> "下滑"
+                    }
+                }
+                touchHighlight?.showSwipe(spec.sx, spec.sy, spec.ex, spec.ey, label = dirLabel)
                 dispatchCustomSwipeGesture(direction, startX, startY, endX, endY, durationMs)
             }
         }
@@ -633,6 +728,7 @@ class PaAccessibilityService : AccessibilityService() {
         val quality = jpegQuality.coerceIn(50, 92)
         val w = overlay
         val captureBlock: suspend () -> String? = {
+            withContext(Dispatchers.Main) { touchHighlight?.clearImmediate() }
             withTimeoutOrNull(3_500L) {
                 suspendCancellableCoroutine { cont ->
                     runCatching {
@@ -728,6 +824,9 @@ class PaAccessibilityService : AccessibilityService() {
     override fun onInterrupt() = Unit
 
     override fun onDestroy() {
+        setEmergencyKeyFilterActive(false)
+        touchHighlight?.clearImmediate()
+        touchHighlight = null
         unlockReceiver?.let { r -> runCatching { unregisterReceiver(r) } }
         unlockReceiver = null
         PhoneAutomationRecorder.stop(this)
@@ -935,6 +1034,8 @@ internal fun AccessibilityAgentScreen(
                 )
             }
         }
+
+        PhoneGuardrailsCard(onStatusBanner = { bannerMsg = it })
 
         // 3. Preset Script Library Card
         Surface(color = TodayPalette.CardPure, shape = RoundedCornerShape(16.dp), border = BorderStroke(1.dp, TodayPalette.BorderSubtle), modifier = Modifier.fillMaxWidth()) {

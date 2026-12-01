@@ -439,6 +439,7 @@ internal object PhoneQuizEngine {
         continuous: Boolean,
         trace: MutableList<String>,
         visionBlocked: BooleanArray,
+        sessionAllowedPackages: MutableSet<String> = mutableSetOf(),
     ): String {
         val maxQuestions = if (!continuous) 1 else (parseMaxQuestionsHint(goal) ?: 40)
         val kb = DocumentKnowledgeBase(context)
@@ -460,11 +461,24 @@ internal object PhoneQuizEngine {
             var screenshot = initialCapture.second
             var page = initialCapture.third
 
-            detectAntiCheatOrCaptcha(dump)?.let { alert ->
-                val pauseMsg = "检测到安全验证或防作弊拦截（$alert），已按安全规则立即暂停，请手动处理后再继续。本轮已答 $answeredCount 题。"
-                PhoneAgentBus.appendMessage("error", pauseMsg)
-                trace += pauseMsg
-                return pauseMsg
+            if (dump.packageName.isNotBlank() &&
+                !PhoneAgentEngine.ensureAppFenceAllows(context, dump.packageName, dump.appName, sessionAllowedPackages, trace)
+            ) {
+                return "安全围栏已终止答题（本轮已答 $answeredCount 题）。"
+            }
+
+            val antiCheatAlert = detectAntiCheatOrCaptcha(dump)
+            if (antiCheatAlert != null) {
+                val resumed = PhoneAgentEngine.pauseForManualTakeover(
+                    reason = "答题安全核验",
+                    detail = "检测到 $antiCheatAlert，请完成后点「▶ 继续」继续答题（当前已答 $answeredCount 题）",
+                    trace = trace,
+                )
+                if (!resumed) {
+                    return "已终止答题（本轮已答 $answeredCount 题）。"
+                }
+                delay(350L)
+                continue
             }
 
             if (page.questions.isEmpty()) {

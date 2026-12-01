@@ -357,6 +357,17 @@ internal data class PendingScheduleCountdown(
     val secondsLeft: Int,
 )
 
+internal data class PendingManualTakeover(
+    val reason: String,
+    val detail: String,
+)
+
+internal data class PendingAppFenceConfirm(
+    val packageName: String,
+    val appLabel: String,
+    val reason: String,
+)
+
 internal data class PhoneAgentUiState(
     val running: Boolean = false,
     val overlayVisible: Boolean = false,
@@ -365,6 +376,8 @@ internal data class PhoneAgentUiState(
     val messages: List<PhoneAgentLogItem> = emptyList(),
     val debugEvents: List<PhoneAgentDebugEvent> = emptyList(),
     val pendingConfirm: PendingHighRiskConfirm? = null,
+    val pendingTakeover: PendingManualTakeover? = null,
+    val pendingAppFence: PendingAppFenceConfirm? = null,
     val pendingVarPrompt: PendingVariablePrompt? = null,
     val pendingCountdown: PendingScheduleCountdown? = null,
     val pendingUnlockPrompt: PendingUnlockAutomation? = null,
@@ -389,6 +402,10 @@ internal object PhoneAgentBus {
 
     @Volatile
     private var confirmDeferred: CompletableDeferred<Boolean>? = null
+    @Volatile
+    private var takeoverDeferred: CompletableDeferred<Boolean>? = null
+    @Volatile
+    private var appFenceDeferred: CompletableDeferred<Boolean>? = null
 
     fun update(transform: (PhoneAgentUiState) -> PhoneAgentUiState) {
         _state.value = transform(_state.value)
@@ -634,6 +651,40 @@ internal object PhoneAgentBus {
     fun resolveConfirmation(approved: Boolean) {
         confirmDeferred?.complete(approved)
     }
+
+    suspend fun awaitManualTakeover(takeover: PendingManualTakeover): Boolean {
+        val d = CompletableDeferred<Boolean>()
+        takeoverDeferred?.cancel()
+        takeoverDeferred = d
+        update { it.copy(pendingTakeover = takeover, statusText = "等待人工接管", stepProgress = "") }
+        return try {
+            d.await()
+        } finally {
+            takeoverDeferred = null
+            update { it.copy(pendingTakeover = null) }
+        }
+    }
+
+    fun resolveTakeover(resume: Boolean) {
+        takeoverDeferred?.complete(resume)
+    }
+
+    suspend fun awaitAppFenceOverride(confirm: PendingAppFenceConfirm): Boolean {
+        val d = CompletableDeferred<Boolean>()
+        appFenceDeferred?.cancel()
+        appFenceDeferred = d
+        update { it.copy(pendingAppFence = confirm, statusText = "安全围栏拦截", stepProgress = "") }
+        return try {
+            d.await()
+        } finally {
+            appFenceDeferred = null
+            update { it.copy(pendingAppFence = null) }
+        }
+    }
+
+    fun resolveAppFenceOverride(allowOnce: Boolean) {
+        appFenceDeferred?.complete(allowOnce)
+    }
 }
 
 private val CONTINUATION_CMD_RE = Regex("^(继续|接着|下一步|下一个|继续执行|继续转发|继续吧|再试|重试|再试一次|好的|好)[。！!~～]*$")
@@ -809,6 +860,9 @@ internal object PhoneAgentEngine {
 
     fun stop() {
         PhoneAgentBus.resolveConfirmation(false)
+        PhoneAgentBus.resolveTakeover(false)
+        PhoneAgentBus.resolveAppFenceOverride(false)
+        ScreenPerceptionBridge.currentService()?.setEmergencyKeyFilterActive(false)
         countdownJob?.cancel()
         countdownJob = null
         activeJob?.cancel()
@@ -819,10 +873,83 @@ internal object PhoneAgentEngine {
                 statusText = "已停止",
                 stepProgress = "",
                 pendingConfirm = null,
+                pendingTakeover = null,
+                pendingAppFence = null,
                 pendingCountdown = null,
                 pendingVarPrompt = null,
             )
         }
+    }
+
+    internal suspend fun pauseForManualTakeover(
+        reason: String,
+        detail: String,
+        trace: MutableList<String>,
+    ): Boolean {
+        val msg = "🔐 $reason：$detail"
+        trace += msg
+        PhoneAgentBus.appendMessage("agent", msg)
+        val resumed = PhoneAgentBus.awaitManualTakeover(PendingManualTakeover(reason, detail))
+        if (resumed) {
+            trace += "▶ 用户已完成人工处理，从断点继续执行"
+            PhoneAgentBus.appendMessage("step", "▶ 用户已完成处理，从断点无缝继续执行…")
+            delay(450L)
+        } else {
+            trace += "⏹ 用户在人工接管界面终止了任务"
+            PhoneAgentBus.appendMessage("step", "⏹ 已终止当前任务。")
+        }
+        return resumed
+    }
+
+    internal suspend fun ensureAppFenceAllows(
+        context: Context,
+        packageName: String,
+        appLabel: String,
+        sessionAllowed: MutableSet<String>,
+        trace: MutableList<String>,
+    ): Boolean {
+        val verdict = PhoneAppSafetyFence.evaluate(context, packageName, appLabel, sessionAllowed)
+        if (!verdict.blocked) return true
+        trace += "🛡️ 安全围栏拦截「${verdict.appLabel}」：${verdict.reason}"
+        PhoneAgentBus.appendMessage("agent", "🛡️ 安全围栏已拦截「${verdict.appLabel}」（${verdict.reason}），请确认是否仅对本次任务临时放行。")
+        if (AccessibilityAgentPrefs(context).isOverlayEnabled() && Settings.canDrawOverlays(context)) {
+            ScreenPerceptionBridge.showOverlay(startExpanded = true)
+        }
+        val allowOnce = PhoneAgentBus.awaitAppFenceOverride(
+            PendingAppFenceConfirm(
+                packageName = verdict.packageName,
+                appLabel = verdict.appLabel,
+                reason = verdict.reason,
+            ),
+        )
+        if (allowOnce) {
+            sessionAllowed.add(verdict.packageName)
+            trace += "🔓 已临时放行「${verdict.appLabel}」（仅本次任务）"
+            PhoneAgentBus.appendMessage("step", "🔓 已临时放行「${verdict.appLabel}」（仅本次任务有效，支付/密码仍严格把关）")
+            return true
+        }
+        trace += "🛡️ 已按安全围栏终止操作「${verdict.appLabel}」"
+        PhoneAgentBus.appendMessage("step", "🛡️ 已按安全围栏终止任务。")
+        return false
+    }
+
+    private suspend fun tryDismissHarmlessPopup(
+        context: Context,
+        svc: PaAccessibilityService,
+        dump: StructuredScreenDump,
+        trace: MutableList<String>,
+    ): Boolean {
+        if (!PhoneGuardrailPrefs(context).isPopupSkipEnabled()) return false
+        val candidate = PhonePopupGuard.findHarmlessDismissTarget(dump) ?: return false
+        val label = candidate.node.displayLabel().take(16)
+        val ok = svc.performNodeClickOrTap(candidate.node, visualLabel = "跳过弹窗")
+        if (ok) {
+            val msg = "⚡ 自动跳过${candidate.reason}：「$label」"
+            trace += msg
+            PhoneAgentBus.appendMessage("step", msg)
+            delay(650L)
+        }
+        return ok
     }
 
     fun dismissVarPrompt() {
@@ -852,6 +979,7 @@ internal object PhoneAgentEngine {
         if (AccessibilityAgentPrefs(appCtx).isOverlayEnabled() && Settings.canDrawOverlays(appCtx)) {
             ScreenPerceptionBridge.showOverlay(startExpanded = true)
         }
+        ScreenPerceptionBridge.currentService()?.setEmergencyKeyFilterActive(PhoneGuardrailPrefs(appCtx).isVolumeStopEnabled())
         countdownJob = scope.launch {
             for (sec in 3 downTo 1) {
                 PhoneAgentBus.update {
@@ -882,6 +1010,7 @@ internal object PhoneAgentEngine {
         if (runNow && preset != null) {
             runPreset(appCtx, preset, triggerSource = "定时", promptVariablesIfNeeded = false)
         } else {
+            ScreenPerceptionBridge.currentService()?.setEmergencyKeyFilterActive(false)
             PhoneAgentBus.appendMessage("step", "⏹ 已取消「${pending.presetName}」本次定时执行")
             PhoneAgentPresetStore(appCtx).recordPresetRun(
                 pending.presetId,
@@ -1126,6 +1255,7 @@ internal object PhoneAgentEngine {
             val trace = mutableListOf<String>()
             val recordedSteps = mutableListOf<PhoneScriptStep>()
             val visionBlocked = BooleanArray(1)
+            val sessionAllowedPackages = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
             var finalAgentSay = ""
             var finalOk = true
             var hasPlannedScript = false
@@ -1169,6 +1299,7 @@ internal object PhoneAgentEngine {
                     onComplete?.invoke(PhoneAgentRunResult(false, err, trace, needsSetup = true))
                     return@launch
                 }
+                svc.setEmergencyKeyFilterActive(PhoneGuardrailPrefs(appCtx).isVolumeStopEnabled())
                 val cloud = CloudModel(settings)
 
                 when (modeOverride) {
@@ -1187,6 +1318,7 @@ internal object PhoneAgentEngine {
                             continuous = continuous,
                             trace = trace,
                             visionBlocked = visionBlocked,
+                            sessionAllowedPackages = sessionAllowedPackages,
                         )
                     }
 
@@ -1204,11 +1336,13 @@ internal object PhoneAgentEngine {
                     PhoneAgentMode.STEP_BY_STEP -> {
                         if (initialScript.isNotEmpty()) {
                             val scriptRes = executeScriptSteps(
+                                appCtx = appCtx,
                                 svc = svc,
                                 steps = initialScript,
                                 goal = goalForModel,
                                 trace = trace,
                                 scriptLabel = initialScriptName.ifBlank { "预设" },
+                                sessionAllowedPackages = sessionAllowedPackages,
                             )
                             if (scriptRes.userCancelled || scriptRes.sensitiveBlocked) {
                                 finalAgentSay = scriptRes.message
@@ -1221,6 +1355,7 @@ internal object PhoneAgentEngine {
                                 } else {
                                     PhoneAgentBus.appendMessage("step", "⚡ ${scriptRes.message}，自动切换 AI 观察继续…")
                                     finalAgentSay = runStepByStepLoop(
+                                        appCtx = appCtx,
                                         svc = svc,
                                         cloud = cloud,
                                         config = config,
@@ -1230,10 +1365,12 @@ internal object PhoneAgentEngine {
                                         healNote = scriptRes.message,
                                         recordedSteps = recordedSteps,
                                         recentContext = recentDialogContext,
+                                        sessionAllowedPackages = sessionAllowedPackages,
                                     )
                                 }
                             } else {
                                 finalAgentSay = runStepByStepLoop(
+                                    appCtx = appCtx,
                                     svc = svc,
                                     cloud = cloud,
                                     config = config,
@@ -1242,10 +1379,12 @@ internal object PhoneAgentEngine {
                                     maxSteps = MAX_STEP_BY_STEP - 2,
                                     recordedSteps = recordedSteps,
                                     recentContext = recentDialogContext,
+                                    sessionAllowedPackages = sessionAllowedPackages,
                                 )
                             }
                         } else {
                             finalAgentSay = runStepByStepLoop(
+                                appCtx = appCtx,
                                 svc = svc,
                                 cloud = cloud,
                                 config = config,
@@ -1254,6 +1393,7 @@ internal object PhoneAgentEngine {
                                 maxSteps = MAX_STEP_BY_STEP,
                                 recordedSteps = recordedSteps,
                                 recentContext = recentDialogContext,
+                                sessionAllowedPackages = sessionAllowedPackages,
                             )
                         }
                     }
@@ -1261,6 +1401,7 @@ internal object PhoneAgentEngine {
                     PhoneAgentMode.SCRIPT_AUTO -> {
                         if (initialScript.isNotEmpty()) {
                             val res = runPresetOrGeneratedScript(
+                                appCtx = appCtx,
                                 svc = svc,
                                 cloud = cloud,
                                 config = config,
@@ -1274,6 +1415,7 @@ internal object PhoneAgentEngine {
                                 recordedSteps = recordedSteps,
                                 recentContext = recentDialogContext,
                                 visionBlocked = visionBlocked,
+                                sessionAllowedPackages = sessionAllowedPackages,
                             )
                             finalOk = res.first
                             finalAgentSay = res.second
@@ -1354,6 +1496,7 @@ internal object PhoneAgentEngine {
                                     hasPlannedScript = true
                                     PhoneAgentBus.appendMessage("step", "⚡ 已设计脚本「$plannedName」（共 ${planned.steps.size} 步）")
                                     val res = runPresetOrGeneratedScript(
+                                        appCtx = appCtx,
                                         svc = svc,
                                         cloud = cloud,
                                         config = config,
@@ -1367,12 +1510,14 @@ internal object PhoneAgentEngine {
                                         recordedSteps = recordedSteps,
                                         recentContext = recentDialogContext,
                                         visionBlocked = visionBlocked,
+                                        sessionAllowedPackages = sessionAllowedPackages,
                                     )
                                     finalOk = res.first
                                     finalAgentSay = res.second
                                 }
                                 planned.singleAction != null && planned.singleAction.action !in setOf("done", "none") -> {
                                     finalAgentSay = runStepByStepLoop(
+                                        appCtx = appCtx,
                                         svc = svc,
                                         cloud = cloud,
                                         config = config,
@@ -1384,6 +1529,7 @@ internal object PhoneAgentEngine {
                                         recordedSteps = recordedSteps,
                                         recentContext = recentDialogContext,
                                         visionBlocked = visionBlocked,
+                                        sessionAllowedPackages = sessionAllowedPackages,
                                     )
                                 }
                             }
@@ -1454,7 +1600,17 @@ internal object PhoneAgentEngine {
                 }
                 onComplete?.invoke(PhoneAgentRunResult(false, err, trace.toList()))
             } finally {
-                PhoneAgentBus.update { it.copy(running = false, statusText = "就绪", stepProgress = "", pendingConfirm = null) }
+                ScreenPerceptionBridge.currentService()?.setEmergencyKeyFilterActive(false)
+                PhoneAgentBus.update {
+                    it.copy(
+                        running = false,
+                        statusText = "就绪",
+                        stepProgress = "",
+                        pendingConfirm = null,
+                        pendingTakeover = null,
+                        pendingAppFence = null,
+                    )
+                }
             }
         }
     }
@@ -1596,6 +1752,7 @@ internal object PhoneAgentEngine {
     )
 
     private suspend fun runPresetOrGeneratedScript(
+        appCtx: Context? = null,
         svc: PaAccessibilityService,
         cloud: CloudModel,
         config: ModelConfig,
@@ -1609,8 +1766,17 @@ internal object PhoneAgentEngine {
         recordedSteps: MutableList<PhoneScriptStep>? = null,
         recentContext: String = "",
         visionBlocked: BooleanArray? = null,
+        sessionAllowedPackages: MutableSet<String> = mutableSetOf(),
     ): Pair<Boolean, String> {
-        val outcome = executeScriptSteps(svc, steps, goal, trace, scriptName.ifBlank { "脚本" })
+        val outcome = executeScriptSteps(
+            appCtx = appCtx,
+            svc = svc,
+            steps = steps,
+            goal = goal,
+            trace = trace,
+            scriptLabel = scriptName.ifBlank { "脚本" },
+            sessionAllowedPackages = sessionAllowedPackages,
+        )
         if (outcome.userCancelled || outcome.sensitiveBlocked) {
             return false to outcome.message
         }
@@ -1631,6 +1797,7 @@ internal object PhoneAgentEngine {
                 "前置脚本已执行完成，请基于当前画面继续完成剩余动态步骤"
             }
             val say = runStepByStepLoop(
+                appCtx = appCtx,
                 svc = svc,
                 cloud = cloud,
                 config = config,
@@ -1641,6 +1808,7 @@ internal object PhoneAgentEngine {
                 recordedSteps = recordedSteps,
                 recentContext = recentContext,
                 visionBlocked = visionBlocked,
+                sessionAllowedPackages = sessionAllowedPackages,
             )
             return true to say
         }
@@ -1677,12 +1845,15 @@ internal object PhoneAgentEngine {
     }
 
     private suspend fun executeScriptSteps(
+        appCtx: Context? = null,
         svc: PaAccessibilityService,
         steps: List<PhoneScriptStep>,
         goal: String,
         trace: MutableList<String>,
         scriptLabel: String,
+        sessionAllowedPackages: MutableSet<String> = mutableSetOf(),
     ): ScriptRunOutcome {
+        val ctx = appCtx ?: svc.applicationContext
         val reads = mutableListOf<String>()
         var executedCount = 0
         var prevFp: String? = null
@@ -1694,18 +1865,63 @@ internal object PhoneAgentEngine {
                 val progress = if (prefix.isEmpty()) "$scriptLabel ${idx + 1}/$total" else "$scriptLabel $prefix${idx + 1}/$total"
                 PhoneAgentBus.update { it.copy(statusText = "执行脚本 ($progress)…", stepProgress = progress) }
                 val canon = PhoneAgentSafety.canonicalAction(step.action)
-                val dumpBefore = svc.captureStructuredScreenReliably()
+                var dumpBefore = svc.captureStructuredScreenReliably()
+                repeat(2) {
+                    if (tryDismissHarmlessPopup(ctx, svc, dumpBefore, trace)) {
+                        dumpBefore = svc.captureStructuredScreenReliably()
+                    }
+                }
                 if (prevFp == null) prevFp = dumpBefore.fingerprint()
 
-                // Privacy & CAPTCHA hard guard
+                if (canon == "open_app") {
+                    PhoneAppSafetyFence.resolveLaunchTarget(ctx, step.text)?.let { (pkg, lbl) ->
+                        if (!ensureAppFenceAllows(ctx, pkg, lbl, sessionAllowedPackages, trace)) {
+                            return ScriptRunOutcome(
+                                success = false,
+                                userCancelled = true,
+                                message = "安全围栏已拦截打开「$lbl」",
+                                collectedReads = reads,
+                                executedMutatingOrDone = executedCount,
+                            )
+                        }
+                    }
+                } else if (PhoneAgentSafety.isMutatingAction(canon) && dumpBefore.packageName.isNotBlank()) {
+                    if (!ensureAppFenceAllows(ctx, dumpBefore.packageName, dumpBefore.appName, sessionAllowedPackages, trace)) {
+                        return ScriptRunOutcome(
+                            success = false,
+                            userCancelled = true,
+                            message = "安全围栏已拦截对「${dumpBefore.appName}」的操作",
+                            collectedReads = reads,
+                            executedMutatingOrDone = executedCount,
+                        )
+                    }
+                }
+
+                // Privacy & CAPTCHA takeover + breakpoint resume
                 val sensitiveHay = listOf(step.text, step.targetText, step.note).joinToString(" ")
                 val currentScreenHasSensitive = dumpBefore.nodes.any {
                     it.editable && PhoneAgentSafety.isSensitiveBlocked(it.displayLabel())
                 }
                 if (PhoneAgentSafety.isSensitiveBlocked(sensitiveHay) || (canon == "input_text" && currentScreenHasSensitive)) {
-                    val stopMsg = "检测到密码/验证码/人机核验场景，已自动暂停，请您本人操作完成后再继续。"
-                    PhoneAgentBus.appendMessage("agent", stopMsg)
-                    return ScriptRunOutcome(success = false, sensitiveBlocked = true, message = stopMsg, collectedReads = reads, executedMutatingOrDone = executedCount)
+                    val resumed = pauseForManualTakeover(
+                        reason = "密码/验证码/安全核验",
+                        detail = "检测到敏感验证界面，请您本人完成后点击「▶ 继续」",
+                        trace = trace,
+                    )
+                    if (!resumed) {
+                        return ScriptRunOutcome(
+                            success = false,
+                            userCancelled = true,
+                            message = "用户已终止当前任务。",
+                            collectedReads = reads,
+                            executedMutatingOrDone = executedCount,
+                        )
+                    }
+                    if (canon == "input_text") {
+                        continue
+                    }
+                    dumpBefore = svc.captureStructuredScreenReliably()
+                    prevFp = dumpBefore.fingerprint()
                 }
 
                 when (canon) {
@@ -1841,6 +2057,7 @@ internal object PhoneAgentEngine {
     }
 
     private suspend fun runStepByStepLoop(
+        appCtx: Context? = null,
         svc: PaAccessibilityService,
         cloud: CloudModel,
         config: ModelConfig,
@@ -1853,7 +2070,9 @@ internal object PhoneAgentEngine {
         recordedSteps: MutableList<PhoneScriptStep>? = null,
         recentContext: String = "",
         visionBlocked: BooleanArray? = null,
+        sessionAllowedPackages: MutableSet<String> = mutableSetOf(),
     ): String {
+        val ctx = appCtx ?: svc.applicationContext
         var lastSay = ""
         var prevFingerprint: String? = null
         var unchangedStreak = if (healNote.isNotBlank()) 1 else 0
@@ -1865,7 +2084,14 @@ internal object PhoneAgentEngine {
 
         for (step in 1..maxSteps) {
             PhoneAgentBus.update { it.copy(statusText = "观察屏幕 ($step/$maxSteps)…", stepProgress = "稳妥 $step/$maxSteps") }
-            val dump = if (step == 1 && initialDump != null) initialDump else svc.captureStructuredScreenReliably()
+            var dump = if (step == 1 && initialDump != null) initialDump else svc.captureStructuredScreenReliably()
+            if (!(step == 1 && initialDump != null)) {
+                repeat(2) {
+                    if (tryDismissHarmlessPopup(ctx, svc, dump, trace)) {
+                        dump = svc.captureStructuredScreenReliably()
+                    }
+                }
+            }
             val curFp = dump.fingerprint()
             if (prevFingerprint != null && curFp == prevFingerprint) {
                 unchangedStreak++
@@ -1968,9 +2194,25 @@ internal object PhoneAgentEngine {
             if (PhoneAgentSafety.isSensitiveBlocked(plan.text) ||
                 (canon == "input_text" && dump.nodes.any { it.editable && PhoneAgentSafety.isSensitiveBlocked(it.displayLabel()) })
             ) {
-                val stopMsg = "检测到密码或验证码输入框，已停止代操作，请您本人填写后继续。"
-                PhoneAgentBus.appendMessage("agent", stopMsg)
-                return stopMsg
+                val resumed = pauseForManualTakeover(
+                    reason = "需要人工填写密码/验证码",
+                    detail = "检测到密码或验证码输入框，请完成后点击「▶ 继续」",
+                    trace = trace,
+                )
+                if (!resumed) return "已按您的选择结束任务。"
+                delay(300L)
+                continue
+            }
+
+            if (canon == "open_app") {
+                val target = PhoneAppSafetyFence.resolveLaunchTarget(ctx, plan.text)
+                if (target != null && !ensureAppFenceAllows(ctx, target.first, target.second, sessionAllowedPackages, trace)) {
+                    return "安全围栏已终止当前任务。"
+                }
+            } else if (PhoneAgentSafety.isMutatingAction(canon) && dump.packageName.isNotBlank()) {
+                if (!ensureAppFenceAllows(ctx, dump.packageName, dump.appName, sessionAllowedPackages, trace)) {
+                    return "安全围栏已终止当前任务。"
+                }
             }
 
             val resolvedTargetLabel = targetNode?.text?.trim().orEmpty()
@@ -2267,6 +2509,8 @@ internal class PhoneAgentOverlayWindow(private val service: PaAccessibilityServi
     private var recordingPillView: LinearLayout? = null
     private var recordingStatusTv: TextView? = null
     private var recordingPauseBtn: TextView? = null
+    private var takeoverPillView: LinearLayout? = null
+    private var takeoverReasonTv: TextView? = null
     private var statusBadge: TextView? = null
     private var modeButtons: Map<PhoneAgentMode, TextView> = emptyMap()
     private var savePresetBtn: TextView? = null
@@ -2279,6 +2523,8 @@ internal class PhoneAgentOverlayWindow(private val service: PaAccessibilityServi
     private var messagesScroll: ScrollView? = null
     private var confirmBar: LinearLayout? = null
     private var confirmText: TextView? = null
+    private var appFenceBar: LinearLayout? = null
+    private var appFenceText: TextView? = null
     private var countdownBar: LinearLayout? = null
     private var countdownText: TextView? = null
     private var countdownCancelBtn: TextView? = null
@@ -2289,6 +2535,7 @@ internal class PhoneAgentOverlayWindow(private val service: PaAccessibilityServi
     private val varInputMap = LinkedHashMap<String, EditText>()
     private var renderedVarPromptKey: String = ""
     private var lastRecordingActive: Boolean = false
+    private var lastTakeoverActive: Boolean = false
     private var inputField: EditText? = null
     private var sendBtn: TextView? = null
     private var stopOrClearBtn: TextView? = null
@@ -2323,11 +2570,14 @@ internal class PhoneAgentOverlayWindow(private val service: PaAccessibilityServi
         val orb = buildOrbView()
         val panel = buildPanelView()
         val recPill = buildRecordingPillView()
+        val tkPill = buildTakeoverPillView()
         panel.visibility = View.GONE
         recPill.visibility = View.GONE
+        tkPill.visibility = View.GONE
         root.addView(orb)
         root.addView(panel)
         root.addView(recPill)
+        root.addView(tkPill)
 
         val dm = service.resources.displayMetrics
         savedOrbX = (dm.widthPixels - dp(68)).coerceAtLeast(dp(12))
@@ -2353,7 +2603,9 @@ internal class PhoneAgentOverlayWindow(private val service: PaAccessibilityServi
         orbView = orb
         panelView = panel
         recordingPillView = recPill
+        takeoverPillView = tkPill
         lastRecordingActive = false
+        lastTakeoverActive = false
         expanded = false
         PhoneAgentBus.update { it.copy(overlayVisible = true, expanded = false) }
         startStateCollection()
@@ -2372,11 +2624,15 @@ internal class PhoneAgentOverlayWindow(private val service: PaAccessibilityServi
         recordingPillView = null
         recordingStatusTv = null
         recordingPauseBtn = null
+        takeoverPillView = null
+        takeoverReasonTv = null
         modeButtons = emptyMap()
         quizSubModeBtn = null
         quizKbScopeBtn = null
         savePresetBtn = null
         editDraftBtn = null
+        appFenceBar = null
+        appFenceText = null
         countdownBar = null
         countdownText = null
         countdownCancelBtn = null
@@ -2387,6 +2643,7 @@ internal class PhoneAgentOverlayWindow(private val service: PaAccessibilityServi
         varInputMap.clear()
         renderedVarPromptKey = ""
         lastRecordingActive = false
+        lastTakeoverActive = false
         presetContainer = null
         expanded = false
         if (v != null) runCatching { wm.removeView(v) }
@@ -2459,6 +2716,36 @@ internal class PhoneAgentOverlayWindow(private val service: PaAccessibilityServi
                 "🔴 录 ${rec.steps.size} 步"
             }
             recordingPauseBtn?.text = if (rec.paused) "▶" else "⏸"
+            return
+        }
+
+        val takeoverActive = st.pendingTakeover != null
+        if (takeoverActive != lastTakeoverActive) {
+            lastTakeoverActive = takeoverActive
+            val root = rootView
+            val lp = layoutParams
+            if (root != null && lp != null) {
+                if (takeoverActive) {
+                    hideKeyboard()
+                    orbView?.visibility = View.GONE
+                    panelView?.visibility = View.GONE
+                    recordingPillView?.visibility = View.GONE
+                    takeoverPillView?.visibility = View.VISIBLE
+                    lp.width = WindowManager.LayoutParams.WRAP_CONTENT
+                    lp.height = WindowManager.LayoutParams.WRAP_CONTENT
+                    lp.gravity = Gravity.TOP or Gravity.START
+                    lp.x = dp(12)
+                    lp.y = dp(48)
+                    lp.flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                    runCatching { wm.updateViewLayout(root, lp) }
+                } else {
+                    takeoverPillView?.visibility = View.GONE
+                    setExpanded(expanded)
+                }
+            }
+        }
+        if (takeoverActive) {
+            takeoverReasonTv?.text = "🔐 ${st.pendingTakeover?.reason ?: "待您处理"}"
             return
         }
 
@@ -2539,6 +2826,17 @@ internal class PhoneAgentOverlayWindow(private val service: PaAccessibilityServi
                 confirmText?.text = pending.summary
             } else {
                 bar.visibility = View.GONE
+            }
+        }
+
+        val afBar = appFenceBar
+        if (afBar != null) {
+            val af = st.pendingAppFence
+            if (af != null) {
+                afBar.visibility = View.VISIBLE
+                appFenceText?.text = "🛡️ 安全围栏拦截「${af.appLabel}」：${af.reason}（仅本次任务可临时放行）"
+            } else {
+                afBar.visibility = View.GONE
             }
         }
 
@@ -2708,6 +3006,7 @@ internal class PhoneAgentOverlayWindow(private val service: PaAccessibilityServi
         if (next) {
             orbView?.visibility = View.GONE
             recordingPillView?.visibility = View.GONE
+            takeoverPillView?.visibility = View.GONE
             panelView?.visibility = View.VISIBLE
             lp.width = (dm.widthPixels * 0.90f).toInt()
             lp.height = WindowManager.LayoutParams.WRAP_CONTENT
@@ -2720,6 +3019,7 @@ internal class PhoneAgentOverlayWindow(private val service: PaAccessibilityServi
             hideKeyboard()
             panelView?.visibility = View.GONE
             recordingPillView?.visibility = View.GONE
+            takeoverPillView?.visibility = View.GONE
             orbView?.visibility = View.VISIBLE
             lp.width = WindowManager.LayoutParams.WRAP_CONTENT
             lp.height = WindowManager.LayoutParams.WRAP_CONTENT
@@ -2873,6 +3173,75 @@ internal class PhoneAgentOverlayWindow(private val service: PaAccessibilityServi
             }
         }
         pill.addView(stopRecBtn)
+        return pill
+    }
+
+    private fun buildTakeoverPillView(): LinearLayout {
+        val touchSlop = ViewConfiguration.get(service).scaledTouchSlop
+        var downRawX = 0f
+        var downRawY = 0f
+        var startX = 0
+        var startY = 0
+        var moved = false
+
+        val pill = LinearLayout(service).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            elevation = dp(10).toFloat()
+            setPadding(dp(10), dp(6), dp(8), dp(6))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(20).toFloat()
+                setColor(Color.parseColor("#1D2939"))
+                setStroke(dp(1), Color.parseColor("#F79009"))
+            }
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+            )
+            setOnTouchListener { _, event ->
+                layoutParams ?: return@setOnTouchListener false
+                when (event.action) {
+                    MotionEvent.ACTION_DOWN -> {
+                        downRawX = event.rawX
+                        downRawY = event.rawY
+                        startX = this@PhoneAgentOverlayWindow.layoutParams?.x ?: 0
+                        startY = this@PhoneAgentOverlayWindow.layoutParams?.y ?: 0
+                        moved = false
+                        true
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        val dx = (event.rawX - downRawX).toInt()
+                        val dy = (event.rawY - downRawY).toInt()
+                        if (abs(dx) > touchSlop || abs(dy) > touchSlop) moved = true
+                        if (moved) {
+                            val wlp = this@PhoneAgentOverlayWindow.layoutParams ?: return@setOnTouchListener true
+                            wlp.x = startX + dx
+                            wlp.y = (startY + dy).coerceAtLeast(dp(24))
+                            rootView?.let { rv -> runCatching { wm.updateViewLayout(rv, wlp) } }
+                        }
+                        true
+                    }
+                    else -> moved
+                }
+            }
+        }
+
+        val reasonTv = TextView(service).apply {
+            text = "🔐 待您处理"
+            setTextColor(Color.WHITE)
+            textSize = 12f
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(0, 0, dp(6), 0)
+        }
+        takeoverReasonTv = reasonTv
+        pill.addView(reasonTv)
+
+        pill.addView(makeMiniButton("▶ 继续", "#FFFFFF", "#12B76A", leftMargin = false) {
+            PhoneAgentBus.resolveTakeover(true)
+        })
+        pill.addView(makeMiniButton("⏹ 结束", "#FFFFFF", "#F04438") {
+            PhoneAgentBus.resolveTakeover(false)
+        })
         return pill
     }
 
@@ -3098,6 +3467,42 @@ internal class PhoneAgentOverlayWindow(private val service: PaAccessibilityServi
         cBar.addView(cBtns)
         confirmBar = cBar
         panel.addView(cBar)
+
+        // App Safety Fence bar (hidden by default)
+        val afBar = LinearLayout(service).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(12).toFloat()
+                setColor(Color.parseColor("#FEF3F2"))
+                setStroke(dp(1), Color.parseColor("#FDA29B"))
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { setMargins(0, 0, 0, dp(6)) }
+        }
+        val afText = TextView(service).apply {
+            setTextColor(Color.parseColor("#B42318"))
+            textSize = 12f
+        }
+        appFenceText = afText
+        val afBtns = LinearLayout(service).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+            setPadding(0, dp(4), 0, 0)
+        }
+        afBtns.addView(makeMiniButton("🛑 终止任务", "#FFFFFF", "#D92D20") {
+            PhoneAgentBus.resolveAppFenceOverride(false)
+        })
+        afBtns.addView(makeMiniButton("🔓 本次临时放行", "#B42318", "#FEE4E2") {
+            PhoneAgentBus.resolveAppFenceOverride(true)
+        })
+        afBar.addView(afText)
+        afBar.addView(afBtns)
+        appFenceBar = afBar
+        panel.addView(afBar)
 
         // Countdown / Unlock deferred prompt bar (hidden by default)
         val cdBar = LinearLayout(service).apply {
