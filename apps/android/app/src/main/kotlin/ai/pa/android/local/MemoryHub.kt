@@ -13,6 +13,7 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -33,12 +34,20 @@ internal fun MemoryManagementView(
     onBack: () -> Unit,
     onOpenFile: (String) -> Unit,
 ) {
+    val context = LocalContext.current
+    val hygienePrefs = remember(context) { MemoryHygienePrefs(context) }
     val activeMemories = remember(m.data) { m.data.rows("active_memories") }
     val allProposals = remember(m.data) { m.data.rows("proposals").reversed() }
     val pendingProposals = remember(allProposals) { allProposals.filter { it.str("status") == "pending" } }
     val changeLogs = remember(allProposals) { allProposals.filter { it.str("status") != "pending" } }
 
-    var sectionTab by rememberSaveable { mutableIntStateOf(0) } // 0=当前生效 1=待确认 2=变更记录
+    var thresholdDays by remember { mutableIntStateOf(hygienePrefs.getThresholdDays()) }
+    var ignoredIds by remember { mutableStateOf(hygienePrefs.ignoredIds()) }
+    val hygieneReport = remember(activeMemories, thresholdDays, ignoredIds) {
+        MemoryHygieneEngine.audit(activeMemories, thresholdDays = thresholdDays, ignoredIds = ignoredIds)
+    }
+
+    var sectionTab by rememberSaveable { mutableIntStateOf(0) } // 0=当前生效 1=待确认 2=变更记录 3=记忆体检
     var categoryFilter by rememberSaveable { mutableStateOf("") } // ""=全部 or fact/preference/goal/temporary
     var showDeletionScope by rememberSaveable { mutableStateOf(false) }
 
@@ -46,6 +55,7 @@ internal fun MemoryManagementView(
     var editDraft by remember { mutableStateOf("") }
     var deactivatingActive by remember { mutableStateOf<JsonObject?>(null) }
     var undoingRecord by remember { mutableStateOf<JsonObject?>(null) }
+    var confirmBatchArchive by remember { mutableStateOf<List<MemoryHygieneItem>?>(null) }
 
     val filteredActive = remember(activeMemories, categoryFilter) {
         if (categoryFilter.isEmpty()) activeMemories
@@ -175,6 +185,45 @@ internal fun MemoryManagementView(
         )
     }
 
+    confirmBatchArchive?.let { targets ->
+        AlertDialog(
+            onDismissRequest = { confirmBatchArchive = null },
+            title = { Text("批量移入历史区（${targets.size} 条）？") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "以下 ${targets.size} 条超期临时或高度重复记忆将移入各自文档的「已更新 / 历史记录」，不再参与模型回答：",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TodayPalette.Ink,
+                    )
+                    targets.take(5).forEach { t ->
+                        Text("• ${t.cleanText}", style = MaterialTheme.typography.labelSmall, color = TodayPalette.InkSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    if (targets.size > 5) {
+                        Text("…等共 ${targets.size} 条", style = MaterialTheme.typography.labelSmall, color = TodayPalette.Muted)
+                    }
+                    Text(
+                        "冲突条目不参与批量归档，仍需逐条确认。",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = TodayPalette.Muted,
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        m.expireMemoryLinesBatch(targets.map { it.path to it.text })
+                        confirmBatchArchive = null
+                    },
+                    enabled = !m.busy,
+                ) { Text("确认批量归档") }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmBatchArchive = null }) { Text("取消") }
+            },
+        )
+    }
+
     Column(Modifier.fillMaxSize()) {
         Row(
             modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
@@ -189,11 +238,12 @@ internal fun MemoryManagementView(
             )
         }
 
-        // Primary 3-tab selector: 当前生效 / 待确认 / 变更记录
+        // Primary 4-tab selector: 当前生效 / 待确认 / 变更记录 / 记忆体检
         val tabs = listOf(
             "当前生效 (${activeMemories.size})",
             "待确认 (${pendingProposals.size})",
             "变更记录 (${changeLogs.size})",
+            "记忆体检 (${hygieneReport.totalCount})",
         )
         Row(
             modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 2.dp),
@@ -338,7 +388,7 @@ internal fun MemoryManagementView(
                     }
                 }
 
-                else -> {
+                2 -> {
                     if (changeLogs.isEmpty()) {
                         item(key = "empty_logs") {
                             EmptyMemoryCard("还没有记忆变更记录。")
@@ -350,6 +400,116 @@ internal fun MemoryManagementView(
                                 busy = m.busy,
                                 onRequestUndo = { undoingRecord = item },
                                 onOpenFile = { onOpenFile(item.str("path")) },
+                            )
+                        }
+                    }
+                }
+
+                else -> {
+                    item(key = "hygiene_controls") {
+                        Surface(
+                            color = TodayPalette.CardPure,
+                            shape = RoundedCornerShape(14.dp),
+                            border = BorderStroke(1.dp, TodayPalette.BorderSubtle),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                    Text("临时记忆超期阈值", style = MaterialTheme.typography.labelLarge, color = TodayPalette.Ink, fontWeight = FontWeight.Medium)
+                                    if (ignoredIds.isNotEmpty()) {
+                                        TextButton(
+                                            onClick = {
+                                                hygienePrefs.clearIgnored()
+                                                ignoredIds = emptySet()
+                                            },
+                                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                        ) { Text("恢复已忽略 (${ignoredIds.size})", style = MaterialTheme.typography.labelMedium) }
+                                    }
+                                }
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    listOf(7, 14, 30).forEach { days ->
+                                        FilterChip(
+                                            selected = thresholdDays == days,
+                                            onClick = {
+                                                thresholdDays = days
+                                                hygienePrefs.setThresholdDays(days)
+                                            },
+                                            label = { Text("${days} 天") },
+                                        )
+                                    }
+                                }
+                                Text(
+                                    "0 Token 本地扫描：超期临时记忆 ${hygieneReport.expiredTemporary.size} · 相似重复 ${hygieneReport.duplicates.size} · 潜在冲突 ${hygieneReport.conflicts.size}。",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = TodayPalette.Muted,
+                                )
+                            }
+                        }
+                    }
+
+                    val batchTargets = (hygieneReport.expiredTemporary + hygieneReport.duplicates)
+                        .distinctBy { it.path to it.text }
+                    if (batchTargets.isNotEmpty()) {
+                        item(key = "hygiene_batch") {
+                            Surface(
+                                color = TodayPalette.Warning.container,
+                                shape = RoundedCornerShape(14.dp),
+                                border = BorderStroke(1.dp, TodayPalette.Warning.border),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Row(
+                                    Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Text(
+                                        "共 ${batchTargets.size} 条超期或重复记忆可一键归档",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = TodayPalette.Warning.text,
+                                        fontWeight = FontWeight.Medium,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    TextButton(
+                                        onClick = { confirmBatchArchive = batchTargets },
+                                        enabled = !m.busy,
+                                    ) {
+                                        Text("一键归档", color = TodayPalette.Warning.text, fontWeight = FontWeight.SemiBold)
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (hygieneReport.totalCount == 0) {
+                        item(key = "empty_hygiene") {
+                            EmptyMemoryCard("当前记忆库状态很整洁，暂未发现超过 ${thresholdDays} 天的临时上下文、高度相似重复或立场冲突记忆。")
+                        }
+                    } else {
+                        items(hygieneReport.allItems, key = { it.id }) { hItem ->
+                            val activeMatch = remember(activeMemories, hItem) {
+                                activeMemories.firstOrNull { it.str("path") == hItem.path && it.str("text") == hItem.text }
+                            }
+                            MemoryHygieneCard(
+                                item = hItem,
+                                busy = m.busy,
+                                onDeactivate = {
+                                    deactivatingActive = activeMatch ?: kotlinx.serialization.json.buildJsonObject {
+                                        put("path", kotlinx.serialization.json.JsonPrimitive(hItem.path))
+                                        put("text", kotlinx.serialization.json.JsonPrimitive(hItem.text))
+                                    }
+                                },
+                                onEdit = {
+                                    editingActive = activeMatch ?: kotlinx.serialization.json.buildJsonObject {
+                                        put("path", kotlinx.serialization.json.JsonPrimitive(hItem.path))
+                                        put("text", kotlinx.serialization.json.JsonPrimitive(hItem.text))
+                                    }
+                                    editDraft = hItem.cleanText
+                                },
+                                onOpenFile = { onOpenFile(hItem.path) },
+                                onIgnore = {
+                                    hygienePrefs.ignore(hItem.id)
+                                    ignoredIds = hygienePrefs.ignoredIds()
+                                },
                             )
                         }
                     }
@@ -592,6 +752,72 @@ private fun ChangeLogCard(
                 if (canUndo) {
                     TextButton(onClick = onRequestUndo, enabled = !busy) { Text("撤销本次改动") }
                 }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun MemoryHygieneCard(
+    item: MemoryHygieneItem,
+    busy: Boolean,
+    onDeactivate: () -> Unit,
+    onEdit: () -> Unit,
+    onOpenFile: () -> Unit,
+    onIgnore: () -> Unit,
+) {
+    val badgeTone = when (item.kind) {
+        MemoryHygieneKind.EXPIRED_TEMPORARY -> TodayPalette.Warning
+        MemoryHygieneKind.SIMILAR_DUPLICATE -> TodayPalette.Running
+        MemoryHygieneKind.POTENTIAL_CONFLICT -> TodayPalette.Danger
+    }
+    val metaLine = listOfNotNull(
+        LibraryPresentation.formatFriendlyPath(item.path),
+        item.ageDays?.let { if (it == 0L) "今天" else "${it} 天前" },
+    ).joinToString(" · ")
+
+    Surface(
+        color = TodayPalette.CardPure,
+        shape = RoundedCornerShape(14.dp),
+        border = BorderStroke(1.dp, badgeTone.border),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                StatusBadge(item.kind.label, badgeTone)
+                Text(metaLine, style = MaterialTheme.typography.labelSmall, color = TodayPalette.Muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            Text(
+                item.cleanText,
+                style = MaterialTheme.typography.bodyMedium,
+                color = TodayPalette.Ink,
+                maxLines = 4,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(item.reason, style = MaterialTheme.typography.labelSmall, color = badgeTone.text)
+            if (item.counterpartCleanText.isNotBlank()) {
+                val counterpartPrefix = if (item.kind == MemoryHygieneKind.SIMILAR_DUPLICATE) "保留对照" else "冲突对照"
+                val counterpartLoc = LibraryPresentation.formatFriendlyPath(item.counterpartPath)
+                Surface(
+                    color = TodayPalette.CardSoft,
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, TodayPalette.BorderSoft),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        "$counterpartPrefix（$counterpartLoc）：${item.counterpartCleanText}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = TodayPalette.InkSecondary,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                    )
+                }
+            }
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                TextButton(onClick = onDeactivate, enabled = !busy) { Text("移入历史区") }
+                TextButton(onClick = onEdit, enabled = !busy) { Text("去编辑") }
+                TextButton(onClick = onOpenFile, enabled = !busy) { Text("查看原文") }
+                TextButton(onClick = onIgnore, enabled = !busy) { Text("忽略") }
             }
         }
     }

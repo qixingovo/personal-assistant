@@ -115,6 +115,7 @@ fun DiaryPage(store: LocalStore, onError: (String) -> Unit) {
     var refresh by remember(store) { mutableIntStateOf(0) }
     var selectedPath by rememberSaveable { mutableStateOf<String?>(null) }
     var draftId by rememberSaveable { mutableStateOf<String?>(null) }
+    var showPeriodicReview by rememberSaveable { mutableStateOf(false) }
     val reportError by rememberUpdatedState(onError)
 
     LaunchedEffect(store, refresh) {
@@ -152,6 +153,41 @@ fun DiaryPage(store: LocalStore, onError: (String) -> Unit) {
         }
         LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            item {
+                Surface(
+                    onClick = { showPeriodicReview = true },
+                    color = TodayPalette.CardPure,
+                    shape = RoundedCornerShape(16.dp),
+                    border = BorderStroke(1.dp, TodayPalette.BorderSubtle),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                            Text(
+                                "📊 周期复盘与洞察",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = TodayPalette.Ink,
+                            )
+                            Text(
+                                "0 Token 汇总本周 / 近 7 天 / 本月待办、习惯、日记与作息，按需 AI 复盘并存为日记",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = TodayPalette.Muted,
+                            )
+                        }
+                        Text(
+                            "查看 ›",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = TodayPalette.Primary,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                }
+            }
             item {
                 Surface(
                     color = TodayPalette.CardSoft,
@@ -227,6 +263,14 @@ fun DiaryPage(store: LocalStore, onError: (String) -> Unit) {
     if (dialogKey != null) key(dialogKey) {
         DiaryDocumentDialog(store = store, initialPath = selectedPath, newId = draftId,
             onDismiss = { selectedPath = null; draftId = null }, onChanged = { refresh++ }, onError = reportError)
+    }
+    if (showPeriodicReview) {
+        PeriodicReviewDialog(
+            store = store,
+            onSavedDiary = { refresh++ },
+            onDismiss = { showPeriodicReview = false },
+            onError = reportError,
+        )
     }
 }
 

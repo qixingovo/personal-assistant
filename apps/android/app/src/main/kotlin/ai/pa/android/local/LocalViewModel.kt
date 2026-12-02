@@ -2434,6 +2434,17 @@ internal class LocalViewModel @JvmOverloads constructor(app: Application, val ru
         store.expireMemoryLine(path, oldText)
         store.appendChat("state", "记忆已停用；旧记录已移入「已更新 / 历史记录」，不再作为当前事实。")
     }
+    fun expireMemoryLinesBatch(items: List<Pair<String, String>>) = action {
+        var count = 0
+        for ((p, oldText) in items.distinct()) {
+            if (runCatching { store.expireMemoryLine(p, oldText) }.isSuccess) {
+                count++
+            }
+        }
+        if (count > 0) {
+            store.appendChat("state", "已将 $count 条超期/重复记忆移入「已更新 / 历史记录」，不再作为当前事实。")
+        }
+    }
     fun setReminder(id: String, text: String) = action {
         require(text.isNotBlank()) { "请填写提醒时间" }
         store.updateTodoReminder(id, text.trim())
