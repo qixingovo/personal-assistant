@@ -1,0 +1,63 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="320dp"
+    android:height="160dp"
+    android:viewportWidth="320"
+    android:viewportHeight="160">
+    <!-- Card background -->
+    <path
+        android:fillColor="#FAFCFF"
+        android:pathData="M16,2 L304,2 A14,14 0 0 1 318,16 L318,144 A14,14 0 0 1 304,158 L16,158 A14,14 0 0 1 2,144 L2,16 A14,14 0 0 1 16,2 Z"
+        android:strokeColor="#DCE6F2"
+        android:strokeWidth="2" />
+    <!-- Header accent bars -->
+    <path
+        android:fillColor="#1F2D3D"
+        android:pathData="M16,16 L138,16 L138,26 L16,26 Z" />
+    <path
+        android:fillColor="#2563EB"
+        android:pathData="M242,14 L304,14 L304,28 L242,28 Z" />
+    <!-- Divider -->
+    <path
+        android:fillColor="#E4ECF4"
+        android:pathData="M16,36 L304,36 L304,37.5 L16,37.5 Z" />
+    <!-- Row 1 (highlighted) -->
+    <path
+        android:fillColor="#E3EFFB"
+        android:pathData="M22,46 L298,46 A6,6 0 0 1 304,52 L304,72 A6,6 0 0 1 298,78 L22,78 A6,6 0 0 1 16,72 L16,52 A6,6 0 0 1 22,46 Z" />
+    <path
+        android:fillColor="#3B82F6"
+        android:pathData="M20,51 L24,51 L24,73 L20,73 Z" />
+    <path
+        android:fillColor="#1F2D3D"
+        android:pathData="M34,56 L176,56 L176,66 L34,66 Z" />
+    <path
+        android:fillColor="#2563EB"
+        android:pathData="M244,57 L294,57 L294,65 L244,65 Z" />
+    <!-- Row 2 -->
+    <path
+        android:fillColor="#F3F7FC"
+        android:pathData="M22,84 L298,84 A6,6 0 0 1 304,90 L304,110 A6,6 0 0 1 298,116 L22,116 A6,6 0 0 1 16,110 L16,90 A6,6 0 0 1 22,84 Z" />
+    <path
+        android:fillColor="#10B981"
+        android:pathData="M20,89 L24,89 L24,111 L20,111 Z" />
+    <path
+        android:fillColor="#334155"
+        android:pathData="M34,94 L162,94 L162,104 L34,104 Z" />
+    <path
+        android:fillColor="#5C6F84"
+        android:pathData="M244,95 L294,95 L294,103 L244,103 Z" />
+    <!-- Row 3 -->
+    <path
+        android:fillColor="#F3F7FC"
+        android:pathData="M22,122 L298,122 A6,6 0 0 1 304,128 L304,144 A6,6 0 0 1 298,150 L22,150 A6,6 0 0 1 16,144 L16,128 A6,6 0 0 1 22,122 Z" />
+    <path
+        android:fillColor="#8B5CF6"
+        android:pathData="M20,126 L24,126 L24,146 L20,146 Z" />
+    <path
+        android:fillColor="#334155"
+        android:pathData="M34,131 L148,131 L148,140 L34,140 Z" />
+    <path
+        android:fillColor="#5C6F84"
+        android:pathData="M244,132 L294,132 L294,139 L244,139 Z" />
+</vector>

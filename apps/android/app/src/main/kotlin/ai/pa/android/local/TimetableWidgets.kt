@@ -1,9 +1,11 @@
 package ai.pa.android.local
 
 import ai.pa.android.R
+import android.app.AlarmManager
 import android.app.PendingIntent
 import android.appwidget.AppWidgetManager
 import android.appwidget.AppWidgetProvider
+import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -13,20 +15,56 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.Typeface
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.text.TextPaint
 import android.text.TextUtils
+import android.view.View
 import android.widget.RemoteViews
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import java.time.LocalDate
 import java.time.LocalDateTime
+import java.time.ZonedDateTime
 import java.time.temporal.ChronoUnit
 import kotlin.math.min
+import kotlin.math.roundToInt
 import kotlin.math.sqrt
+
+internal object TimetableWidgetPinBus {
+    private val _version = MutableStateFlow(0L)
+    val version: StateFlow<Long> = _version.asStateFlow()
+
+    @Volatile
+    var lastPinnedWeekMode: Boolean? = null
+        private set
+
+    fun notifyPinned(weekMode: Boolean) {
+        lastPinnedWeekMode = weekMode
+        _version.value = System.currentTimeMillis()
+    }
+
+    fun notifyInventoryChanged() {
+        _version.value = System.currentTimeMillis()
+    }
+}
+
+class TimetableWidgetPinReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        if (intent.action != TimetableWidgets.ACTION_WIDGET_PINNED) return
+        val weekMode = intent.getBooleanExtra(TimetableWidgets.EXTRA_PIN_WEEK_MODE, false)
+        TimetableWidgetPinBus.notifyPinned(weekMode)
+        TimetableWidgets.refreshAll(context)
+    }
+}
 
 class TimetableTodayWidgetProvider : AppWidgetProvider() {
     override fun onUpdate(context: Context, appWidgetManager: AppWidgetManager, appWidgetIds: IntArray) {
         TimetableWidgets.updateTodayWidgets(context, appWidgetManager, appWidgetIds)
+        TimetableWidgets.scheduleNextAutoRefresh(context)
     }
 
     override fun onAppWidgetOptionsChanged(
@@ -38,9 +76,30 @@ class TimetableTodayWidgetProvider : AppWidgetProvider() {
         TimetableWidgets.updateTodayWidgets(context, appWidgetManager, intArrayOf(appWidgetId))
     }
 
+    override fun onEnabled(context: Context) {
+        super.onEnabled(context)
+        TimetableWidgetPinBus.notifyInventoryChanged()
+        TimetableWidgets.scheduleNextAutoRefresh(context)
+    }
+
+    override fun onDeleted(context: Context, appWidgetIds: IntArray) {
+        super.onDeleted(context, appWidgetIds)
+        TimetableWidgetPinBus.notifyInventoryChanged()
+    }
+
+    override fun onDisabled(context: Context) {
+        super.onDisabled(context)
+        TimetableWidgetPinBus.notifyInventoryChanged()
+        if (TimetableWidgets.placementStatus(context).totalCount == 0) {
+            TimetableWidgets.cancelAutoRefresh(context)
+        }
+    }
+
     override fun onReceive(context: Context, intent: Intent) {
         super.onReceive(context, intent)
-        if (intent.action == TimetableWidgets.ACTION_REFRESH_WIDGET) {
+        if (intent.action == TimetableWidgets.ACTION_REFRESH_WIDGET ||
+            intent.action == TimetableWidgets.ACTION_AUTO_REFRESH_WIDGET
+        ) {
             TimetableWidgets.refreshAll(context)
         }
     }
@@ -49,6 +108,7 @@ class TimetableTodayWidgetProvider : AppWidgetProvider() {
 class TimetableWeekWidgetProvider : AppWidgetProvider() {
     override fun onUpdate(context: Context, appWidgetManager: AppWidgetManager, appWidgetIds: IntArray) {
         TimetableWidgets.updateWeekWidgets(context, appWidgetManager, appWidgetIds)
+        TimetableWidgets.scheduleNextAutoRefresh(context)
     }
 
     override fun onAppWidgetOptionsChanged(
@@ -60,9 +120,30 @@ class TimetableWeekWidgetProvider : AppWidgetProvider() {
         TimetableWidgets.updateWeekWidgets(context, appWidgetManager, intArrayOf(appWidgetId))
     }
 
+    override fun onEnabled(context: Context) {
+        super.onEnabled(context)
+        TimetableWidgetPinBus.notifyInventoryChanged()
+        TimetableWidgets.scheduleNextAutoRefresh(context)
+    }
+
+    override fun onDeleted(context: Context, appWidgetIds: IntArray) {
+        super.onDeleted(context, appWidgetIds)
+        TimetableWidgetPinBus.notifyInventoryChanged()
+    }
+
+    override fun onDisabled(context: Context) {
+        super.onDisabled(context)
+        TimetableWidgetPinBus.notifyInventoryChanged()
+        if (TimetableWidgets.placementStatus(context).totalCount == 0) {
+            TimetableWidgets.cancelAutoRefresh(context)
+        }
+    }
+
     override fun onReceive(context: Context, intent: Intent) {
         super.onReceive(context, intent)
-        if (intent.action == TimetableWidgets.ACTION_REFRESH_WIDGET) {
+        if (intent.action == TimetableWidgets.ACTION_REFRESH_WIDGET ||
+            intent.action == TimetableWidgets.ACTION_AUTO_REFRESH_WIDGET
+        ) {
             TimetableWidgets.refreshAll(context)
         }
     }
@@ -70,7 +151,29 @@ class TimetableWeekWidgetProvider : AppWidgetProvider() {
 
 internal object TimetableWidgets {
     const val ACTION_REFRESH_WIDGET = "ai.pa.android.local.ACTION_REFRESH_TIMETABLE_WIDGET"
-    private const val MAX_BITMAP_PIXELS = 175_000f
+    const val ACTION_AUTO_REFRESH_WIDGET = "ai.pa.android.local.ACTION_AUTO_REFRESH_TIMETABLE_WIDGET"
+    const val ACTION_WIDGET_PINNED = "ai.pa.android.local.ACTION_TIMETABLE_WIDGET_PINNED"
+    const val EXTRA_PIN_WEEK_MODE = "extra_pin_week_mode"
+
+    internal const val MAX_LIVE_BITMAP_PIXELS = 420_000f
+    internal const val MAX_PREVIEW_BITMAP_PIXELS = 170_000f
+    private const val AUTO_REFRESH_REQ_CODE = 46_010
+
+    data class WidgetPlacementStatus(
+        val todayCount: Int,
+        val weekCount: Int,
+        val pinSupported: Boolean,
+    ) {
+        val totalCount: Int get() = todayCount + weekCount
+        fun countFor(weekMode: Boolean): Int = if (weekMode) weekCount else todayCount
+    }
+
+    data class PinRequestResult(
+        val accepted: Boolean,
+        val beforeCount: Int,
+        val message: String,
+        val needsManualGuide: Boolean,
+    )
 
     private data class WidgetPalette(
         val bgColor: Int,
@@ -87,40 +190,59 @@ internal object TimetableWidgets {
 
     private fun paletteFor(theme: String): WidgetPalette = when (theme) {
         "dark" -> WidgetPalette(
-            bgColor = Color.parseColor("#EA161E2B"),
-            borderColor = Color.parseColor("#33445C78"),
-            titleColor = Color.parseColor("#F1F5F9"),
-            subColor = Color.parseColor("#94A3B8"),
-            rowBgColor = Color.parseColor("#1F2A3B"),
-            accentBgColor = Color.parseColor("#243B59"),
-            dividerColor = Color.parseColor("#263549"),
-            highlightColBg = Color.parseColor("#1C2C45"),
+            bgColor = Color.parseColor("#EC161E2B"),
+            borderColor = Color.parseColor("#44526B88"),
+            titleColor = Color.parseColor("#F8FAFC"),
+            subColor = Color.parseColor("#CBD5E1"),
+            rowBgColor = Color.parseColor("#223044"),
+            accentBgColor = Color.parseColor("#253F63"),
+            dividerColor = Color.parseColor("#2C3E57"),
+            highlightColBg = Color.parseColor("#1D304D"),
             todayHeaderColor = Color.parseColor("#60A5FA"),
-            cardCourseAlpha = 220,
+            cardCourseAlpha = 230,
         )
         "glass" -> WidgetPalette(
-            bgColor = Color.parseColor("#A8FFFFFF"),
-            borderColor = Color.parseColor("#88FFFFFF"),
-            titleColor = Color.parseColor("#182230"),
-            subColor = Color.parseColor("#475467"),
-            rowBgColor = Color.parseColor("#8CFFFFFF"),
-            accentBgColor = Color.parseColor("#CBE3EFFB"),
-            dividerColor = Color.parseColor("#448096AE"),
-            highlightColBg = Color.parseColor("#55FFFFFF"),
-            todayHeaderColor = Color.parseColor("#1F6FEB"),
-            cardCourseAlpha = 212,
+            bgColor = Color.parseColor("#C2FFFFFF"),
+            borderColor = Color.parseColor("#99FFFFFF"),
+            titleColor = Color.parseColor("#141E2B"),
+            subColor = Color.parseColor("#3B4758"),
+            rowBgColor = Color.parseColor("#B2FFFFFF"),
+            accentBgColor = Color.parseColor("#D6E7FAFE"),
+            dividerColor = Color.parseColor("#558096AE"),
+            highlightColBg = Color.parseColor("#78FFFFFF"),
+            todayHeaderColor = Color.parseColor("#1D4ED8"),
+            cardCourseAlpha = 222,
         )
         else -> WidgetPalette(
             bgColor = Color.parseColor("#FAFCFF"),
-            borderColor = Color.parseColor("#DCE6F2"),
-            titleColor = Color.parseColor("#1F2D3D"),
-            subColor = Color.parseColor("#5C6F84"),
-            rowBgColor = Color.parseColor("#F3F7FC"),
-            accentBgColor = Color.parseColor("#E3EFFB"),
-            dividerColor = Color.parseColor("#E4ECF4"),
-            highlightColBg = Color.parseColor("#EEF5FD"),
+            borderColor = Color.parseColor("#D5E1F0"),
+            titleColor = Color.parseColor("#1A2636"),
+            subColor = Color.parseColor("#4E6278"),
+            rowBgColor = Color.parseColor("#F2F6FC"),
+            accentBgColor = Color.parseColor("#E1EEFC"),
+            dividerColor = Color.parseColor("#E2EBF5"),
+            highlightColBg = Color.parseColor("#EDF4FD"),
             todayHeaderColor = Color.parseColor("#2563EB"),
-            cardCourseAlpha = 235,
+            cardCourseAlpha = 240,
+        )
+    }
+
+    fun placementStatus(context: Context): WidgetPlacementStatus {
+        val appContext = context.applicationContext ?: context
+        val mgr = runCatching { AppWidgetManager.getInstance(appContext) }.getOrNull()
+            ?: return WidgetPlacementStatus(0, 0, false)
+        val todayIds = runCatching {
+            mgr.getAppWidgetIds(ComponentName(appContext, TimetableTodayWidgetProvider::class.java))
+        }.getOrDefault(IntArray(0))
+        val weekIds = runCatching {
+            mgr.getAppWidgetIds(ComponentName(appContext, TimetableWeekWidgetProvider::class.java))
+        }.getOrDefault(IntArray(0))
+        val pinSupported = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            runCatching { mgr.isRequestPinAppWidgetSupported }.getOrDefault(false)
+        return WidgetPlacementStatus(
+            todayCount = todayIds.size,
+            weekCount = weekIds.size,
+            pinSupported = pinSupported,
         )
     }
 
@@ -139,55 +261,209 @@ internal object TimetableWidgets {
         if (weekIds.isNotEmpty()) {
             updateWeekWidgets(appContext, mgr, weekIds)
         }
+        scheduleNextAutoRefresh(appContext)
     }
 
-    fun requestPinWidget(context: Context, weekMode: Boolean): Pair<Boolean, String> {
+    fun requestPinWidget(context: Context, weekMode: Boolean): PinRequestResult {
         val appContext = context.applicationContext ?: context
+        val label = if (weekMode) "本周课表" else "今日课表"
+        val status = placementStatus(appContext)
+        val beforeCount = status.countFor(weekMode)
+
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
-            return false to "当前系统版本不支持应用内一键固定，请在手机桌面双指捏合添加「${if (weekMode) "本周课表" else "今日课表"}」小组件。"
+            return PinRequestResult(
+                accepted = false,
+                beforeCount = beforeCount,
+                message = "当前系统版本不支持应用内一键固定，请在手机桌面长按空白处添加「$label」小组件。",
+                needsManualGuide = true,
+            )
         }
         val mgr = runCatching { AppWidgetManager.getInstance(appContext) }.getOrNull()
-            ?: return false to "无法访问系统桌面小组件服务。"
+            ?: return PinRequestResult(
+                accepted = false,
+                beforeCount = beforeCount,
+                message = "无法访问系统桌面小组件服务，请从桌面长按手动添加「$label」。",
+                needsManualGuide = true,
+            )
         if (!mgr.isRequestPinAppWidgetSupported) {
-            return false to "当前桌面启动器不支持应用内一键添加，请长按桌面空白处选择「小组件 → 个人助理 → ${if (weekMode) "本周课表" else "今日课表"}」。"
+            return PinRequestResult(
+                accepted = false,
+                beforeCount = beforeCount,
+                message = "当前桌面启动器不支持应用内一键添加，请按引导在桌面手动添加「$label」。",
+                needsManualGuide = true,
+            )
         }
+
         val provider = ComponentName(
             appContext,
             if (weekMode) TimetableWeekWidgetProvider::class.java else TimetableTodayWidgetProvider::class.java,
         )
-        val ok = runCatching { mgr.requestPinAppWidget(provider, null, null) }.getOrDefault(false)
-        return if (ok) {
-            true to "已向桌面发起添加「${if (weekMode) "本周课表" else "今日课表"}」请求，请在系统弹窗确认放置。"
+        val config = TimetableStore(appContext).load()
+        val previewRv = buildPreviewRemoteViews(appContext, config, weekMode)
+        val extras = Bundle().apply {
+            putParcelable(AppWidgetManager.EXTRA_APPWIDGET_PREVIEW, previewRv)
+        }
+        val callbackIntent = Intent(appContext, TimetableWidgetPinReceiver::class.java).apply {
+            action = ACTION_WIDGET_PINNED
+            putExtra(EXTRA_PIN_WEEK_MODE, weekMode)
+        }
+        val successCallback = PendingIntent.getBroadcast(
+            appContext,
+            if (weekMode) 45_002 else 45_001,
+            callbackIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+
+        val accepted = runCatching {
+            mgr.requestPinAppWidget(provider, extras, successCallback)
+        }.getOrDefault(false)
+
+        return if (accepted) {
+            PinRequestResult(
+                accepted = true,
+                beforeCount = beforeCount,
+                message = "已向桌面发起添加「$label」请求，请在系统弹窗确认；若未弹出，请开启「桌面快捷方式」权限或手动添加。",
+                needsManualGuide = false,
+            )
         } else {
-            false to "桌面未响应一键固定请求，请长按桌面空白处手动添加小组件。"
+            PinRequestResult(
+                accepted = false,
+                beforeCount = beforeCount,
+                message = "桌面拒绝或拦截了一键固定请求，请检查「桌面快捷方式」权限或按引导手动添加。",
+                needsManualGuide = true,
+            )
+        }
+    }
+
+    fun openDesktopShortcutPermissionSettings(context: Context): Pair<Boolean, String> {
+        val pm = context.packageManager
+        val isXiaomiFamily = Build.MANUFACTURER.orEmpty().lowercase().let {
+            it.contains("xiaomi") || it.contains("redmi") || it.contains("poco")
+        }
+        if (isXiaomiFamily) {
+            val miuiPermIntent = Intent("miui.intent.action.APP_PERM_EDITOR").apply {
+                putExtra("extra_pkgname", context.packageName)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            if (miuiPermIntent.resolveActivity(pm) != null && runCatching { context.startActivity(miuiPermIntent) }.isSuccess) {
+                return true to "已打开系统权限编辑页，请找到「桌面快捷方式 / 在桌面创建快捷方式」并设为「始终允许」。"
+            }
+        }
+        val detailsIntent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+            data = Uri.fromParts("package", context.packageName, null)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return if (runCatching { context.startActivity(detailsIntent) }.isSuccess) {
+            true to "已打开「个人助理」应用详情页，请进入「权限管理 / 其他权限」开启「桌面快捷方式 → 始终允许」。"
+        } else {
+            false to "无法自动打开系统设置，请手动在系统设置 → 应用管理 → 个人助理 → 权限管理中开启「桌面快捷方式」。"
+        }
+    }
+
+    internal fun buildPreviewRemoteViews(
+        context: Context,
+        config: TimetableConfig,
+        weekMode: Boolean,
+    ): RemoteViews {
+        val layoutId = if (weekMode) R.layout.widget_timetable_week else R.layout.widget_timetable_today
+        val density = context.resources.displayMetrics.density
+        val (w, h) = if (weekMode) {
+            computeWidgetBitmapSize(300, 300, density, 300, 300, MAX_PREVIEW_BITMAP_PIXELS)
+        } else {
+            computeWidgetBitmapSize(320, 175, density, 320, 175, MAX_PREVIEW_BITMAP_PIXELS)
+        }
+        val bmp = if (weekMode) {
+            renderWeekBitmap(config, w, h)
+        } else {
+            renderTodayBitmap(config, w, h)
+        }
+        return RemoteViews(context.packageName, layoutId).apply {
+            setViewVisibility(R.id.widget_placeholder, View.GONE)
+            setImageViewBitmap(R.id.widget_image, bmp)
+        }
+    }
+
+    internal fun renderInAppPreviewBitmap(
+        config: TimetableConfig,
+        weekMode: Boolean,
+        density: Float = 2.4f,
+    ): Bitmap {
+        val (w, h) = if (weekMode) {
+            computeWidgetBitmapSize(320, 310, density, 320, 310, MAX_PREVIEW_BITMAP_PIXELS)
+        } else {
+            computeWidgetBitmapSize(340, 185, density, 340, 185, MAX_PREVIEW_BITMAP_PIXELS)
+        }
+        return if (weekMode) {
+            renderWeekBitmap(config, w, h)
+        } else {
+            renderTodayBitmap(config, w, h)
         }
     }
 
     fun updateTodayWidgets(context: Context, mgr: AppWidgetManager, ids: IntArray) {
         val config = TimetableStore(context).load()
+        val density = context.resources.displayMetrics.density
         for (id in ids) {
-            val (w, h) = resolveBitmapSize(mgr.getAppWidgetOptions(id), defaultW = 460, defaultH = 250)
-            val bmp = renderTodayBitmap(config, w, h)
-            val rv = RemoteViews(context.packageName, R.layout.widget_timetable_today).apply {
-                setImageViewBitmap(R.id.widget_image, bmp)
-                setOnClickPendingIntent(R.id.widget_image, openTimetablePendingIntent(context, 41001 + id))
-                setOnClickPendingIntent(R.id.widget_refresh_btn, refreshPendingIntent(context, 42001 + id))
+            val opts = mgr.getAppWidgetOptions(id)
+            updateSingleWidgetWithFallback(
+                context = context,
+                mgr = mgr,
+                id = id,
+                layoutId = R.layout.widget_timetable_today,
+                reqBase = 41_000,
+                refreshBase = 42_000,
+            ) { maxPixels ->
+                val (w, h) = resolveBitmapSize(opts, density, defaultWdp = 330, defaultHdp = 175, maxPixels = maxPixels)
+                renderTodayBitmap(config, w, h)
             }
-            runCatching { mgr.updateAppWidget(id, rv) }
         }
     }
 
     fun updateWeekWidgets(context: Context, mgr: AppWidgetManager, ids: IntArray) {
         val config = TimetableStore(context).load()
+        val density = context.resources.displayMetrics.density
         for (id in ids) {
-            val (w, h) = resolveBitmapSize(mgr.getAppWidgetOptions(id), defaultW = 410, defaultH = 420)
-            val bmp = renderWeekBitmap(config, w, h)
-            val rv = RemoteViews(context.packageName, R.layout.widget_timetable_week).apply {
-                setImageViewBitmap(R.id.widget_image, bmp)
-                setOnClickPendingIntent(R.id.widget_image, openTimetablePendingIntent(context, 43001 + id))
-                setOnClickPendingIntent(R.id.widget_refresh_btn, refreshPendingIntent(context, 44001 + id))
+            val opts = mgr.getAppWidgetOptions(id)
+            updateSingleWidgetWithFallback(
+                context = context,
+                mgr = mgr,
+                id = id,
+                layoutId = R.layout.widget_timetable_week,
+                reqBase = 43_000,
+                refreshBase = 44_000,
+            ) { maxPixels ->
+                val (w, h) = resolveBitmapSize(opts, density, defaultWdp = 330, defaultHdp = 340, maxPixels = maxPixels)
+                renderWeekBitmap(config, w, h)
             }
-            runCatching { mgr.updateAppWidget(id, rv) }
+        }
+    }
+
+    private fun updateSingleWidgetWithFallback(
+        context: Context,
+        mgr: AppWidgetManager,
+        id: Int,
+        layoutId: Int,
+        reqBase: Int,
+        refreshBase: Int,
+        bitmapFactory: (Float) -> Bitmap,
+    ) {
+        fun buildRv(maxPixels: Float): RemoteViews {
+            val bmp = bitmapFactory(maxPixels)
+            return RemoteViews(context.packageName, layoutId).apply {
+                setViewVisibility(R.id.widget_placeholder, View.GONE)
+                setImageViewBitmap(R.id.widget_image, bmp)
+                setOnClickPendingIntent(R.id.widget_image, openTimetablePendingIntent(context, reqBase + id))
+                setOnClickPendingIntent(R.id.widget_refresh_btn, refreshPendingIntent(context, refreshBase + id))
+            }
+        }
+
+        val liveAttempt = runCatching {
+            mgr.updateAppWidget(id, buildRv(MAX_LIVE_BITMAP_PIXELS))
+        }
+        if (liveAttempt.isFailure) {
+            runCatching {
+                mgr.updateAppWidget(id, buildRv(MAX_PREVIEW_BITMAP_PIXELS))
+            }
         }
     }
 
@@ -214,21 +490,121 @@ internal object TimetableWidgets {
         )
     }
 
-    private fun resolveBitmapSize(options: Bundle?, defaultW: Int, defaultH: Int): Pair<Int, Int> {
-        val dpW = options?.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH, 0)?.takeIf { it > 60 } ?: defaultW
-        val dpH = options?.getInt(AppWidgetManager.OPTION_APPWIDGET_MAX_HEIGHT, 0)?.takeIf { it > 60 } ?: defaultH
-        var w = (dpW * 1.45f).toInt().coerceIn(260, 560)
-        var h = (dpH * 1.45f).toInt().coerceIn(160, 560)
+    internal fun computeNextWidgetRefreshAtMillis(
+        config: TimetableConfig,
+        now: ZonedDateTime = ZonedDateTime.now(),
+    ): Long? {
+        if (config.courses.isEmpty()) return null
+        val minFuture = now.plusSeconds(15)
+        val today = now.toLocalDate()
+        val candidates = mutableListOf<ZonedDateTime>()
+
+        val todaySessions = TimetableCalculator.sessionsForDate(config, today)
+        for (session in todaySessions) {
+            val startAt = today.atTime(session.startTime).atZone(now.zone)
+            val endAt = today.atTime(session.endTime).atZone(now.zone)
+            if (startAt.isAfter(minFuture)) {
+                candidates += startAt
+                val minsToStart = ChronoUnit.MINUTES.between(now, startAt)
+                if (minsToStart in 11L..65L) {
+                    val stepTick = now.plusMinutes(10).withSecond(0).withNano(0)
+                    if (stepTick.isAfter(minFuture) && stepTick.isBefore(startAt)) {
+                        candidates += stepTick
+                    }
+                }
+            }
+            if (endAt.isAfter(minFuture)) {
+                candidates += endAt
+            }
+        }
+
+        // Always include next-day midnight rollover so day-of-week & tomorrow preview flip cleanly
+        val midnightRoll = today.plusDays(1).atTime(0, 1).atZone(now.zone)
+        if (midnightRoll.isAfter(minFuture)) {
+            candidates += midnightRoll
+        }
+
+        return candidates.minOfOrNull { it.toInstant().toEpochMilli() }
+    }
+
+    fun scheduleNextAutoRefresh(context: Context) {
+        val appContext = context.applicationContext ?: context
+        val alarmManager = runCatching { appContext.getSystemService(AlarmManager::class.java) }.getOrNull() ?: return
+        val status = placementStatus(appContext)
+        if (status.totalCount == 0) {
+            cancelAutoRefresh(appContext)
+            return
+        }
+        val config = TimetableStore(appContext).load()
+        val triggerAt = computeNextWidgetRefreshAtMillis(config)
+        if (triggerAt == null) {
+            cancelAutoRefresh(appContext)
+            return
+        }
+        val pi = autoRefreshPendingIntent(appContext)
+        runCatching {
+            val exactOk = Build.VERSION.SDK_INT < Build.VERSION_CODES.S || alarmManager.canScheduleExactAlarms()
+            if (exactOk) {
+                alarmManager.setExactAndAllowWhileIdle(AlarmManager.RTC, triggerAt, pi)
+            } else {
+                alarmManager.setAndAllowWhileIdle(AlarmManager.RTC, triggerAt, pi)
+            }
+        }
+    }
+
+    fun cancelAutoRefresh(context: Context) {
+        val appContext = context.applicationContext ?: context
+        val alarmManager = runCatching { appContext.getSystemService(AlarmManager::class.java) }.getOrNull() ?: return
+        runCatching { alarmManager.cancel(autoRefreshPendingIntent(appContext)) }
+    }
+
+    private fun autoRefreshPendingIntent(context: Context): PendingIntent {
+        val intent = Intent(context, TimetableTodayWidgetProvider::class.java).apply {
+            action = ACTION_AUTO_REFRESH_WIDGET
+        }
+        return PendingIntent.getBroadcast(
+            context,
+            AUTO_REFRESH_REQ_CODE,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+    }
+
+    private fun resolveBitmapSize(
+        options: Bundle?,
+        density: Float,
+        defaultWdp: Int,
+        defaultHdp: Int,
+        maxPixels: Float,
+    ): Pair<Int, Int> {
+        val minWdp = options?.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH, 0) ?: 0
+        val maxHdp = options?.getInt(AppWidgetManager.OPTION_APPWIDGET_MAX_HEIGHT, 0) ?: 0
+        return computeWidgetBitmapSize(minWdp, maxHdp, density, defaultWdp, defaultHdp, maxPixels)
+    }
+
+    internal fun computeWidgetBitmapSize(
+        minWidthDp: Int,
+        maxHeightDp: Int,
+        density: Float,
+        defaultWdp: Int,
+        defaultHdp: Int,
+        maxPixels: Float = MAX_LIVE_BITMAP_PIXELS,
+    ): Pair<Int, Int> {
+        val dpW = if (minWidthDp > 60) minWidthDp else defaultWdp
+        val dpH = if (maxHeightDp > 60) maxHeightDp else defaultHdp
+        val scaleDensity = density.coerceIn(1.5f, 3.0f)
+        var w = (dpW * scaleDensity).roundToInt().coerceIn(260, 1080)
+        var h = (dpH * scaleDensity).roundToInt().coerceIn(150, 1080)
         val pixels = w.toFloat() * h.toFloat()
-        if (pixels > MAX_BITMAP_PIXELS) {
-            val scale = sqrt(MAX_BITMAP_PIXELS / pixels)
-            w = (w * scale).toInt().coerceAtLeast(220)
-            h = (h * scale).toInt().coerceAtLeast(140)
+        if (pixels > maxPixels && maxPixels > 0f) {
+            val scale = sqrt(maxPixels / pixels)
+            w = (w * scale).roundToInt().coerceAtLeast(240)
+            h = (h * scale).roundToInt().coerceAtLeast(140)
         }
         return w to h
     }
 
-    private fun renderTodayBitmap(
+    internal fun renderTodayBitmap(
         config: TimetableConfig,
         w: Int,
         h: Int,
@@ -242,21 +618,22 @@ internal object TimetableWidgets {
         val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = pal.bgColor }
         val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
-            strokeWidth = 2f
+            strokeWidth = (min(w, h) * 0.008f).coerceIn(1.5f, 3f)
             color = pal.borderColor
         }
-        val outer = RectF(1f, 1f, w - 1f, h - 1f)
-        canvas.drawRoundRect(outer, 24f, 24f, bgPaint)
-        canvas.drawRoundRect(outer, 24f, 24f, borderPaint)
+        val radius = (min(w, h) * 0.09f).coerceIn(18f, 36f)
+        val outer = RectF(1.5f, 1.5f, w - 1.5f, h - 1.5f)
+        canvas.drawRoundRect(outer, radius, radius, bgPaint)
+        canvas.drawRoundRect(outer, radius, radius, borderPaint)
 
         val titlePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
             color = pal.titleColor
-            textSize = (h * 0.072f).coerceIn(14f, 22f)
+            textSize = (h * 0.078f).coerceIn(15f, 34f)
             typeface = Typeface.DEFAULT_BOLD
         }
         val subPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
             color = pal.subColor
-            textSize = (h * 0.056f).coerceIn(11f, 16f)
+            textSize = (h * 0.058f).coerceIn(12f, 24f)
         }
 
         val today = now.toLocalDate()
@@ -286,13 +663,25 @@ internal object TimetableWidgets {
         }
 
         val topY = pad + titlePaint.textSize
-        canvas.drawText("$headerPrefix · ${weekdayLabelCn(displayDate.dayOfWeek.value)} 第${week}周", pad, topY, titlePaint)
-        val rWidth = subPaint.measureText(headerRight)
-        canvas.drawText(headerRight, w - pad - rWidth, topY, subPaint.apply { color = pal.todayHeaderColor })
-        subPaint.color = pal.subColor
+        val headerRightPaint = TextPaint(subPaint).apply {
+            color = pal.todayHeaderColor
+            typeface = Typeface.DEFAULT_BOLD
+        }
+        val rWidth = headerRightPaint.measureText(headerRight)
+        val headerLeftText = TextUtils.ellipsize(
+            "$headerPrefix · ${weekdayLabelCn(displayDate.dayOfWeek.value)} 第${week}周",
+            titlePaint,
+            (w - pad * 2.4f - rWidth).coerceAtLeast(80f),
+            TextUtils.TruncateAt.END,
+        ).toString()
+        canvas.drawText(headerLeftText, pad, topY, titlePaint)
+        canvas.drawText(headerRight, w - pad - rWidth, topY, headerRightPaint)
 
         var y = topY + h * 0.055f
-        val linePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = pal.dividerColor; strokeWidth = 1.5f }
+        val linePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = pal.dividerColor
+            strokeWidth = (h * 0.005f).coerceIn(1f, 2.5f)
+        }
         canvas.drawLine(pad, y, w - pad, y, linePaint)
         y += h * 0.045f
 
@@ -306,17 +695,28 @@ internal object TimetableWidgets {
             return bmp
         }
 
-        // Order so ongoing/next appears near top if long day
         val orderedList = if (!showTomorrowPreview && highlightSession != null) {
             val idx = displayList.indexOfFirst { it.entry.id == highlightSession.entry.id }
             if (idx > 0) displayList.drop(idx) else displayList
         } else displayList
 
-        val availH = h - y - pad
-        val maxRows = orderedList.size.coerceAtMost(4)
+        val hasOverflow = orderedList.size > 4
+        val maxRows = if (hasOverflow) 3 else orderedList.size
+        val footerReserve = if (hasOverflow) h * 0.11f else 0f
+        val availH = (h - y - pad - footerReserve).coerceAtLeast(40f)
         val rowGap = h * 0.032f
         val rowH = ((availH - rowGap * (maxRows - 1).coerceAtLeast(0)) / maxRows.coerceAtLeast(1))
-            .coerceIn(28f, h * 0.24f)
+            .coerceIn(26f, h * 0.25f)
+        val rowRadius = (rowH * 0.24f).coerceIn(8f, 18f)
+
+        val rowTitlePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = pal.titleColor
+            textSize = (rowH * 0.42f).coerceIn(12f, 28f)
+            typeface = Typeface.DEFAULT_BOLD
+        }
+        val rowTimePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            textSize = (rowH * 0.35f).coerceIn(10f, 24f)
+        }
 
         for (i in 0 until maxRows) {
             val s = orderedList[i]
@@ -325,33 +725,50 @@ internal object TimetableWidgets {
             val cardPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 color = if (isHi) pal.accentBgColor else pal.rowBgColor
             }
-            canvas.drawRoundRect(rect, 12f, 12f, cardPaint)
+            canvas.drawRoundRect(rect, rowRadius, rowRadius, cardPaint)
 
             val dotColor = runCatching { Color.parseColor(pickCourseColorHex(s.entry.name, s.entry.colorHex)) }
                 .getOrDefault(pal.todayHeaderColor)
-            val barRect = RectF(rect.left + 4f, rect.top + 6f, rect.left + 9f, rect.bottom - 6f)
-            canvas.drawRoundRect(barRect, 3f, 3f, Paint(Paint.ANTI_ALIAS_FLAG).apply { color = dotColor })
+            val barW = (w * 0.011f).coerceIn(4f, 8f)
+            val barInset = (rowH * 0.16f).coerceIn(5f, 10f)
+            val barRect = RectF(rect.left + barInset * 0.8f, rect.top + barInset, rect.left + barInset * 0.8f + barW, rect.bottom - barInset)
+            canvas.drawRoundRect(barRect, barW * 0.5f, barW * 0.5f, Paint(Paint.ANTI_ALIAS_FLAG).apply { color = dotColor })
 
             val timeText = "${s.startLabel}-${s.endLabel}"
-            val timeW = subPaint.measureText(timeText)
-            val textBaseY = rect.centerY() + (titlePaint.textSize * 0.34f)
+            rowTimePaint.color = if (isHi) pal.todayHeaderColor else pal.subColor
+            rowTimePaint.typeface = if (isHi) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+            val timeW = rowTimePaint.measureText(timeText)
+            val fm = rowTitlePaint.fontMetrics
+            val textBaseY = rect.centerY() - (fm.ascent + fm.descent) / 2f
 
+            val leftMargin = barRect.right + (w * 0.022f).coerceIn(8f, 16f)
+            val rightMargin = (w * 0.025f).coerceIn(10f, 18f)
             val roomText = if (s.entry.room.isNotBlank()) " · ${s.entry.room}" else ""
-            val maxCourseW = (rect.width() - timeW - 30f).coerceAtLeast(60f)
-            val courseLabel = TextUtils.ellipsize(s.entry.name + roomText, titlePaint, maxCourseW, TextUtils.TruncateAt.END).toString()
-            canvas.drawText(courseLabel, rect.left + 16f, textBaseY, titlePaint.apply {
-                textSize = (rowH * 0.42f).coerceIn(12f, 18f)
-            })
-            canvas.drawText(timeText, rect.right - 10f - timeW, textBaseY, subPaint.apply {
-                color = if (isHi) pal.todayHeaderColor else pal.subColor
-                textSize = (rowH * 0.35f).coerceIn(10f, 15f)
-            })
+            val maxCourseW = (rect.right - rightMargin - timeW - leftMargin - 12f).coerceAtLeast(60f)
+            val courseLabel = TextUtils.ellipsize(s.entry.name + roomText, rowTitlePaint, maxCourseW, TextUtils.TruncateAt.END).toString()
+            canvas.drawText(courseLabel, leftMargin, textBaseY, rowTitlePaint)
+
+            val timeFm = rowTimePaint.fontMetrics
+            val timeBaseY = rect.centerY() - (timeFm.ascent + timeFm.descent) / 2f
+            canvas.drawText(timeText, rect.right - rightMargin - timeW, timeBaseY, rowTimePaint)
             y += rowH + rowGap
         }
+
+        if (hasOverflow) {
+            val overflowCount = orderedList.size - maxRows
+            val footerPaint = TextPaint(subPaint).apply {
+                color = pal.todayHeaderColor
+                textSize = (h * 0.052f).coerceIn(11f, 21f)
+            }
+            val footerText = "还有 $overflowCount 节课，点击查看全部 ›"
+            val fW = footerPaint.measureText(footerText)
+            canvas.drawText(footerText, (w - fW) / 2f, h - pad * 0.55f, footerPaint)
+        }
+
         return bmp
     }
 
-    private fun renderWeekBitmap(
+    internal fun renderWeekBitmap(
         config: TimetableConfig,
         w: Int,
         h: Int,
@@ -362,31 +779,37 @@ internal object TimetableWidgets {
         val pal = paletteFor(config.widgetTheme)
         val pad = min(w, h) * 0.036f
 
-        val outer = RectF(1f, 1f, w - 1f, h - 1f)
-        canvas.drawRoundRect(outer, 24f, 24f, Paint(Paint.ANTI_ALIAS_FLAG).apply { color = pal.bgColor })
-        canvas.drawRoundRect(outer, 24f, 24f, Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        val radius = (min(w, h) * 0.06f).coerceIn(18f, 36f)
+        val outer = RectF(1.5f, 1.5f, w - 1.5f, h - 1.5f)
+        canvas.drawRoundRect(outer, radius, radius, Paint(Paint.ANTI_ALIAS_FLAG).apply { color = pal.bgColor })
+        canvas.drawRoundRect(outer, radius, radius, Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
-            strokeWidth = 2f
+            strokeWidth = (min(w, h) * 0.006f).coerceIn(1.5f, 3f)
             color = pal.borderColor
         })
 
         val headerPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
             color = pal.titleColor
-            textSize = (h * 0.044f).coerceIn(12f, 18f)
+            textSize = (h * 0.044f).coerceIn(13f, 28f)
             typeface = Typeface.DEFAULT_BOLD
         }
         val smallPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
             color = pal.subColor
-            textSize = (h * 0.031f).coerceIn(8.5f, 13f)
+            textSize = (h * 0.030f).coerceIn(9f, 20f)
         }
 
         val week = TimetableCalculator.currentWeekNumber(config, today)
         val topBase = pad + headerPaint.textSize
-        val titleStr = TextUtils.ellipsize("${config.termName} · 第${week}周", headerPaint, w - pad * 3.5f, TextUtils.TruncateAt.END).toString()
+        val titleStr = TextUtils.ellipsize(
+            "${config.termName} · 第${week}周",
+            headerPaint,
+            (w - pad * 3.8f).coerceAtLeast(80f),
+            TextUtils.TruncateAt.END,
+        ).toString()
         canvas.drawText(titleStr, pad, topBase, headerPaint)
         val refreshText = "↻"
-        canvas.drawText(refreshText, w - pad - headerPaint.measureText(refreshText), topBase, headerPaint.apply { color = pal.todayHeaderColor })
-        headerPaint.color = pal.titleColor
+        val refreshPaint = TextPaint(headerPaint).apply { color = pal.todayHeaderColor }
+        canvas.drawText(refreshText, w - pad - refreshPaint.measureText(refreshText), topBase, refreshPaint)
 
         if (config.courses.isEmpty()) {
             canvas.drawText("尚未导入课程表，点击进入导入", pad, h * 0.5f, smallPaint)
@@ -429,7 +852,10 @@ internal object TimetableWidgets {
         }
 
         // Section numbers & faint grid dividers
-        val gridLinePaint = Paint().apply { color = pal.dividerColor; strokeWidth = 1f }
+        val gridLinePaint = Paint().apply {
+            color = pal.dividerColor
+            strokeWidth = (h * 0.002f).coerceIn(1f, 2f)
+        }
         for (n in 1..nodes) {
             val ry = bodyTop + (n - 1) * rowH
             canvas.drawLine(pad + timeColW, ry, w - pad, ry, gridLinePaint)
@@ -441,12 +867,12 @@ internal object TimetableWidgets {
         // Draw current week courses
         val courseTitlePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.WHITE
-            textSize = (colW * 0.20f).coerceIn(8f, 12f)
+            textSize = (colW * 0.20f).coerceIn(9f, 20f)
             typeface = Typeface.DEFAULT_BOLD
         }
         val courseRoomPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.parseColor("#EBF5FF")
-            textSize = (colW * 0.17f).coerceIn(7f, 10.5f)
+            textSize = (colW * 0.165f).coerceIn(7.5f, 16f)
         }
 
         for (c in config.courses) {
@@ -465,20 +891,23 @@ internal object TimetableWidgets {
                 color = baseColor
                 alpha = pal.cardCourseAlpha
             }
-            canvas.drawRoundRect(rect, 7f, 7f, boxPaint)
+            val blockRadius = (colW * 0.12f).coerceIn(6f, 12f)
+            canvas.drawRoundRect(rect, blockRadius, blockRadius, boxPaint)
 
-            val innerW = (rect.width() - 5f).coerceAtLeast(10f)
+            val padX = (colW * 0.06f).coerceIn(3f, 6f)
+            val innerW = (rect.width() - padX * 2f).coerceAtLeast(10f)
             val name = c.name
             val line1End = courseTitlePaint.breakText(name, true, innerW, null).coerceAtLeast(1)
             val l1 = name.substring(0, line1End)
-            canvas.drawText(l1, rect.left + 2.5f, rect.top + courseTitlePaint.textSize + 2f, courseTitlePaint)
-            if (line1End < name.length && rect.height() > courseTitlePaint.textSize * 2.5f) {
+            val lineH = courseTitlePaint.textSize * 1.12f
+            canvas.drawText(l1, rect.left + padX, rect.top + courseTitlePaint.textSize + 2f, courseTitlePaint)
+            if (line1End < name.length && rect.height() > lineH * 2.15f) {
                 val rem = TextUtils.ellipsize(name.substring(line1End), courseTitlePaint, innerW, TextUtils.TruncateAt.END).toString()
-                canvas.drawText(rem, rect.left + 2.5f, rect.top + courseTitlePaint.textSize * 2.05f + 2f, courseTitlePaint)
+                canvas.drawText(rem, rect.left + padX, rect.top + courseTitlePaint.textSize + lineH + 2f, courseTitlePaint)
             }
-            if (c.room.isNotBlank() && rect.height() > courseTitlePaint.textSize * 3.1f) {
+            if (c.room.isNotBlank() && rect.height() > lineH * 2.95f) {
                 val rStr = TextUtils.ellipsize(c.room, courseRoomPaint, innerW, TextUtils.TruncateAt.END).toString()
-                canvas.drawText(rStr, rect.left + 2.5f, rect.bottom - 4f, courseRoomPaint)
+                canvas.drawText(rStr, rect.left + padX, rect.bottom - 5f, courseRoomPaint)
             }
         }
         return bmp

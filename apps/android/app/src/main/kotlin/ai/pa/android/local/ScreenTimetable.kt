@@ -4,6 +4,7 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -24,6 +25,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
@@ -34,6 +36,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -47,13 +50,20 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.time.LocalDate
@@ -66,8 +76,10 @@ internal fun TodayTimetableCard(
 ) {
     val context = LocalContext.current
     val version by TimetableBus.version.collectAsState()
+    val pinVersion by TimetableWidgetPinBus.version.collectAsState()
     val store = remember(context) { TimetableStore(context) }
     val config = remember(version) { store.load() }
+    val placementStatus = remember(context, pinVersion, version) { TimetableWidgets.placementStatus(context) }
     val now = remember(version) { LocalDateTime.now() }
     val today = now.toLocalDate()
     val week = TimetableCalculator.currentWeekNumber(config, today)
@@ -195,6 +207,13 @@ internal fun TodayTimetableCard(
                     if (ordered.size > 3) {
                         Text("还有 ${ordered.size - 3} 节课，点击查看整周课表 ›", style = MaterialTheme.typography.labelSmall, color = TodayPalette.Primary)
                     }
+                    if (placementStatus.totalCount == 0) {
+                        Text(
+                            "可点此将课表添加到手机桌面小组件 ›",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = TodayPalette.Primary,
+                        )
+                    }
                 }
             }
         }
@@ -206,8 +225,10 @@ internal fun TimetableScreen(
     onBack: () -> Unit,
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val store = remember(context) { TimetableStore(context) }
     val version by TimetableBus.version.collectAsState()
+    val pinVersion by TimetableWidgetPinBus.version.collectAsState()
     val config = remember(version) { store.load() }
     val today = remember { LocalDate.now() }
     val realCurrentWeek = remember(config.startDate) {
@@ -219,13 +240,68 @@ internal fun TimetableScreen(
         selectedWeek = TimetableCalculator.currentWeekNumber(config, today).coerceIn(1, config.maxWeek.coerceAtLeast(1))
     }
 
+    var resumeTick by remember { mutableIntStateOf(0) }
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                resumeTick++
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+    val placementStatus = remember(context, pinVersion, resumeTick, version) {
+        TimetableWidgets.placementStatus(context)
+    }
+
     var notice by remember { mutableStateOf<String?>(null) }
     var importPreview by remember { mutableStateOf<TimetableConfig?>(null) }
     var editingCourse by remember { mutableStateOf<TimetableCourseEntry?>(null) }
     var showAddDialog by remember { mutableStateOf(false) }
     var showTermSettings by remember { mutableStateOf(false) }
+    var showWidgetGuideDialog by remember { mutableStateOf(false) }
+    var guideReason by remember { mutableStateOf<String?>(null) }
+    var pendingPinWatch by remember { mutableStateOf<Pair<Boolean, Int>?>(null) }
+    var pinWatchJob by remember { mutableStateOf<Job?>(null) }
+    var previewWeekMode by remember { mutableStateOf(false) }
     var exportedAsset by remember { mutableStateOf<AttachmentAsset?>(null) }
     val scope = rememberCoroutineScope()
+
+    LaunchedEffect(pendingPinWatch, placementStatus) {
+        val (wMode, before) = pendingPinWatch ?: return@LaunchedEffect
+        val nowCount = placementStatus.countFor(wMode)
+        if (nowCount > before) {
+            pinWatchJob?.cancel()
+            pendingPinWatch = null
+            guideReason = null
+            val lbl = if (wMode) "本周课表" else "今日课表"
+            notice = "已成功将「$lbl」添加到手机桌面（当前共 $nowCount 个）。"
+        }
+    }
+
+    fun startPinWidget(weekMode: Boolean) {
+        val lbl = if (weekMode) "本周课表" else "今日课表"
+        val res = TimetableWidgets.requestPinWidget(context, weekMode)
+        pinWatchJob?.cancel()
+        if (!res.accepted) {
+            pendingPinWatch = null
+            notice = res.message
+            guideReason = res.message
+            showWidgetGuideDialog = true
+        } else {
+            pendingPinWatch = weekMode to res.beforeCount
+            notice = res.message
+            pinWatchJob = scope.launch {
+                delay(3200L)
+                val latest = TimetableWidgets.placementStatus(context)
+                if (pendingPinWatch?.first == weekMode && latest.countFor(weekMode) <= res.beforeCount) {
+                    pendingPinWatch = null
+                    guideReason = "未检测到桌面新增「$lbl」小组件（常见于系统关闭了「桌面快捷方式」权限，或需要从桌面小组件列表手动添加）。"
+                    showWidgetGuideDialog = true
+                }
+            }
+        }
+    }
     val attachmentStore = remember(context) { AttachmentStore(context) }
     val saveAsLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("*/*")) { uri ->
         val asset = exportedAsset
@@ -443,8 +519,71 @@ internal fun TimetableScreen(
             modifier = Modifier.fillMaxWidth(),
         ) {
             Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("手机桌面课表小组件", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, color = TodayPalette.Ink)
-                Text("支持 4×2「今日课表」与 4×4「本周课表」两种尺寸，可在桌面自由拉伸，切换风格后立即同步。", style = MaterialTheme.typography.bodySmall, color = TodayPalette.Muted)
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text("手机桌面课表小组件", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, color = TodayPalette.Ink)
+                    val placedBadge = if (placementStatus.totalCount > 0) {
+                        "桌面已放置：今日 ${placementStatus.todayCount} · 本周 ${placementStatus.weekCount}"
+                    } else {
+                        "尚未添加到桌面"
+                    }
+                    Surface(
+                        color = if (placementStatus.totalCount > 0) TodayPalette.Success.container else TodayPalette.Neutral.container,
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(1.dp, if (placementStatus.totalCount > 0) TodayPalette.Success.border else TodayPalette.Neutral.border),
+                    ) {
+                        Text(
+                            placedBadge,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (placementStatus.totalCount > 0) TodayPalette.Success.text else TodayPalette.Muted,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                        )
+                    }
+                }
+                Text(
+                    "支持 4×2「今日课表」与 4×4「本周课表」两种尺寸，上下课节点自动准点刷新，切换风格立即同步。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = TodayPalette.Muted,
+                )
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text("效果预览：", style = MaterialTheme.typography.labelSmall, color = TodayPalette.InkSecondary)
+                    FilterChip(
+                        selected = !previewWeekMode,
+                        onClick = { previewWeekMode = false },
+                        label = { Text("今日预览", fontSize = 11.sp) },
+                    )
+                    FilterChip(
+                        selected = previewWeekMode,
+                        onClick = { previewWeekMode = true },
+                        label = { Text("本周预览", fontSize = 11.sp) },
+                    )
+                }
+                val previewBitmap = remember(config, previewWeekMode) {
+                    TimetableWidgets.renderInAppPreviewBitmap(config, previewWeekMode)
+                }
+                Surface(
+                    color = if (config.widgetTheme == "dark") Color(0xFF0F172A) else Color(0xFFEAF1FB),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Image(
+                        bitmap = previewBitmap.asImageBitmap(),
+                        contentDescription = if (previewWeekMode) "本周课表桌面小组件预览" else "今日课表桌面小组件预览",
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(if (previewWeekMode) 220.dp else 132.dp)
+                            .padding(8.dp)
+                            .clip(RoundedCornerShape(12.dp)),
+                    )
+                }
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     listOf("light" to "浅色卡片", "dark" to "深色卡片", "glass" to "半透明毛玻璃").forEach { (key, label) ->
                         FilterChip(
@@ -459,15 +598,46 @@ internal fun TimetableScreen(
                 }
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(
-                        onClick = { notice = TimetableWidgets.requestPinWidget(context, weekMode = false).second },
+                        onClick = { startPinWidget(weekMode = false) },
                         modifier = Modifier.weight(1f),
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
                     ) { Text("＋ 今日课表到桌面", fontSize = 12.sp) }
                     OutlinedButton(
-                        onClick = { notice = TimetableWidgets.requestPinWidget(context, weekMode = true).second },
+                        onClick = { startPinWidget(weekMode = true) },
                         modifier = Modifier.weight(1f),
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
                     ) { Text("＋ 本周课表到桌面", fontSize = 12.sp) }
+                }
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    TextButton(
+                        onClick = {
+                            guideReason = null
+                            showWidgetGuideDialog = true
+                        },
+                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
+                    ) {
+                        Text(
+                            if (guideReason != null) "桌面没出现？点此授权 / 查看手动步骤" else "桌面权限 / 手动添加教程 ›",
+                            fontSize = 12.sp,
+                        )
+                    }
+                    TextButton(
+                        onClick = {
+                            TimetableWidgets.refreshAll(context)
+                            resumeTick++
+                            val latest = TimetableWidgets.placementStatus(context)
+                            notice = if (latest.totalCount > 0) {
+                                "已刷新桌面上的 ${latest.totalCount} 个课表小组件。"
+                            } else {
+                                "暂未检测到桌面上的课表小组件，可点击上方添加或查看手动步骤。"
+                            }
+                        },
+                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
+                    ) { Text("刷新桌面组件", fontSize = 12.sp) }
                 }
             }
         }
@@ -586,6 +756,61 @@ internal fun TimetableScreen(
             store = attachmentStore,
             onDismiss = { exportedAsset = null },
             onExport = { saveAsLauncher.launch(asset.name) },
+        )
+    }
+
+    if (showWidgetGuideDialog) {
+        AlertDialog(
+            onDismissRequest = { showWidgetGuideDialog = false },
+            title = { Text("桌面小组件添加与权限引导") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    guideReason?.let { reason ->
+                        Text(reason, style = MaterialTheme.typography.bodySmall, color = TodayPalette.Primary)
+                    }
+                    Text(
+                        "在小米 HyperOS / MIUI、OPPO、vivo、荣耀等系统上，App 内一键添加需要允许「桌面快捷方式」权限；也可以直接从桌面手动拖放：",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TodayPalette.Ink,
+                    )
+                    Text(
+                        "方式一（授权一键添加）：\n点下方「一键去系统权限设置」→ 权限管理 / 其他权限 → 开启「桌面快捷方式 / 在桌面创建快捷方式 → 始终允许」，返回后再点添加即可。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TodayPalette.InkSecondary,
+                    )
+                    Text(
+                        "方式二（手机桌面手动添加，100% 可用）：\n1. 回到手机桌面，长按空白处（或双指捏合）点「添加小组件 / 小部件」；\n2. 在列表中找到「个人助理」（小米/HyperOS 请滑到底部点开「Android 小部件 / 经典小组件」）；\n3. 将「今日课表 (4×2)」或「本周课表 (4×4)」拖到桌面。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TodayPalette.InkSecondary,
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val (_, msg) = TimetableWidgets.openDesktopShortcutPermissionSettings(context)
+                        notice = msg
+                    },
+                ) { Text("一键去系统权限设置") }
+            },
+            dismissButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    TextButton(onClick = { showWidgetGuideDialog = false }) { Text("关闭") }
+                    TextButton(
+                        onClick = {
+                            TimetableWidgets.refreshAll(context)
+                            resumeTick++
+                            val latest = TimetableWidgets.placementStatus(context)
+                            showWidgetGuideDialog = false
+                            notice = if (latest.totalCount > 0) {
+                                "已检测到桌面课表小组件（今日 ${latest.todayCount} · 本周 ${latest.weekCount}），并已同步最新课表。"
+                            } else {
+                                "暂未检测到桌面小组件，可按上方步骤在桌面手动拖放。"
+                            }
+                        },
+                    ) { Text("我已放好，刷新状态") }
+                }
+            },
         )
     }
 }
