@@ -162,6 +162,15 @@
                 <action android:name="ai.pa.android.local.ACTION_AUTO_REFRESH_TIMETABLE_WIDGET" />
             </intent-filter>
             <meta-data
+                android:name="vivo_widget"
+                android:value="true" />
+            <meta-data
+                android:name="vivoWidgetVersion"
+                android:value="1" />
+            <meta-data
+                android:name="vivo.widget.description"
+                android:resource="@string/widget_timetable_today_desc" />
+            <meta-data
                 android:name="android.appwidget.provider"
                 android:resource="@xml/widget_timetable_today_info" />
         </receiver>
@@ -176,12 +185,25 @@
                 <action android:name="ai.pa.android.local.ACTION_AUTO_REFRESH_TIMETABLE_WIDGET" />
             </intent-filter>
             <meta-data
+                android:name="vivo_widget"
+                android:value="true" />
+            <meta-data
+                android:name="vivoWidgetVersion"
+                android:value="1" />
+            <meta-data
+                android:name="vivo.widget.description"
+                android:resource="@string/widget_timetable_week_desc" />
+            <meta-data
                 android:name="android.appwidget.provider"
                 android:resource="@xml/widget_timetable_week_info" />
         </receiver>
 
         <receiver
             android:name=".local.TimetableWidgetPinReceiver"
+            android:exported="false" />
+
+        <receiver
+            android:name=".local.TimetableOngoingActionReceiver"
             android:exported="false" />
     </application>
 

@@ -90,7 +90,7 @@ class TimetableTodayWidgetProvider : AppWidgetProvider() {
     override fun onDisabled(context: Context) {
         super.onDisabled(context)
         TimetableWidgetPinBus.notifyInventoryChanged()
-        if (TimetableWidgets.placementStatus(context).totalCount == 0) {
+        if (TimetableWidgets.placementStatus(context).totalCount == 0 && !TimetableDesktopPrefs.isOngoingEnabled(context)) {
             TimetableWidgets.cancelAutoRefresh(context)
         }
     }
@@ -134,7 +134,7 @@ class TimetableWeekWidgetProvider : AppWidgetProvider() {
     override fun onDisabled(context: Context) {
         super.onDisabled(context)
         TimetableWidgetPinBus.notifyInventoryChanged()
-        if (TimetableWidgets.placementStatus(context).totalCount == 0) {
+        if (TimetableWidgets.placementStatus(context).totalCount == 0 && !TimetableDesktopPrefs.isOngoingEnabled(context)) {
             TimetableWidgets.cancelAutoRefresh(context)
         }
     }
@@ -261,6 +261,7 @@ internal object TimetableWidgets {
         if (weekIds.isNotEmpty()) {
             updateWeekWidgets(appContext, mgr, weekIds)
         }
+        runCatching { TimetableOngoingNotification.syncIfEnabled(appContext) }
         scheduleNextAutoRefresh(appContext)
     }
 
@@ -335,6 +336,12 @@ internal object TimetableWidgets {
         }
     }
 
+    fun isVivoFamily(): Boolean {
+        val m = Build.MANUFACTURER.orEmpty().lowercase()
+        val b = Build.BRAND.orEmpty().lowercase()
+        return m.contains("vivo") || m.contains("iqoo") || b.contains("vivo") || b.contains("iqoo")
+    }
+
     fun openDesktopShortcutPermissionSettings(context: Context): Pair<Boolean, String> {
         val pm = context.packageManager
         val isXiaomiFamily = Build.MANUFACTURER.orEmpty().lowercase().let {
@@ -354,7 +361,11 @@ internal object TimetableWidgets {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         return if (runCatching { context.startActivity(detailsIntent) }.isSuccess) {
-            true to "已打开「个人助理」应用详情页，请进入「权限管理 / 其他权限」开启「桌面快捷方式 → 始终允许」。"
+            if (isVivoFamily()) {
+                true to "vivo 手机请检查权限管理中的「桌面快捷方式」；如 OriginOS 仍隐藏未上架应用小组件，推荐直接使用课表页的「同步到系统日历（配合 vivo 官方日程原子组件）」或「通知栏/锁屏常驻课表」。"
+            } else {
+                true to "已打开「个人助理」应用详情页，请进入「权限管理 / 其他权限」开启「桌面快捷方式 → 始终允许」。"
+            }
         } else {
             false to "无法自动打开系统设置，请手动在系统设置 → 应用管理 → 个人助理 → 权限管理中开启「桌面快捷方式」。"
         }
@@ -531,7 +542,8 @@ internal object TimetableWidgets {
         val appContext = context.applicationContext ?: context
         val alarmManager = runCatching { appContext.getSystemService(AlarmManager::class.java) }.getOrNull() ?: return
         val status = placementStatus(appContext)
-        if (status.totalCount == 0) {
+        val ongoingEnabled = TimetableDesktopPrefs.isOngoingEnabled(appContext)
+        if (status.totalCount == 0 && !ongoingEnabled) {
             cancelAutoRefresh(appContext)
             return
         }

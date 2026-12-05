@@ -1,5 +1,7 @@
 package ai.pa.android.local
 
+import ai.pa.android.R
+import android.graphics.BitmapFactory
 import android.test.InstrumentationTestCase
 import java.time.LocalDate
 import java.time.LocalDateTime
@@ -135,5 +137,96 @@ class TimetableWidgetsTest : InstrumentationTestCase() {
         assertNotNull(todayRv)
         val weekRv = TimetableWidgets.buildPreviewRemoteViews(ctx, cfg, weekMode = true)
         assertNotNull(weekRv)
+    }
+
+    fun testExpandSemesterSessionsFiltersPastDaysAndRespectsOddEvenWeeks() {
+        val base = sampleConfig(courseCountToday = 0)
+        // startDate = 2026-08-31 (Monday of Week 1)
+        // Odd week course on Monday (weeks 1..4) and Even week course on Wednesday (weeks 1..4)
+        val monOdd = TimetableCourseEntry(
+            id = "odd_mon",
+            name = "高等数学",
+            room = "A201",
+            teacher = "李老师",
+            dayOfWeek = 1,
+            startNode = 1,
+            step = 2,
+            startWeek = 1,
+            endWeek = 4,
+            weekType = 1, // odd
+        )
+        val wedEven = TimetableCourseEntry(
+            id = "even_wed",
+            name = "大学物理",
+            room = "B305",
+            dayOfWeek = 3,
+            startNode = 3,
+            step = 2,
+            startWeek = 1,
+            endWeek = 4,
+            weekType = 2, // even
+        )
+        val cfg = base.copy(maxWeek = 4, courses = listOf(monOdd, wedEven))
+
+        // fromDate = 2026-09-09 (Wednesday of Week 2)
+        val fromDate = LocalDate.of(2026, 9, 9)
+        val sessions = TimetableCalendarSync.expandSemesterSessions(cfg, fromDate)
+
+        // Expected: Week 2 Wed (2026-09-09), Week 3 Mon (2026-09-14), Week 4 Wed (2026-09-23)
+        assertEquals(3, sessions.size)
+        assertEquals(LocalDate.of(2026, 9, 9), sessions[0].date)
+        assertEquals("大学物理", sessions[0].entry.name)
+        assertEquals(LocalDate.of(2026, 9, 14), sessions[1].date)
+        assertEquals("高等数学", sessions[1].entry.name)
+        assertEquals(LocalDate.of(2026, 9, 23), sessions[2].date)
+        assertEquals("大学物理", sessions[2].entry.name)
+    }
+
+    fun testBuildCalendarEventDescriptionIncludesSyncMarker() {
+        val cfg = sampleConfig(courseCountToday = 1, dayOfWeek = 1)
+        val date = LocalDate.of(2026, 9, 7)
+        val session = TimetableCalculator.sessionsForDate(cfg, date).first()
+        val desc = TimetableCalendarSync.buildCalendarEventDescription(session, "2026秋季学期")
+        assertTrue(desc.contains("第2周"))
+        assertTrue(desc.contains("第1-2节"))
+        assertTrue(desc.contains("教师：张老师"))
+        assertTrue(desc.contains("2026秋季学期"))
+        assertTrue(desc.contains(TimetableCalendarSync.SYNC_MARKER))
+    }
+
+    fun testBuildOngoingNotificationContentAllStates() {
+        val empty = sampleConfig(courseCountToday = 0)
+        val emptyContent = TimetableOngoingNotification.buildNotificationContent(empty, LocalDateTime.of(2026, 9, 7, 8, 0))
+        assertTrue(emptyContent.title.contains("尚未导入"))
+
+        // Monday 2026-09-07 has 2 classes (08:00-09:40, 10:00-11:40)
+        val cfg = sampleConfig(courseCountToday = 2, dayOfWeek = 1)
+        val upcoming = TimetableOngoingNotification.buildNotificationContent(cfg, LocalDateTime.of(2026, 9, 7, 7, 45))
+        assertTrue(upcoming.title.contains("15分后"))
+        assertTrue(upcoming.expandedText.contains("08:00-09:40"))
+        assertTrue(upcoming.expandedText.contains("10:00-11:40"))
+
+        val ongoing = TimetableOngoingNotification.buildNotificationContent(cfg, LocalDateTime.of(2026, 9, 7, 8, 30))
+        assertTrue(ongoing.title.contains("上课中"))
+
+        val afterLast = TimetableOngoingNotification.buildNotificationContent(cfg, LocalDateTime.of(2026, 9, 7, 20, 0))
+        assertTrue(afterLast.title.contains("明日预告"))
+
+        // Tuesday 2026-09-08 has no classes
+        val freeDay = TimetableOngoingNotification.buildNotificationContent(cfg, LocalDateTime.of(2026, 9, 8, 9, 0))
+        assertTrue(freeDay.title.contains("今日无课"))
+    }
+
+    fun testPreviewDrawablesLoadAsBitmaps() {
+        val res = instrumentation.targetContext.resources
+        val todayBmp = BitmapFactory.decodeResource(res, R.drawable.widget_preview_timetable_today)
+        assertNotNull(todayBmp)
+        assertTrue(todayBmp.width >= 320 && todayBmp.height >= 160)
+        todayBmp.recycle()
+
+        val weekBmp = BitmapFactory.decodeResource(res, R.drawable.widget_preview_timetable_week)
+        assertNotNull(weekBmp)
+        assertTrue(weekBmp.width >= 320 && weekBmp.height >= 320)
+        weekBmp.recycle()
     }
 }

@@ -1,8 +1,14 @@
 package ai.pa.android.local
 
+import android.Manifest
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.app.NotificationManagerCompat
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -66,8 +72,11 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.time.Instant
 import java.time.LocalDate
 import java.time.LocalDateTime
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import java.time.temporal.ChronoUnit
 
 @Composable
@@ -229,6 +238,7 @@ internal fun TimetableScreen(
     val store = remember(context) { TimetableStore(context) }
     val version by TimetableBus.version.collectAsState()
     val pinVersion by TimetableWidgetPinBus.version.collectAsState()
+    val bridgeVersion by TimetableDesktopStateBus.version.collectAsState()
     val config = remember(version) { store.load() }
     val today = remember { LocalDate.now() }
     val realCurrentWeek = remember(config.startDate) {
@@ -253,8 +263,12 @@ internal fun TimetableScreen(
     val placementStatus = remember(context, pinVersion, resumeTick, version) {
         TimetableWidgets.placementStatus(context)
     }
+    val bridgeSnapshot = remember(context, bridgeVersion, resumeTick, version) {
+        TimetableDesktopPrefs.loadSnapshot(context)
+    }
 
     var notice by remember { mutableStateOf<String?>(null) }
+    var calendarSyncing by remember { mutableStateOf(false) }
     var importPreview by remember { mutableStateOf<TimetableConfig?>(null) }
     var editingCourse by remember { mutableStateOf<TimetableCourseEntry?>(null) }
     var showAddDialog by remember { mutableStateOf(false) }
@@ -266,6 +280,42 @@ internal fun TimetableScreen(
     var previewWeekMode by remember { mutableStateOf(false) }
     var exportedAsset by remember { mutableStateOf<AttachmentAsset?>(null) }
     val scope = rememberCoroutineScope()
+
+    fun runCalendarSync() {
+        if (calendarSyncing) return
+        calendarSyncing = true
+        scope.launch {
+            val res = withContext(Dispatchers.IO) {
+                TimetableCalendarSync.syncToSystemCalendar(context, config, today)
+            }
+            calendarSyncing = false
+            res.onSuccess { s ->
+                notice = "已同步第${s.startWeek}–${s.endWeek}周共 ${s.insertedCount} 节课程至系统日历「${s.calendarName}」（已清理旧标记 ${s.deletedCount} 条）。现在可在 vivo 桌面长按空白处 → 原子组件 → 添加系统自带「日程」组件即可显示课表。"
+            }.onFailure { err ->
+                notice = "同步系统日历失败：${err.message ?: "请检查系统日历权限与本地日历账户"}"
+            }
+        }
+    }
+
+    val calendarPermLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions(),
+    ) { grants ->
+        if (grants.values.all { it }) {
+            runCalendarSync()
+        } else {
+            notice = "需要系统日历读写权限，才能把课表同步到 vivo 官方「日程」桌面组件。"
+        }
+    }
+
+    val notifPermLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (granted) {
+            notice = TimetableOngoingNotification.setEnabled(context, true).second
+        } else {
+            notice = "未授予通知权限，无法在通知栏与锁屏常驻显示课表。"
+        }
+    }
 
     LaunchedEffect(pendingPinWatch, placementStatus) {
         val (wMode, before) = pendingPinWatch ?: return@LaunchedEffect
@@ -509,6 +559,144 @@ internal fun TimetableScreen(
                 today = today,
                 onCourseClick = { editingCourse = it },
             )
+        }
+
+        // Vivo-proof Desktop Calendar Sync & Ongoing Lockscreen Notification Card
+        Surface(
+            color = TodayPalette.CardPure,
+            shape = RoundedCornerShape(16.dp),
+            border = BorderStroke(1.dp, TodayPalette.BorderSubtle),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    "vivo / 桌面稳妥显示：系统日历 + 通知栏/锁屏",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = TodayPalette.Ink,
+                )
+                Text(
+                    "如果 vivo OriginOS（含抽屉模式）拦截自装应用桌面组件，下面两种方式 100% 不受系统商店白名单限制：",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = TodayPalette.Muted,
+                )
+
+                // Section A: System Calendar Sync
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        "① 同步到系统日历（配合 vivo 官方「日程」原子组件）",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        color = TodayPalette.Ink,
+                    )
+                    Text(
+                        "仅同步本学期当前周到结束周的课程（不附加日历响铃，避免重复打扰），重同步会自动去重替换；同步后直接从桌面「原子组件」添加系统自带「日程」组件即可。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TodayPalette.InkSecondary,
+                    )
+                    val syncStatusText = if (bridgeSnapshot.lastCalendarSyncCount > 0 && bridgeSnapshot.lastCalendarSyncAtMs > 0L) {
+                        val timeText = remember(bridgeSnapshot.lastCalendarSyncAtMs) {
+                            Instant.ofEpochMilli(bridgeSnapshot.lastCalendarSyncAtMs)
+                                .atZone(ZoneId.systemDefault())
+                                .format(DateTimeFormatter.ofPattern("MM-dd HH:mm"))
+                        }
+                        "最近同步：$timeText · 已写入 ${bridgeSnapshot.lastCalendarSyncCount} 节至「${bridgeSnapshot.lastCalendarName.ifBlank { "系统日历" }}」"
+                    } else {
+                        "尚未同步到系统日历"
+                    }
+                    Text(
+                        syncStatusText,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (bridgeSnapshot.lastCalendarSyncCount > 0) TodayPalette.Success.text else TodayPalette.Muted,
+                    )
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = {
+                                if (TimetableCalendarSync.hasCalendarPermissions(context)) {
+                                    runCalendarSync()
+                                } else {
+                                    calendarPermLauncher.launch(
+                                        arrayOf(Manifest.permission.READ_CALENDAR, Manifest.permission.WRITE_CALENDAR),
+                                    )
+                                }
+                            },
+                            enabled = !calendarSyncing && config.courses.isNotEmpty(),
+                            modifier = Modifier.weight(1f),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                        ) {
+                            Text(if (calendarSyncing) "正在同步..." else "同步本学期到系统日历", fontSize = 12.sp)
+                        }
+                        if (bridgeSnapshot.lastCalendarSyncCount > 0) {
+                            OutlinedButton(
+                                onClick = {
+                                    if (!TimetableCalendarSync.hasCalendarPermissions(context)) {
+                                        notice = "需要日历权限才能清理已同步的课程日程。"
+                                        return@OutlinedButton
+                                    }
+                                    scope.launch {
+                                        val res = withContext(Dispatchers.IO) { TimetableCalendarSync.clearSyncedEvents(context) }
+                                        res.onSuccess { n ->
+                                            notice = "已清空个人助理写入系统日历的 $n 条课程日程（未改动任何个人日程）。"
+                                        }.onFailure { err ->
+                                            notice = "清空失败：${err.message ?: "请检查日历权限"}"
+                                        }
+                                    }
+                                },
+                                enabled = !calendarSyncing,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                            ) {
+                                Text("清空已同步", fontSize = 12.sp)
+                            }
+                        }
+                    }
+                }
+
+                HorizontalDivider(color = TodayPalette.BorderSubtle)
+
+                // Section B: Ongoing Lockscreen / Notification Shade Card
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(Modifier.weight(1f).padding(end = 8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            "② 通知栏 / 锁屏常驻今日课表",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold,
+                            color = TodayPalette.Ink,
+                        )
+                        Text(
+                            "静音无震动展示下节课时间与教室，下拉通知栏或锁屏即可查看，上下课准点自动切换。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TodayPalette.Muted,
+                        )
+                    }
+                    Switch(
+                        checked = bridgeSnapshot.ongoingEnabled,
+                        onCheckedChange = { checked ->
+                            if (checked) {
+                                val notifEnabled = NotificationManagerCompat.from(context).areNotificationsEnabled()
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !notifEnabled) {
+                                    notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                } else {
+                                    val (ok, msg) = TimetableOngoingNotification.setEnabled(context, true)
+                                    notice = msg
+                                    if (!ok) {
+                                        val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                                            putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+                                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                        }
+                                        runCatching { context.startActivity(intent) }
+                                    }
+                                }
+                            } else {
+                                notice = TimetableOngoingNotification.setEnabled(context, false).second
+                            }
+                        },
+                    )
+                }
+            }
         }
 
         // Desktop Widget Appearance & 1-Tap Pin Card
@@ -760,29 +948,48 @@ internal fun TimetableScreen(
     }
 
     if (showWidgetGuideDialog) {
+        val isVivo = remember { TimetableWidgets.isVivoFamily() }
         AlertDialog(
             onDismissRequest = { showWidgetGuideDialog = false },
-            title = { Text("桌面小组件添加与权限引导") },
+            title = { Text(if (isVivo) "vivo 抽屉桌面与小组件引导" else "桌面小组件添加与权限引导") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     guideReason?.let { reason ->
                         Text(reason, style = MaterialTheme.typography.bodySmall, color = TodayPalette.Primary)
                     }
-                    Text(
-                        "在小米 HyperOS / MIUI、OPPO、vivo、荣耀等系统上，App 内一键添加需要允许「桌面快捷方式」权限；也可以直接从桌面手动拖放：",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = TodayPalette.Ink,
-                    )
-                    Text(
-                        "方式一（授权一键添加）：\n点下方「一键去系统权限设置」→ 权限管理 / 其他权限 → 开启「桌面快捷方式 / 在桌面创建快捷方式 → 始终允许」，返回后再点添加即可。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = TodayPalette.InkSecondary,
-                    )
-                    Text(
-                        "方式二（手机桌面手动添加，100% 可用）：\n1. 回到手机桌面，长按空白处（或双指捏合）点「添加小组件 / 小部件」；\n2. 在列表中找到「个人助理」（小米/HyperOS 请滑到底部点开「Android 小部件 / 经典小组件」）；\n3. 将「今日课表 (4×2)」或「本周课表 (4×4)」拖到桌面。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = TodayPalette.InkSecondary,
-                    )
+                    if (isVivo) {
+                        Text(
+                            "检测到 vivo / iQOO 设备：OriginOS 对未上架应用商店的第三方小组件常会拦截 App 内一键弹窗，且「抽屉模式」从桌面上滑会直接打开应用抽屉。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TodayPalette.Ink,
+                        )
+                        Text(
+                            "抽屉桌面手动找组件步骤：\n1. 回到桌面空白处双指捏合（或长按空白处）→ 点底部「原子组件」→ 一直滑到底部找「应用挂件 / 安卓小部件」→ 个人助理；\n2. 或上滑进入应用抽屉 → 长按「个人助理」图标，看菜单里是否有「小工具 / 组件」。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TodayPalette.InkSecondary,
+                        )
+                        Text(
+                            "最稳妥替代方案（推荐）：\n若原子组件库仍找不到，可点击本页上方的「同步本学期到系统日历」后拖入系统自带的「日程」原子组件，并开启「通知栏 / 锁屏常驻今日课表」。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TodayPalette.Primary,
+                        )
+                    } else {
+                        Text(
+                            "在小米 HyperOS / MIUI、OPPO、vivo、荣耀等系统上，App 内一键添加需要允许「桌面快捷方式」权限；也可以直接从桌面手动拖放：",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TodayPalette.Ink,
+                        )
+                        Text(
+                            "方式一（授权一键添加）：\n点下方「一键去系统权限设置」→ 权限管理 / 其他权限 → 开启「桌面快捷方式 / 在桌面创建快捷方式 → 始终允许」，返回后再点添加即可。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TodayPalette.InkSecondary,
+                        )
+                        Text(
+                            "方式二（手机桌面手动添加，100% 可用）：\n1. 回到手机桌面，长按空白处（或双指捏合）点「添加小组件 / 小部件」；\n2. 在列表中找到「个人助理」（小米/HyperOS 请滑到底部点开「Android 小部件 / 经典小组件」）；\n3. 将「今日课表 (4×2)」或「本周课表 (4×4)」拖到桌面。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TodayPalette.InkSecondary,
+                        )
+                    }
                 }
             },
             confirmButton = {
