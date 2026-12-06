@@ -3,8 +3,12 @@ package ai.pa.android.local
 import ai.pa.android.R
 import android.graphics.BitmapFactory
 import android.test.InstrumentationTestCase
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import java.time.LocalDate
 import java.time.LocalDateTime
+import java.time.LocalTime
 import java.time.ZoneId
 import java.time.ZonedDateTime
 
@@ -228,5 +232,117 @@ class TimetableWidgetsTest : InstrumentationTestCase() {
         assertNotNull(weekBmp)
         assertTrue(weekBmp.width >= 320 && weekBmp.height >= 320)
         weekBmp.recycle()
+    }
+
+    private fun todoRow(
+        id: String,
+        title: String,
+        dueAt: String = "",
+        due: String = "",
+        status: String = "pending",
+    ): JsonObject = buildJsonObject {
+        put("id", id)
+        put("title", title)
+        put("due_at", dueAt)
+        put("due", due)
+        put("status", status)
+    }
+
+    fun testTodoPlannerBucketsTimedAllDayOverdueAndUndated() {
+        val raw = listOf(
+            todoRow("t_done", "已完成任务", dueAt = "2026-09-07 15:00", status = "done"),
+            todoRow("t_timed_late", "提交实验报告", dueAt = "2026-09-07 18:30"),
+            todoRow("t_timed_early", "教务网选课", dueAt = "2026-09-07 09:50"),
+            todoRow("t_allday", "取快递", dueAt = "2026-09-07"),
+            todoRow("t_overdue_day", "补签实验课", dueAt = "2026-09-05"),
+            todoRow("t_overdue_time", "早间晨会", dueAt = "2026-09-07 08:15"),
+            todoRow("t_undated", "整理高数笔记"),
+        )
+        val today = LocalDate.of(2026, 9, 7)
+        val nowTime = LocalTime.of(9, 0)
+        val parsed = TimetableTodoPlanner.parsePendingTodos(raw, today, nowTime)
+
+        assertEquals(6, parsed.size)
+        val weekDates = (1..7).map { today.plusDays((it - 1).toLong()) }.toSet()
+        val plan = TimetableTodoPlanner.planForDayAndWeek(parsed, today, weekDates)
+
+        assertEquals(listOf("t_timed_early", "t_timed_late"), plan.timedForDate.map { it.id })
+        assertEquals(listOf("t_allday"), plan.allDayForDate.map { it.id })
+        assertEquals(listOf("t_overdue_day", "t_overdue_time"), plan.overdue.map { it.id })
+        assertEquals(listOf("t_undated"), plan.undated.map { it.id })
+        assertFalse(plan.calendarEligible.any { it.id == "t_undated" })
+        assertEquals(5, plan.calendarEligible.size)
+        assertTrue(plan.weekDated[today].orEmpty().any { it.id == "t_overdue_day" })
+    }
+
+    fun testTodoCalendarDescriptionAndRefreshScheduleIncludeTimedTodos() {
+        val zone = ZoneId.of("Asia/Shanghai")
+        val emptyCourses = sampleConfig(courseCountToday = 0)
+        val raw = listOf(
+            todoRow("t1", "组会汇报", dueAt = "2026-09-07 14:30"),
+        )
+        val now = ZonedDateTime.of(2026, 9, 7, 13, 50, 0, 0, zone)
+        val nextMillis = TimetableWidgets.computeNextWidgetRefreshAtMillis(emptyCourses, now, raw)
+        assertNotNull(nextMillis)
+        // 40 minutes before 14:30 -> 10-min countdown step tick at 14:00
+        assertEquals(ZonedDateTime.of(2026, 9, 7, 14, 0, 0, 0, zone).toInstant().toEpochMilli(), nextMillis)
+
+        val item = TimetableTodoPlanner.parsePendingTodos(raw, LocalDate.of(2026, 9, 7), LocalTime.of(13, 50), zone).first()
+        val desc = TimetableCalendarSync.buildTodoCalendarEventDescription(item)
+        assertTrue(desc.contains("14:30"))
+        assertTrue(desc.contains(TimetableCalendarSync.TODO_SYNC_MARKER))
+    }
+
+    fun testOngoingNotificationInterleavesCoursesAndTodos() {
+        val cfg = sampleConfig(courseCountToday = 2, dayOfWeek = 1)
+        val raw = listOf(
+            todoRow("t1", "交作业", dueAt = "2026-09-07 09:50"),
+            todoRow("t2", "补交问卷", dueAt = "2026-09-06"),
+            todoRow("t3", "买电池"),
+        )
+        val content = TimetableOngoingNotification.buildNotificationContent(
+            cfg,
+            LocalDateTime.of(2026, 9, 7, 7, 45),
+            rawTodos = raw,
+        )
+        assertTrue(content.summaryText.contains("3项待办"))
+        assertTrue(content.expandedText.contains("08:00-09:40"))
+        assertTrue(content.expandedText.contains("[待办 09:50] 交作业"))
+        assertTrue(content.expandedText.contains("[逾期 9/6] 补交问卷"))
+        assertTrue(content.expandedText.contains("[待办] 买电池"))
+
+        // Course-free Tuesday with timed todo should highlight todo directly
+        val tuesday = TimetableOngoingNotification.buildNotificationContent(
+            cfg,
+            LocalDateTime.of(2026, 9, 8, 9, 0),
+            rawTodos = listOf(todoRow("t4", "看牙医", dueAt = "2026-09-08 14:00")),
+        )
+        assertTrue(tuesday.title.contains("待办(1)：看牙医"))
+        assertTrue(tuesday.expandedText.contains("[待办 14:00] 看牙医"))
+    }
+
+    fun testRenderTodayAndWeekBitmapsWithTodos() {
+        val base = sampleConfig(courseCountToday = 2, dayOfWeek = 1)
+        val raw = listOf(
+            todoRow("t1", "提交报告", dueAt = "2026-09-07 12:30"),
+            todoRow("t2", "实验室签字", dueAt = "2026-09-06"),
+            todoRow("t3", "晚间复习", dueAt = "2026-09-09 19:00"),
+            todoRow("t4", "借书还书"),
+        )
+        val now = LocalDateTime.of(2026, 9, 7, 8, 20)
+        val today = LocalDate.of(2026, 9, 7)
+
+        for (theme in listOf("light", "dark", "glass")) {
+            val themed = base.copy(widgetTheme = theme)
+            val todayBmp = TimetableWidgets.renderTodayBitmap(themed, 820, 460, now, rawTodos = raw)
+            assertEquals(820, todayBmp.width)
+            assertEquals(460, todayBmp.height)
+            todayBmp.recycle()
+
+            val weekBmp = TimetableWidgets.renderWeekBitmap(themed, 640, 650, today, rawTodos = raw)
+            assertEquals(640, weekBmp.width)
+            assertEquals(650, weekBmp.height)
+            weekBmp.recycle()
+        }
     }
 }

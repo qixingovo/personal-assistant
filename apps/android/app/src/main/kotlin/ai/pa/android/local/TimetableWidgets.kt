@@ -26,10 +26,13 @@ import android.widget.RemoteViews
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.serialization.json.JsonObject
 import java.time.LocalDate
 import java.time.LocalDateTime
+import java.time.LocalTime
 import java.time.ZonedDateTime
 import java.time.temporal.ChronoUnit
+import kotlin.math.abs
 import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
@@ -246,23 +249,26 @@ internal object TimetableWidgets {
         )
     }
 
-    fun refreshAll(context: Context) {
+    fun refreshAll(context: Context, preloadedTodos: List<JsonObject>? = null) {
         val appContext = context.applicationContext ?: context
-        val mgr = runCatching { AppWidgetManager.getInstance(appContext) }.getOrNull() ?: return
-        val todayIds = runCatching {
-            mgr.getAppWidgetIds(ComponentName(appContext, TimetableTodayWidgetProvider::class.java))
-        }.getOrDefault(IntArray(0))
-        if (todayIds.isNotEmpty()) {
-            updateTodayWidgets(appContext, mgr, todayIds)
+        val todos = preloadedTodos ?: TimetableTodoPlanner.loadPendingTodos(appContext)
+        val mgr = runCatching { AppWidgetManager.getInstance(appContext) }.getOrNull()
+        if (mgr != null) {
+            val todayIds = runCatching {
+                mgr.getAppWidgetIds(ComponentName(appContext, TimetableTodayWidgetProvider::class.java))
+            }.getOrDefault(IntArray(0))
+            if (todayIds.isNotEmpty()) {
+                updateTodayWidgets(appContext, mgr, todayIds, todos)
+            }
+            val weekIds = runCatching {
+                mgr.getAppWidgetIds(ComponentName(appContext, TimetableWeekWidgetProvider::class.java))
+            }.getOrDefault(IntArray(0))
+            if (weekIds.isNotEmpty()) {
+                updateWeekWidgets(appContext, mgr, weekIds, todos)
+            }
         }
-        val weekIds = runCatching {
-            mgr.getAppWidgetIds(ComponentName(appContext, TimetableWeekWidgetProvider::class.java))
-        }.getOrDefault(IntArray(0))
-        if (weekIds.isNotEmpty()) {
-            updateWeekWidgets(appContext, mgr, weekIds)
-        }
-        runCatching { TimetableOngoingNotification.syncIfEnabled(appContext) }
-        scheduleNextAutoRefresh(appContext)
+        runCatching { TimetableOngoingNotification.syncIfEnabled(appContext, todos) }
+        scheduleNextAutoRefresh(appContext, todos)
     }
 
     fun requestPinWidget(context: Context, weekMode: Boolean): PinRequestResult {
@@ -300,7 +306,8 @@ internal object TimetableWidgets {
             if (weekMode) TimetableWeekWidgetProvider::class.java else TimetableTodayWidgetProvider::class.java,
         )
         val config = TimetableStore(appContext).load()
-        val previewRv = buildPreviewRemoteViews(appContext, config, weekMode)
+        val todos = TimetableTodoPlanner.loadPendingTodos(appContext)
+        val previewRv = buildPreviewRemoteViews(appContext, config, weekMode, rawTodos = todos)
         val extras = Bundle().apply {
             putParcelable(AppWidgetManager.EXTRA_APPWIDGET_PREVIEW, previewRv)
         }
@@ -375,6 +382,7 @@ internal object TimetableWidgets {
         context: Context,
         config: TimetableConfig,
         weekMode: Boolean,
+        rawTodos: List<JsonObject> = emptyList(),
     ): RemoteViews {
         val layoutId = if (weekMode) R.layout.widget_timetable_week else R.layout.widget_timetable_today
         val density = context.resources.displayMetrics.density
@@ -384,9 +392,9 @@ internal object TimetableWidgets {
             computeWidgetBitmapSize(320, 175, density, 320, 175, MAX_PREVIEW_BITMAP_PIXELS)
         }
         val bmp = if (weekMode) {
-            renderWeekBitmap(config, w, h)
+            renderWeekBitmap(config, w, h, rawTodos = rawTodos)
         } else {
-            renderTodayBitmap(config, w, h)
+            renderTodayBitmap(config, w, h, rawTodos = rawTodos)
         }
         return RemoteViews(context.packageName, layoutId).apply {
             setViewVisibility(R.id.widget_placeholder, View.GONE)
@@ -398,6 +406,7 @@ internal object TimetableWidgets {
         config: TimetableConfig,
         weekMode: Boolean,
         density: Float = 2.4f,
+        rawTodos: List<JsonObject> = emptyList(),
     ): Bitmap {
         val (w, h) = if (weekMode) {
             computeWidgetBitmapSize(320, 310, density, 320, 310, MAX_PREVIEW_BITMAP_PIXELS)
@@ -405,14 +414,20 @@ internal object TimetableWidgets {
             computeWidgetBitmapSize(340, 185, density, 340, 185, MAX_PREVIEW_BITMAP_PIXELS)
         }
         return if (weekMode) {
-            renderWeekBitmap(config, w, h)
+            renderWeekBitmap(config, w, h, rawTodos = rawTodos)
         } else {
-            renderTodayBitmap(config, w, h)
+            renderTodayBitmap(config, w, h, rawTodos = rawTodos)
         }
     }
 
-    fun updateTodayWidgets(context: Context, mgr: AppWidgetManager, ids: IntArray) {
+    fun updateTodayWidgets(
+        context: Context,
+        mgr: AppWidgetManager,
+        ids: IntArray,
+        preloadedTodos: List<JsonObject>? = null,
+    ) {
         val config = TimetableStore(context).load()
+        val todos = preloadedTodos ?: TimetableTodoPlanner.loadPendingTodos(context)
         val density = context.resources.displayMetrics.density
         for (id in ids) {
             val opts = mgr.getAppWidgetOptions(id)
@@ -425,13 +440,19 @@ internal object TimetableWidgets {
                 refreshBase = 42_000,
             ) { maxPixels ->
                 val (w, h) = resolveBitmapSize(opts, density, defaultWdp = 330, defaultHdp = 175, maxPixels = maxPixels)
-                renderTodayBitmap(config, w, h)
+                renderTodayBitmap(config, w, h, rawTodos = todos)
             }
         }
     }
 
-    fun updateWeekWidgets(context: Context, mgr: AppWidgetManager, ids: IntArray) {
+    fun updateWeekWidgets(
+        context: Context,
+        mgr: AppWidgetManager,
+        ids: IntArray,
+        preloadedTodos: List<JsonObject>? = null,
+    ) {
         val config = TimetableStore(context).load()
+        val todos = preloadedTodos ?: TimetableTodoPlanner.loadPendingTodos(context)
         val density = context.resources.displayMetrics.density
         for (id in ids) {
             val opts = mgr.getAppWidgetOptions(id)
@@ -444,7 +465,7 @@ internal object TimetableWidgets {
                 refreshBase = 44_000,
             ) { maxPixels ->
                 val (w, h) = resolveBitmapSize(opts, density, defaultWdp = 330, defaultHdp = 340, maxPixels = maxPixels)
-                renderWeekBitmap(config, w, h)
+                renderWeekBitmap(config, w, h, rawTodos = todos)
             }
         }
     }
@@ -504,10 +525,12 @@ internal object TimetableWidgets {
     internal fun computeNextWidgetRefreshAtMillis(
         config: TimetableConfig,
         now: ZonedDateTime = ZonedDateTime.now(),
+        rawTodos: List<JsonObject> = emptyList(),
     ): Long? {
-        if (config.courses.isEmpty()) return null
-        val minFuture = now.plusSeconds(15)
         val today = now.toLocalDate()
+        val parsedTodos = TimetableTodoPlanner.parsePendingTodos(rawTodos, today, now.toLocalTime(), now.zone)
+        if (config.courses.isEmpty() && parsedTodos.isEmpty()) return null
+        val minFuture = now.plusSeconds(15)
         val candidates = mutableListOf<ZonedDateTime>()
 
         val todaySessions = TimetableCalculator.sessionsForDate(config, today)
@@ -529,6 +552,22 @@ internal object TimetableWidgets {
             }
         }
 
+        for (todo in parsedTodos) {
+            if (todo.bucket == TodoBucket.TIMED && todo.dueDate == today && todo.dueTime != null) {
+                val dueAt = today.atTime(todo.dueTime).atZone(now.zone)
+                if (dueAt.isAfter(minFuture)) {
+                    candidates += dueAt
+                    val minsToDue = ChronoUnit.MINUTES.between(now, dueAt)
+                    if (minsToDue in 11L..65L) {
+                        val stepTick = now.plusMinutes(10).withSecond(0).withNano(0)
+                        if (stepTick.isAfter(minFuture) && stepTick.isBefore(dueAt)) {
+                            candidates += stepTick
+                        }
+                    }
+                }
+            }
+        }
+
         // Always include next-day midnight rollover so day-of-week & tomorrow preview flip cleanly
         val midnightRoll = today.plusDays(1).atTime(0, 1).atZone(now.zone)
         if (midnightRoll.isAfter(minFuture)) {
@@ -538,7 +577,7 @@ internal object TimetableWidgets {
         return candidates.minOfOrNull { it.toInstant().toEpochMilli() }
     }
 
-    fun scheduleNextAutoRefresh(context: Context) {
+    fun scheduleNextAutoRefresh(context: Context, preloadedTodos: List<JsonObject>? = null) {
         val appContext = context.applicationContext ?: context
         val alarmManager = runCatching { appContext.getSystemService(AlarmManager::class.java) }.getOrNull() ?: return
         val status = placementStatus(appContext)
@@ -548,7 +587,8 @@ internal object TimetableWidgets {
             return
         }
         val config = TimetableStore(appContext).load()
-        val triggerAt = computeNextWidgetRefreshAtMillis(config)
+        val todos = preloadedTodos ?: TimetableTodoPlanner.loadPendingTodos(appContext)
+        val triggerAt = computeNextWidgetRefreshAtMillis(config, rawTodos = todos)
         if (triggerAt == null) {
             cancelAutoRefresh(appContext)
             return
@@ -616,11 +656,23 @@ internal object TimetableWidgets {
         return w to h
     }
 
+    private data class TodayWidgetRow(
+        val sortTime: LocalTime,
+        val orderBucket: Int,
+        val title: String,
+        val rightLabel: String,
+        val accentColor: Int,
+        val isHighlighted: Boolean,
+        val tag: String? = null,
+        val tagColor: Int = Color.parseColor("#F59E0B"),
+    )
+
     internal fun renderTodayBitmap(
         config: TimetableConfig,
         w: Int,
         h: Int,
         now: LocalDateTime = LocalDateTime.now(),
+        rawTodos: List<JsonObject> = emptyList(),
     ): Bitmap {
         val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bmp)
@@ -655,20 +707,29 @@ internal object TimetableWidgets {
         val tomorrow = today.plusDays(1)
         val tomorrowSessions = TimetableCalculator.sessionsForDate(config, tomorrow)
 
-        val showTomorrowPreview = todaySessions.isNotEmpty() && highlightSession == null
+        val parsedTodos = TimetableTodoPlanner.parsePendingTodos(rawTodos, today, now.toLocalTime())
+        val todoPlan = TimetableTodoPlanner.planForDayAndWeek(parsedTodos, today)
+        val showTomorrowPreview = todaySessions.isNotEmpty() && highlightSession == null && todoPlan.todayRelevantCount == 0
         val displayDate = if (showTomorrowPreview) tomorrow else today
-        val displayList = if (showTomorrowPreview) tomorrowSessions else todaySessions
-        val headerPrefix = if (showTomorrowPreview) "明日预告" else "今日课程"
+        val displaySessions = if (showTomorrowPreview) tomorrowSessions else todaySessions
+        val headerPrefix = when {
+            showTomorrowPreview -> "明日预告"
+            config.courses.isEmpty() && todoPlan.totalPendingCount > 0 -> "今日待办"
+            else -> "今日日程"
+        }
 
+        val todoSuffix = if (!showTomorrowPreview && todoPlan.totalPendingCount > 0) " · ${todoPlan.totalPendingCount}待办" else ""
         var headerRight = "↻"
-        if (config.courses.isNotEmpty()) {
+        if (config.courses.isNotEmpty() || todoPlan.totalPendingCount > 0) {
             val statusLabel = when {
-                highlightSession != null && isOngoing -> "上课中"
+                highlightSession != null && isOngoing -> "上课中$todoSuffix"
                 highlightSession != null -> {
                     val mins = ChronoUnit.MINUTES.between(now.toLocalTime(), highlightSession.startTime).coerceAtLeast(0L)
-                    if (mins < 60L) "${mins}分后" else "${mins / 60}小时后"
+                    val base = if (mins < 60L) "${mins}分后" else "${mins / 60}小时后"
+                    "$base$todoSuffix"
                 }
                 showTomorrowPreview -> "明日${tomorrowSessions.size}节"
+                todoPlan.totalPendingCount > 0 -> "待办${todoPlan.totalPendingCount}项"
                 else -> "今日无课"
             }
             headerRight = "$statusLabel  ↻"
@@ -697,23 +758,95 @@ internal object TimetableWidgets {
         canvas.drawLine(pad, y, w - pad, y, linePaint)
         y += h * 0.045f
 
-        if (config.courses.isEmpty()) {
-            canvas.drawText("尚未导入课程表，点击导入 WakeUp / .ics", pad, y + subPaint.textSize * 1.4f, subPaint)
+        if (config.courses.isEmpty() && todoPlan.totalPendingCount == 0) {
+            canvas.drawText("尚未导入课表或待办，点击进入设置", pad, y + subPaint.textSize * 1.4f, subPaint)
             return bmp
         }
 
-        if (displayList.isEmpty()) {
-            canvas.drawText("今日全天无课，可点击查看整周课表", pad, y + subPaint.textSize * 1.4f, subPaint)
+        val rows = mutableListOf<TodayWidgetRow>()
+        val orderedSessions = if (!showTomorrowPreview && highlightSession != null) {
+            val idx = displaySessions.indexOfFirst { it.entry.id == highlightSession.entry.id }
+            if (idx > 0) displaySessions.drop(idx) else displaySessions
+        } else displaySessions
+
+        for (s in orderedSessions) {
+            val isHi = !showTomorrowPreview && highlightSession?.entry?.id == s.entry.id
+            val dotColor = runCatching { Color.parseColor(pickCourseColorHex(s.entry.name, s.entry.colorHex)) }
+                .getOrDefault(pal.todayHeaderColor)
+            val roomText = if (s.entry.room.isNotBlank()) " · ${s.entry.room}" else ""
+            rows += TodayWidgetRow(
+                sortTime = s.startTime,
+                orderBucket = 0,
+                title = s.entry.name + roomText,
+                rightLabel = "${s.startLabel}-${s.endLabel}",
+                accentColor = dotColor,
+                isHighlighted = isHi,
+                tag = null,
+            )
+        }
+
+        if (!showTomorrowPreview) {
+            val amberColor = Color.parseColor("#F59E0B")
+            val roseColor = Color.parseColor("#EF4444")
+            val tealColor = Color.parseColor("#0EA5E9")
+            for (t in todoPlan.timedForDate) {
+                rows += TodayWidgetRow(
+                    sortTime = t.dueTime ?: LocalTime.MAX,
+                    orderBucket = 0,
+                    title = t.title,
+                    rightLabel = t.dueLabel,
+                    accentColor = amberColor,
+                    isHighlighted = false,
+                    tag = "待办",
+                    tagColor = amberColor,
+                )
+            }
+            for (t in todoPlan.overdue) {
+                rows += TodayWidgetRow(
+                    sortTime = t.dueTime ?: LocalTime.MIN,
+                    orderBucket = 1,
+                    title = t.title,
+                    rightLabel = t.dueLabel,
+                    accentColor = roseColor,
+                    isHighlighted = false,
+                    tag = "逾期",
+                    tagColor = roseColor,
+                )
+            }
+            for (t in todoPlan.allDayForDate) {
+                rows += TodayWidgetRow(
+                    sortTime = LocalTime.MAX,
+                    orderBucket = 2,
+                    title = t.title,
+                    rightLabel = t.dueLabel,
+                    accentColor = amberColor,
+                    isHighlighted = false,
+                    tag = "待办",
+                    tagColor = amberColor,
+                )
+            }
+            for (t in todoPlan.undated) {
+                rows += TodayWidgetRow(
+                    sortTime = LocalTime.MAX,
+                    orderBucket = 3,
+                    title = t.title,
+                    rightLabel = t.dueLabel,
+                    accentColor = tealColor,
+                    isHighlighted = false,
+                    tag = "待办",
+                    tagColor = tealColor,
+                )
+            }
+        }
+
+        if (rows.isEmpty()) {
+            canvas.drawText("今日全天无课无待办，点击查看整周课表", pad, y + subPaint.textSize * 1.4f, subPaint)
             return bmp
         }
 
-        val orderedList = if (!showTomorrowPreview && highlightSession != null) {
-            val idx = displayList.indexOfFirst { it.entry.id == highlightSession.entry.id }
-            if (idx > 0) displayList.drop(idx) else displayList
-        } else displayList
-
-        val hasOverflow = orderedList.size > 4
-        val maxRows = if (hasOverflow) 3 else orderedList.size
+        val sortedRows = rows.sortedWith(compareBy<TodayWidgetRow> { it.orderBucket }.thenBy { it.sortTime })
+        val hasOverflow = sortedRows.size > 4
+        val maxRows = if (hasOverflow) 3 else sortedRows.size
         val footerReserve = if (hasOverflow) h * 0.11f else 0f
         val availH = (h - y - pad - footerReserve).coerceAtLeast(40f)
         val rowGap = h * 0.032f
@@ -729,50 +862,64 @@ internal object TimetableWidgets {
         val rowTimePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
             textSize = (rowH * 0.35f).coerceIn(10f, 24f)
         }
+        val rowTagPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            textSize = (rowH * 0.28f).coerceIn(9f, 18f)
+            typeface = Typeface.DEFAULT_BOLD
+        }
 
         for (i in 0 until maxRows) {
-            val s = orderedList[i]
-            val isHi = !showTomorrowPreview && highlightSession?.entry?.id == s.entry.id
+            val item = sortedRows[i]
             val rect = RectF(pad, y, w - pad, y + rowH)
             val cardPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = if (isHi) pal.accentBgColor else pal.rowBgColor
+                color = if (item.isHighlighted) pal.accentBgColor else pal.rowBgColor
             }
             canvas.drawRoundRect(rect, rowRadius, rowRadius, cardPaint)
 
-            val dotColor = runCatching { Color.parseColor(pickCourseColorHex(s.entry.name, s.entry.colorHex)) }
-                .getOrDefault(pal.todayHeaderColor)
             val barW = (w * 0.011f).coerceIn(4f, 8f)
             val barInset = (rowH * 0.16f).coerceIn(5f, 10f)
             val barRect = RectF(rect.left + barInset * 0.8f, rect.top + barInset, rect.left + barInset * 0.8f + barW, rect.bottom - barInset)
-            canvas.drawRoundRect(barRect, barW * 0.5f, barW * 0.5f, Paint(Paint.ANTI_ALIAS_FLAG).apply { color = dotColor })
+            canvas.drawRoundRect(barRect, barW * 0.5f, barW * 0.5f, Paint(Paint.ANTI_ALIAS_FLAG).apply { color = item.accentColor })
 
-            val timeText = "${s.startLabel}-${s.endLabel}"
-            rowTimePaint.color = if (isHi) pal.todayHeaderColor else pal.subColor
-            rowTimePaint.typeface = if (isHi) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
-            val timeW = rowTimePaint.measureText(timeText)
+            rowTimePaint.color = if (item.isHighlighted) pal.todayHeaderColor else if (item.tag == "逾期") item.tagColor else pal.subColor
+            rowTimePaint.typeface = if (item.isHighlighted || item.tag == "逾期") Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+            val timeW = rowTimePaint.measureText(item.rightLabel)
             val fm = rowTitlePaint.fontMetrics
             val textBaseY = rect.centerY() - (fm.ascent + fm.descent) / 2f
 
-            val leftMargin = barRect.right + (w * 0.022f).coerceIn(8f, 16f)
+            var leftX = barRect.right + (w * 0.020f).coerceIn(8f, 16f)
+            if (item.tag != null) {
+                val tagTextW = rowTagPaint.measureText(item.tag)
+                val tagPadH = (w * 0.012f).coerceIn(6f, 12f)
+                val tagW = tagTextW + tagPadH * 2f
+                val tagH = (rowH * 0.54f).coerceIn(16f, 34f)
+                val tagTop = rect.centerY() - tagH / 2f
+                val tagRect = RectF(leftX, tagTop, leftX + tagW, tagTop + tagH)
+                canvas.drawRoundRect(tagRect, tagH * 0.35f, tagH * 0.35f, Paint(Paint.ANTI_ALIAS_FLAG).apply { color = item.tagColor })
+                val tagFm = rowTagPaint.fontMetrics
+                val tagBaseY = tagRect.centerY() - (tagFm.ascent + tagFm.descent) / 2f
+                canvas.drawText(item.tag, tagRect.left + tagPadH, tagBaseY, rowTagPaint)
+                leftX = tagRect.right + (w * 0.016f).coerceIn(6f, 12f)
+            }
+
             val rightMargin = (w * 0.025f).coerceIn(10f, 18f)
-            val roomText = if (s.entry.room.isNotBlank()) " · ${s.entry.room}" else ""
-            val maxCourseW = (rect.right - rightMargin - timeW - leftMargin - 12f).coerceAtLeast(60f)
-            val courseLabel = TextUtils.ellipsize(s.entry.name + roomText, rowTitlePaint, maxCourseW, TextUtils.TruncateAt.END).toString()
-            canvas.drawText(courseLabel, leftMargin, textBaseY, rowTitlePaint)
+            val maxCourseW = (rect.right - rightMargin - timeW - leftX - 12f).coerceAtLeast(50f)
+            val titleText = TextUtils.ellipsize(item.title, rowTitlePaint, maxCourseW, TextUtils.TruncateAt.END).toString()
+            canvas.drawText(titleText, leftX, textBaseY, rowTitlePaint)
 
             val timeFm = rowTimePaint.fontMetrics
             val timeBaseY = rect.centerY() - (timeFm.ascent + timeFm.descent) / 2f
-            canvas.drawText(timeText, rect.right - rightMargin - timeW, timeBaseY, rowTimePaint)
+            canvas.drawText(item.rightLabel, rect.right - rightMargin - timeW, timeBaseY, rowTimePaint)
             y += rowH + rowGap
         }
 
         if (hasOverflow) {
-            val overflowCount = orderedList.size - maxRows
+            val overflowCount = sortedRows.size - maxRows
             val footerPaint = TextPaint(subPaint).apply {
                 color = pal.todayHeaderColor
                 textSize = (h * 0.052f).coerceIn(11f, 21f)
             }
-            val footerText = "还有 $overflowCount 节课，点击查看全部 ›"
+            val footerText = "还有 $overflowCount 项安排，点击查看全部 ›"
             val fW = footerPaint.measureText(footerText)
             canvas.drawText(footerText, (w - fW) / 2f, h - pad * 0.55f, footerPaint)
         }
@@ -780,11 +927,28 @@ internal object TimetableWidgets {
         return bmp
     }
 
+    private fun mapTimeToSectionNode(config: TimetableConfig, time: LocalTime, maxNodes: Int): Int {
+        val slots = config.timeSlots.ifEmpty { defaultTimetableTimeSlots() }
+        var bestNode = 1
+        var bestDiff = Long.MAX_VALUE
+        for (slot in slots) {
+            val n = slot.node.coerceIn(1, maxNodes)
+            val start = TimetableCalculator.parseFlexibleTime(slot.startTime) ?: continue
+            val diff = abs(ChronoUnit.MINUTES.between(start, time))
+            if (diff < bestDiff) {
+                bestDiff = diff
+                bestNode = n
+            }
+        }
+        return bestNode.coerceIn(1, maxNodes)
+    }
+
     internal fun renderWeekBitmap(
         config: TimetableConfig,
         w: Int,
         h: Int,
         today: LocalDate = LocalDate.now(),
+        rawTodos: List<JsonObject> = emptyList(),
     ): Bitmap {
         val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bmp)
@@ -811,6 +975,13 @@ internal object TimetableWidgets {
         }
 
         val week = TimetableCalculator.currentWeekNumber(config, today)
+        val days = if (config.showWeekend) 7 else 5
+        val weekDates = (1..days).map { TimetableCalculator.dateFor(config, week, it) }
+        val parsedTodos = TimetableTodoPlanner.parsePendingTodos(rawTodos, today)
+        val todoPlan = TimetableTodoPlanner.planForDayAndWeek(parsedTodos, today, weekDates.toSet())
+        val weekTodoCount = todoPlan.weekDated.values.sumOf { it.size }
+        val hasFooter = weekTodoCount > 0 || todoPlan.undated.isNotEmpty()
+
         val topBase = pad + headerPaint.textSize
         val titleStr = TextUtils.ellipsize(
             "${config.termName} · 第${week}周",
@@ -823,44 +994,55 @@ internal object TimetableWidgets {
         val refreshPaint = TextPaint(headerPaint).apply { color = pal.todayHeaderColor }
         canvas.drawText(refreshText, w - pad - refreshPaint.measureText(refreshText), topBase, refreshPaint)
 
-        if (config.courses.isEmpty()) {
-            canvas.drawText("尚未导入课程表，点击进入导入", pad, h * 0.5f, smallPaint)
+        if (config.courses.isEmpty() && todoPlan.totalPendingCount == 0) {
+            canvas.drawText("尚未导入课程表或待办，点击进入导入", pad, h * 0.5f, smallPaint)
             return bmp
         }
 
-        val days = if (config.showWeekend) 7 else 5
         val nodes = config.maxNodes.coerceIn(8, 14)
         val gridTop = topBase + h * 0.025f
         val dayHeaderH = h * 0.072f
+        val footerH = if (hasFooter) h * 0.062f else 0f
         val timeColW = w * 0.078f
         val gridW = w - pad * 2 - timeColW
         val colW = gridW / days.toFloat()
         val bodyTop = gridTop + dayHeaderH
-        val bodyH = h - bodyTop - pad
+        val bodyH = (h - bodyTop - pad - footerH).coerceAtLeast(80f)
         val rowH = bodyH / nodes.toFloat()
 
         // Day headers & today column highlight
         val todayDow = today.dayOfWeek.value
+        val amberBadgeColor = Color.parseColor("#F59E0B")
+        val roseBadgeColor = Color.parseColor("#EF4444")
         for (d in 1..days) {
             val cx = timeColW + pad + (d - 1) * colW
-            val isToday = d == todayDow
+            val dDate = weekDates[d - 1]
+            val isToday = dDate == today || d == todayDow
             if (isToday) {
                 canvas.drawRoundRect(
-                    RectF(cx + 1f, gridTop, cx + colW - 1f, h - pad),
+                    RectF(cx + 1f, gridTop, cx + colW - 1f, h - pad - footerH),
                     8f,
                     8f,
                     Paint(Paint.ANTI_ALIAS_FLAG).apply { color = pal.highlightColBg },
                 )
             }
-            val dDate = TimetableCalculator.dateFor(config, week, d)
             val dLabel = weekdayLabelCn(d).replace("周", "")
             val dateNum = "${dDate.monthValue}/${dDate.dayOfMonth}"
             smallPaint.color = if (isToday) pal.todayHeaderColor else pal.titleColor
             smallPaint.typeface = if (isToday) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
             canvas.drawText(dLabel, cx + (colW - smallPaint.measureText(dLabel)) / 2f, gridTop + smallPaint.textSize + 2f, smallPaint)
-            smallPaint.color = if (isToday) pal.todayHeaderColor else pal.subColor
-            smallPaint.typeface = Typeface.DEFAULT
-            canvas.drawText(dateNum, cx + (colW - smallPaint.measureText(dateNum)) / 2f, gridTop + dayHeaderH - 4f, smallPaint)
+
+            val dayTodos = todoPlan.weekDated[dDate].orEmpty()
+            val dateSuffix = if (dayTodos.isNotEmpty()) " ·${dayTodos.size}待" else ""
+            smallPaint.color = when {
+                dayTodos.any { it.isOverdue } -> roseBadgeColor
+                dayTodos.isNotEmpty() -> amberBadgeColor
+                isToday -> pal.todayHeaderColor
+                else -> pal.subColor
+            }
+            smallPaint.typeface = if (dayTodos.isNotEmpty()) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+            val dateText = TextUtils.ellipsize(dateNum + dateSuffix, smallPaint, (colW - 4f).coerceAtLeast(24f), TextUtils.TruncateAt.END).toString()
+            canvas.drawText(dateText, cx + (colW - smallPaint.measureText(dateText)) / 2f, gridTop + dayHeaderH - 4f, smallPaint)
         }
 
         // Section numbers & faint grid dividers
@@ -868,6 +1050,7 @@ internal object TimetableWidgets {
             color = pal.dividerColor
             strokeWidth = (h * 0.002f).coerceIn(1f, 2f)
         }
+        smallPaint.typeface = Typeface.DEFAULT
         for (n in 1..nodes) {
             val ry = bodyTop + (n - 1) * rowH
             canvas.drawLine(pad + timeColW, ry, w - pad, ry, gridLinePaint)
@@ -922,6 +1105,64 @@ internal object TimetableWidgets {
                 canvas.drawText(rStr, rect.left + padX, rect.bottom - 5f, courseRoomPaint)
             }
         }
+
+        // Overlay timed/dated todos onto week columns
+        val todoPillPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            textSize = (colW * 0.175f).coerceIn(8f, 17f)
+            typeface = Typeface.DEFAULT_BOLD
+        }
+        val todoOutlinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = 1.5f
+            color = Color.WHITE
+        }
+        for (d in 1..days) {
+            val dDate = weekDates[d - 1]
+            val dayTodos = todoPlan.weekDated[dDate].orEmpty()
+            var unpositionedOffset = 0
+            for (t in dayTodos) {
+                val targetNode = if (t.dueTime != null) {
+                    mapTimeToSectionNode(config, t.dueTime, nodes)
+                } else {
+                    (1 + unpositionedOffset++).coerceIn(1, nodes)
+                }
+                val left = pad + timeColW + (d - 1) * colW + 3f
+                val right = left + colW - 6f
+                val slotTop = bodyTop + (targetNode - 1) * rowH + 2f
+                val pillH = rowH.coerceAtMost(todoPillPaint.textSize * 1.75f).coerceAtLeast(14f)
+                val rect = RectF(left, slotTop, right, slotTop + pillH)
+                val pillColor = if (t.isOverdue) roseBadgeColor else amberBadgeColor
+                canvas.drawRoundRect(rect, 6f, 6f, Paint(Paint.ANTI_ALIAS_FLAG).apply { color = pillColor })
+                canvas.drawRoundRect(rect, 6f, 6f, todoOutlinePaint)
+                val padX = (colW * 0.05f).coerceIn(2f, 5f)
+                val label = TextUtils.ellipsize("待·${t.title}", todoPillPaint, (rect.width() - padX * 2f).coerceAtLeast(10f), TextUtils.TruncateAt.END).toString()
+                val fm = todoPillPaint.fontMetrics
+                val baseY = rect.centerY() - (fm.ascent + fm.descent) / 2f
+                canvas.drawText(label, rect.left + padX, baseY, todoPillPaint)
+            }
+        }
+
+        if (hasFooter) {
+            val summary = buildString {
+                if (weekTodoCount > 0) append("本周待办 ${weekTodoCount} 项")
+                if (todoPlan.overdue.isNotEmpty()) {
+                    if (isNotEmpty()) append(" · ")
+                    append("含 ${todoPlan.overdue.size} 逾期")
+                }
+                if (todoPlan.undated.isNotEmpty()) {
+                    if (isNotEmpty()) append(" · ")
+                    append("无期限 ${todoPlan.undated.size} 项")
+                }
+            }
+            val footerPaint = TextPaint(smallPaint).apply {
+                color = if (todoPlan.overdue.isNotEmpty()) roseBadgeColor else pal.todayHeaderColor
+                typeface = Typeface.DEFAULT_BOLD
+            }
+            val fText = TextUtils.ellipsize(summary, footerPaint, (w - pad * 2f).coerceAtLeast(60f), TextUtils.TruncateAt.END).toString()
+            canvas.drawText(fText, pad, h - pad * 0.6f, footerPaint)
+        }
+
         return bmp
     }
 }

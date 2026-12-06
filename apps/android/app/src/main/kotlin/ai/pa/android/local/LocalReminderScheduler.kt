@@ -379,6 +379,9 @@ internal object LocalReminderScheduler {
             } else {
                 reminderSettings.saveRegisteredAlarmKeys(emptyList())
             }
+            runCatching {
+                TimetableDesktopSyncCoordinator.onTodosChanged(appContext, snapshot.rows("todos"))
+            }
         } else if (status.notificationsEnabled) {
             scheduled.putAll(candidates)
         }

@@ -266,6 +266,9 @@ internal fun TimetableScreen(
     val bridgeSnapshot = remember(context, bridgeVersion, resumeTick, version) {
         TimetableDesktopPrefs.loadSnapshot(context)
     }
+    val pendingTodos = remember(context, version, resumeTick, bridgeVersion) {
+        TimetableTodoPlanner.loadPendingTodos(context)
+    }
 
     var notice by remember { mutableStateOf<String?>(null) }
     var calendarSyncing by remember { mutableStateOf(false) }
@@ -286,11 +289,11 @@ internal fun TimetableScreen(
         calendarSyncing = true
         scope.launch {
             val res = withContext(Dispatchers.IO) {
-                TimetableCalendarSync.syncToSystemCalendar(context, config, today)
+                TimetableCalendarSync.syncToSystemCalendar(context, config, today, pendingTodos)
             }
             calendarSyncing = false
             res.onSuccess { s ->
-                notice = "已同步第${s.startWeek}–${s.endWeek}周共 ${s.insertedCount} 节课程至系统日历「${s.calendarName}」（已清理旧标记 ${s.deletedCount} 条）。现在可在 vivo 桌面长按空白处 → 原子组件 → 添加系统自带「日程」组件即可显示课表。"
+                notice = "已同步第${s.startWeek}–${s.endWeek}周共 ${s.insertedCount} 节课程与 ${s.todoInsertedCount} 条待办至系统日历「${s.calendarName}」。现在可在 vivo 桌面长按空白处 → 原子组件 → 添加系统自带「日程」组件即可显示课表与待办。"
             }.onFailure { err ->
                 notice = "同步系统日历失败：${err.message ?: "请检查系统日历权限与本地日历账户"}"
             }
@@ -590,24 +593,27 @@ internal fun TimetableScreen(
                         color = TodayPalette.Ink,
                     )
                     Text(
-                        "仅同步本学期当前周到结束周的课程（不附加日历响铃，避免重复打扰），重同步会自动去重替换；同步后直接从桌面「原子组件」添加系统自带「日程」组件即可。",
+                        "同步本学期课程 + 未完成待办（定时待办写入30分钟日程、全天与逾期待办记为全天日程，均不附带重复响铃；无期限待办不刷屏日历）。",
                         style = MaterialTheme.typography.bodySmall,
                         color = TodayPalette.InkSecondary,
                     )
-                    val syncStatusText = if (bridgeSnapshot.lastCalendarSyncCount > 0 && bridgeSnapshot.lastCalendarSyncAtMs > 0L) {
+                    val totalCalendarItems = bridgeSnapshot.lastCalendarSyncCount + bridgeSnapshot.lastTodoSyncCount
+                    val syncStatusText = if (totalCalendarItems > 0 || bridgeSnapshot.lastCalendarSyncAtMs > 0L) {
                         val timeText = remember(bridgeSnapshot.lastCalendarSyncAtMs) {
-                            Instant.ofEpochMilli(bridgeSnapshot.lastCalendarSyncAtMs)
-                                .atZone(ZoneId.systemDefault())
-                                .format(DateTimeFormatter.ofPattern("MM-dd HH:mm"))
+                            if (bridgeSnapshot.lastCalendarSyncAtMs > 0L) {
+                                Instant.ofEpochMilli(bridgeSnapshot.lastCalendarSyncAtMs)
+                                    .atZone(ZoneId.systemDefault())
+                                    .format(DateTimeFormatter.ofPattern("MM-dd HH:mm"))
+                            } else "刚刚"
                         }
-                        "最近同步：$timeText · 已写入 ${bridgeSnapshot.lastCalendarSyncCount} 节至「${bridgeSnapshot.lastCalendarName.ifBlank { "系统日历" }}」"
+                        "最近同步：$timeText · 已写入 ${bridgeSnapshot.lastCalendarSyncCount} 节课程 · ${bridgeSnapshot.lastTodoSyncCount} 条待办至「${bridgeSnapshot.lastCalendarName.ifBlank { "系统日历" }}」"
                     } else {
                         "尚未同步到系统日历"
                     }
                     Text(
                         syncStatusText,
                         style = MaterialTheme.typography.labelSmall,
-                        color = if (bridgeSnapshot.lastCalendarSyncCount > 0) TodayPalette.Success.text else TodayPalette.Muted,
+                        color = if (totalCalendarItems > 0) TodayPalette.Success.text else TodayPalette.Muted,
                     )
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Button(
@@ -620,23 +626,23 @@ internal fun TimetableScreen(
                                     )
                                 }
                             },
-                            enabled = !calendarSyncing && config.courses.isNotEmpty(),
+                            enabled = !calendarSyncing && (config.courses.isNotEmpty() || pendingTodos.isNotEmpty()),
                             modifier = Modifier.weight(1f),
                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                         ) {
-                            Text(if (calendarSyncing) "正在同步..." else "同步本学期到系统日历", fontSize = 12.sp)
+                            Text(if (calendarSyncing) "正在同步..." else "同步课程与待办到系统日历", fontSize = 12.sp)
                         }
-                        if (bridgeSnapshot.lastCalendarSyncCount > 0) {
+                        if (totalCalendarItems > 0 || bridgeSnapshot.lastCalendarSyncAtMs > 0L) {
                             OutlinedButton(
                                 onClick = {
                                     if (!TimetableCalendarSync.hasCalendarPermissions(context)) {
-                                        notice = "需要日历权限才能清理已同步的课程日程。"
+                                        notice = "需要日历权限才能清理已同步的日程。"
                                         return@OutlinedButton
                                     }
                                     scope.launch {
                                         val res = withContext(Dispatchers.IO) { TimetableCalendarSync.clearSyncedEvents(context) }
                                         res.onSuccess { n ->
-                                            notice = "已清空个人助理写入系统日历的 $n 条课程日程（未改动任何个人日程）。"
+                                            notice = "已清空个人助理写入系统日历的 $n 条课程与待办日程（未改动任何个人日程）。"
                                         }.onFailure { err ->
                                             notice = "清空失败：${err.message ?: "请检查日历权限"}"
                                         }
@@ -648,6 +654,45 @@ internal fun TimetableScreen(
                                 Text("清空已同步", fontSize = 12.sp)
                             }
                         }
+                    }
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(Modifier.weight(1f).padding(end = 8.dp)) {
+                            Text(
+                                "待办变动自动同步到系统日历",
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.Medium,
+                                color = TodayPalette.Ink,
+                            )
+                            Text(
+                                "新增、修改或勾选完成待办时，自动更新 vivo 官方日程组件（需先完成首次同步）。",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = TodayPalette.Muted,
+                            )
+                        }
+                        Switch(
+                            checked = bridgeSnapshot.autoSyncTodosToCalendar,
+                            onCheckedChange = { checked ->
+                                TimetableDesktopPrefs.setAutoSyncTodosToCalendar(context, checked)
+                                if (checked && TimetableDesktopPrefs.hasSyncedCalendarBefore(context) && TimetableCalendarSync.hasCalendarPermissions(context)) {
+                                    scope.launch {
+                                        val res = withContext(Dispatchers.IO) {
+                                            TimetableCalendarSync.syncTodosOnlyToSystemCalendar(context, pendingTodos, today)
+                                        }
+                                        res.onSuccess { (ins, _) ->
+                                            notice = "已开启自动联动，并同步了 $ins 条待办到系统日历。"
+                                        }.onFailure {
+                                            notice = "已开启待办变动自动同步到系统日历。"
+                                        }
+                                    }
+                                } else {
+                                    notice = if (checked) "已开启待办变动自动同步到系统日历。" else "已暂停待办自动同步系统日历（通知栏与桌面组件仍会实时刷新）。"
+                                }
+                            },
+                        )
                     }
                 }
 
@@ -667,7 +712,7 @@ internal fun TimetableScreen(
                             color = TodayPalette.Ink,
                         )
                         Text(
-                            "静音无震动展示下节课时间与教室，下拉通知栏或锁屏即可查看，上下课准点自动切换。",
+                            "静音无震动，同时展示今日课程、定时待办与逾期/未完成待办，下拉通知栏或锁屏即可查看。",
                             style = MaterialTheme.typography.bodySmall,
                             color = TodayPalette.Muted,
                         )
@@ -753,8 +798,8 @@ internal fun TimetableScreen(
                         label = { Text("本周预览", fontSize = 11.sp) },
                     )
                 }
-                val previewBitmap = remember(config, previewWeekMode) {
-                    TimetableWidgets.renderInAppPreviewBitmap(config, previewWeekMode)
+                val previewBitmap = remember(config, previewWeekMode, pendingTodos) {
+                    TimetableWidgets.renderInAppPreviewBitmap(config, previewWeekMode, rawTodos = pendingTodos)
                 }
                 Surface(
                     color = if (config.widgetTheme == "dark") Color(0xFF0F172A) else Color(0xFFEAF1FB),
