@@ -522,6 +522,24 @@ internal object TimetableWidgets {
         )
     }
 
+    private fun appendCountdownStepTick(
+        now: ZonedDateTime,
+        target: ZonedDateTime,
+        minFuture: ZonedDateTime,
+        candidates: MutableList<ZonedDateTime>,
+    ) {
+        val mins = ChronoUnit.MINUTES.between(now, target)
+        val stepMinutes = when (mins) {
+            in 11L..65L -> 10L
+            in 2L..10L -> 5L
+            else -> return
+        }
+        val stepTick = now.plusMinutes(stepMinutes).withSecond(0).withNano(0)
+        if (stepTick.isAfter(minFuture) && stepTick.isBefore(target)) {
+            candidates += stepTick
+        }
+    }
+
     internal fun computeNextWidgetRefreshAtMillis(
         config: TimetableConfig,
         now: ZonedDateTime = ZonedDateTime.now(),
@@ -539,13 +557,7 @@ internal object TimetableWidgets {
             val endAt = today.atTime(session.endTime).atZone(now.zone)
             if (startAt.isAfter(minFuture)) {
                 candidates += startAt
-                val minsToStart = ChronoUnit.MINUTES.between(now, startAt)
-                if (minsToStart in 11L..65L) {
-                    val stepTick = now.plusMinutes(10).withSecond(0).withNano(0)
-                    if (stepTick.isAfter(minFuture) && stepTick.isBefore(startAt)) {
-                        candidates += stepTick
-                    }
-                }
+                appendCountdownStepTick(now, startAt, minFuture, candidates)
             }
             if (endAt.isAfter(minFuture)) {
                 candidates += endAt
@@ -557,13 +569,7 @@ internal object TimetableWidgets {
                 val dueAt = today.atTime(todo.dueTime).atZone(now.zone)
                 if (dueAt.isAfter(minFuture)) {
                     candidates += dueAt
-                    val minsToDue = ChronoUnit.MINUTES.between(now, dueAt)
-                    if (minsToDue in 11L..65L) {
-                        val stepTick = now.plusMinutes(10).withSecond(0).withNano(0)
-                        if (stepTick.isAfter(minFuture) && stepTick.isBefore(dueAt)) {
-                            candidates += stepTick
-                        }
-                    }
+                    appendCountdownStepTick(now, dueAt, minFuture, candidates)
                 }
             }
         }

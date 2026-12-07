@@ -345,4 +345,98 @@ class TimetableWidgetsTest : InstrumentationTestCase() {
             weekBmp.recycle()
         }
     }
+
+    fun testOngoingNotificationLiveCountdownBeforeAndDuringClassAndTodo() {
+        val zone = ZoneId.of("Asia/Shanghai")
+        val cfg = sampleConfig(courseCountToday = 2, dayOfWeek = 1)
+        val raw = listOf(todoRow("t1", "买牛奶", dueAt = "2026-09-07 14:00"))
+
+        // Before first class at 07:45 -> target 08:00 ("距上课")
+        val before = TimetableOngoingNotification.buildNotificationContent(
+            config = cfg,
+            now = LocalDateTime.of(2026, 9, 7, 7, 45),
+            rawTodos = raw,
+            zone = zone,
+        )
+        assertEquals("距上课", before.countdownLabel)
+        assertEquals(ZonedDateTime.of(2026, 9, 7, 8, 0, 0, 0, zone).toInstant().toEpochMilli(), before.countdownTargetMillis)
+        assertEquals("t1", before.quickCompleteTodoId)
+
+        // During first class at 08:30 -> target 09:40 ("距下课")
+        val during = TimetableOngoingNotification.buildNotificationContent(
+            config = cfg,
+            now = LocalDateTime.of(2026, 9, 7, 8, 30),
+            rawTodos = raw,
+            zone = zone,
+        )
+        assertEquals("距下课", during.countdownLabel)
+        assertEquals(ZonedDateTime.of(2026, 9, 7, 9, 40, 0, 0, zone).toInstant().toEpochMilli(), during.countdownTargetMillis)
+
+        // Course-free Tuesday with timed todo at 14:00 -> target 14:00 ("距待办")
+        val tuesdayTodo = TimetableOngoingNotification.buildNotificationContent(
+            config = cfg,
+            now = LocalDateTime.of(2026, 9, 8, 12, 0),
+            rawTodos = listOf(todoRow("t2", "实验室开会", dueAt = "2026-09-08 14:00")),
+            zone = zone,
+        )
+        assertEquals("距待办", tuesdayTodo.countdownLabel)
+        assertEquals(ZonedDateTime.of(2026, 9, 8, 14, 0, 0, 0, zone).toInstant().toEpochMilli(), tuesdayTodo.countdownTargetMillis)
+
+        // With countdown disabled -> null
+        val disabled = TimetableOngoingNotification.buildNotificationContent(
+            config = cfg,
+            now = LocalDateTime.of(2026, 9, 7, 7, 45),
+            rawTodos = raw,
+            displayConfig = OngoingDisplayConfig(showLiveCountdown = false),
+            zone = zone,
+        )
+        assertNull(disabled.countdownTargetMillis)
+        assertEquals("", disabled.countdownLabel)
+    }
+
+    fun testOngoingNotificationDisplayModesAndInboxStyle() {
+        val cfg = sampleConfig(courseCountToday = 2, dayOfWeek = 1)
+        val raw = listOf(
+            todoRow("t1", "交作业", dueAt = "2026-09-07 09:50"),
+            todoRow("t2", "整理资料"),
+        )
+
+        val coursesOnly = TimetableOngoingNotification.buildNotificationContent(
+            config = cfg,
+            now = LocalDateTime.of(2026, 9, 7, 7, 45),
+            rawTodos = raw,
+            displayConfig = OngoingDisplayConfig(displayMode = "courses_only"),
+        )
+        assertNull(coursesOnly.quickCompleteTodoId)
+        assertFalse(coursesOnly.expandedText.contains("交作业"))
+        assertTrue(coursesOnly.inboxLines.size == 2)
+
+        val todosOnly = TimetableOngoingNotification.buildNotificationContent(
+            config = cfg,
+            now = LocalDateTime.of(2026, 9, 7, 7, 45),
+            rawTodos = raw,
+            displayConfig = OngoingDisplayConfig(displayMode = "todos_only"),
+        )
+        assertEquals("t1", todosOnly.quickCompleteTodoId)
+        assertFalse(todosOnly.expandedText.contains("08:00-09:40"))
+        assertTrue(todosOnly.title.contains("待办(2)：交作业"))
+        assertEquals(2, todosOnly.inboxLines.size)
+
+        val hideUndated = TimetableOngoingNotification.buildNotificationContent(
+            config = cfg,
+            now = LocalDateTime.of(2026, 9, 7, 7, 45),
+            rawTodos = listOf(todoRow("t_u", "长期无期限")),
+            displayConfig = OngoingDisplayConfig(showUndatedTodos = false),
+        )
+        assertNull(hideUndated.quickCompleteTodoId)
+        assertFalse(hideUndated.expandedText.contains("长期无期限"))
+
+        val hideDetails = TimetableOngoingNotification.buildNotificationContent(
+            config = cfg,
+            now = LocalDateTime.of(2026, 9, 7, 7, 45),
+            displayConfig = OngoingDisplayConfig(showRoomAndTeacher = false),
+        )
+        assertFalse(hideDetails.expandedText.contains("教A-201"))
+        assertFalse(hideDetails.expandedText.contains("张老师"))
+    }
 }

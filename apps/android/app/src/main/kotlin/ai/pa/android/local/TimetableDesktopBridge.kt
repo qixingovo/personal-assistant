@@ -14,6 +14,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.provider.CalendarContract
+import android.provider.Settings
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
@@ -47,6 +48,13 @@ internal object TimetableDesktopStateBus {
     }
 }
 
+internal data class OngoingDisplayConfig(
+    val displayMode: String = "both", // "both" | "courses_only" | "todos_only"
+    val showUndatedTodos: Boolean = true,
+    val showRoomAndTeacher: Boolean = true,
+    val showLiveCountdown: Boolean = true,
+)
+
 internal object TimetableDesktopPrefs {
     private const val PREFS_NAME = "pa_timetable_desktop_bridge"
     private const val KEY_ONGOING_ENABLED = "ongoing_enabled"
@@ -58,6 +66,10 @@ internal object TimetableDesktopPrefs {
     private const val KEY_SYNCED_TODO_EVENT_IDS = "synced_todo_event_ids"
     private const val KEY_LAST_TODO_SYNC_COUNT = "last_todo_sync_count"
     private const val KEY_LAST_TODO_FINGERPRINT = "last_todo_calendar_fingerprint"
+    private const val KEY_ONGOING_DISPLAY_MODE = "ongoing_display_mode"
+    private const val KEY_ONGOING_SHOW_UNDATED = "ongoing_show_undated"
+    private const val KEY_ONGOING_SHOW_ROOM_TEACHER = "ongoing_show_room_teacher"
+    private const val KEY_ONGOING_LIVE_COUNTDOWN = "ongoing_live_countdown"
 
     data class Snapshot(
         val ongoingEnabled: Boolean = false,
@@ -66,10 +78,40 @@ internal object TimetableDesktopPrefs {
         val lastCalendarName: String = "",
         val autoSyncTodosToCalendar: Boolean = true,
         val lastTodoSyncCount: Int = 0,
+        val ongoingConfig: OngoingDisplayConfig = OngoingDisplayConfig(),
     )
 
     private fun prefs(context: Context) =
         (context.applicationContext ?: context).getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    fun loadOngoingConfig(context: Context): OngoingDisplayConfig {
+        val p = prefs(context)
+        val rawMode = p.getString(KEY_ONGOING_DISPLAY_MODE, "both").orEmpty()
+        val mode = if (rawMode in setOf("both", "courses_only", "todos_only")) rawMode else "both"
+        return OngoingDisplayConfig(
+            displayMode = mode,
+            showUndatedTodos = p.getBoolean(KEY_ONGOING_SHOW_UNDATED, true),
+            showRoomAndTeacher = p.getBoolean(KEY_ONGOING_SHOW_ROOM_TEACHER, true),
+            showLiveCountdown = p.getBoolean(KEY_ONGOING_LIVE_COUNTDOWN, true),
+        )
+    }
+
+    fun updateOngoingConfig(
+        context: Context,
+        transform: (OngoingDisplayConfig) -> OngoingDisplayConfig,
+    ): OngoingDisplayConfig {
+        val next = transform(loadOngoingConfig(context))
+        val cleanMode = if (next.displayMode in setOf("both", "courses_only", "todos_only")) next.displayMode else "both"
+        val normalized = next.copy(displayMode = cleanMode)
+        prefs(context).edit()
+            .putString(KEY_ONGOING_DISPLAY_MODE, normalized.displayMode)
+            .putBoolean(KEY_ONGOING_SHOW_UNDATED, normalized.showUndatedTodos)
+            .putBoolean(KEY_ONGOING_SHOW_ROOM_TEACHER, normalized.showRoomAndTeacher)
+            .putBoolean(KEY_ONGOING_LIVE_COUNTDOWN, normalized.showLiveCountdown)
+            .apply()
+        TimetableDesktopStateBus.notifyChanged()
+        return normalized
+    }
 
     fun loadSnapshot(context: Context): Snapshot {
         val p = prefs(context)
@@ -80,6 +122,7 @@ internal object TimetableDesktopPrefs {
             lastCalendarName = p.getString(KEY_CALENDAR_NAME, "").orEmpty(),
             autoSyncTodosToCalendar = p.getBoolean(KEY_AUTO_SYNC_TODOS, true),
             lastTodoSyncCount = p.getInt(KEY_LAST_TODO_SYNC_COUNT, 0),
+            ongoingConfig = loadOngoingConfig(context),
         )
     }
 
@@ -669,133 +712,244 @@ internal object TimetableDesktopSyncCoordinator {
 
 class TimetableOngoingActionReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
+        val appCtx = context.applicationContext ?: context
         when (intent.action) {
             TimetableOngoingNotification.ACTION_ONGOING_REFRESH -> {
-                TimetableWidgets.refreshAll(context)
+                val pendingResult = goAsync()
+                CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+                    try {
+                        TimetableWidgets.refreshAll(appCtx)
+                    } finally {
+                        pendingResult.finish()
+                    }
+                }
             }
             TimetableOngoingNotification.ACTION_ONGOING_DISMISS -> {
-                TimetableOngoingNotification.setEnabled(context, false)
+                TimetableOngoingNotification.setEnabled(appCtx, false)
+            }
+            TimetableOngoingNotification.ACTION_ONGOING_COMPLETE_TODO -> {
+                val todoId = intent.getStringExtra(TimetableOngoingNotification.EXTRA_TODO_ID).orEmpty()
+                if (todoId.isBlank()) return
+                val todoTitle = intent.getStringExtra(TimetableOngoingNotification.EXTRA_TODO_TITLE).orEmpty()
+                val pendingResult = goAsync()
+                CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+                    try {
+                        val store = LocalStore(appCtx)
+                        runCatching { store.setTodoDone(todoId, true) }
+                        val rs = ReminderSettings(appCtx)
+                        rs.clearTodoSnooze(todoId)
+                        rs.appendLog("待办", todoTitle.ifBlank { todoId }, "常驻通知栏一键完成")
+                        InAppReminderBus.dismissForItem(ReminderKind.TODO, todoId)
+                        SystemOverlayReminderBubble.dismissForItem(ReminderKind.TODO, todoId)
+                        InAppReminderBus.notifyDataChanged()
+                        TimetableWidgets.refreshAll(appCtx)
+                        LocalReminderScheduler.syncAll(appCtx, store)
+                    } finally {
+                        pendingResult.finish()
+                    }
+                }
             }
         }
     }
 }
 
 internal object TimetableOngoingNotification {
-    const val CHANNEL_TIMETABLE_ONGOING = "pa_timetable_ongoing_v1"
+    private const val LEGACY_CHANNEL_TIMETABLE_ONGOING = "pa_timetable_ongoing_v1"
+    const val CHANNEL_TIMETABLE_ONGOING = "pa_timetable_ongoing_v2"
     const val NOTIFICATION_ID = 46_201
     const val ACTION_ONGOING_REFRESH = "ai.pa.android.local.ACTION_TIMETABLE_ONGOING_REFRESH"
     const val ACTION_ONGOING_DISMISS = "ai.pa.android.local.ACTION_TIMETABLE_ONGOING_DISMISS"
+    const val ACTION_ONGOING_COMPLETE_TODO = "ai.pa.android.local.ACTION_TIMETABLE_ONGOING_COMPLETE_TODO"
+    const val EXTRA_TODO_ID = "extra_ongoing_todo_id"
+    const val EXTRA_TODO_TITLE = "extra_ongoing_todo_title"
 
     data class OngoingNotificationContent(
         val title: String,
         val summaryText: String,
         val expandedText: String,
+        val inboxLines: List<String> = emptyList(),
+        val inboxSummary: String = "",
+        val countdownTargetMillis: Long? = null,
+        val countdownLabel: String = "",
+        val quickCompleteTodoId: String? = null,
+        val quickCompleteTodoTitle: String? = null,
     )
+
+    private fun capInboxLines(allLines: List<String>): List<String> {
+        if (allLines.size <= 7) return allLines
+        return allLines.take(6) + "还有 ${allLines.size - 6} 项安排，点击查看全部"
+    }
 
     internal fun buildNotificationContent(
         config: TimetableConfig,
         now: LocalDateTime = LocalDateTime.now(),
         rawTodos: List<JsonObject> = emptyList(),
+        displayConfig: OngoingDisplayConfig = OngoingDisplayConfig(),
+        zone: ZoneId = ZoneId.systemDefault(),
     ): OngoingNotificationContent {
+        val includeCourses = displayConfig.displayMode != "todos_only"
+        val includeTodos = displayConfig.displayMode != "courses_only"
         val today = now.toLocalDate()
-        val parsedTodos = TimetableTodoPlanner.parsePendingTodos(rawTodos, today, now.toLocalTime())
-        val todoPlan = TimetableTodoPlanner.planForDayAndWeek(parsedTodos, today)
+        val parsedTodos = if (includeTodos) {
+            TimetableTodoPlanner.parsePendingTodos(rawTodos, today, now.toLocalTime(), zone)
+        } else emptyList()
+        val rawPlan = TimetableTodoPlanner.planForDayAndWeek(parsedTodos, today)
+        val visibleUndated = if (displayConfig.showUndatedTodos) rawPlan.undated else emptyList()
+        val pendingTodoCount = if (!includeTodos) 0 else {
+            rawPlan.timedForDate.size + rawPlan.overdue.size + rawPlan.allDayForDate.size + visibleUndated.size
+        }
 
-        if (config.courses.isEmpty() && todoPlan.totalPendingCount == 0) {
+        val quickTodo = if (!includeTodos) null else {
+            rawPlan.timedForDate.firstOrNull()
+                ?: rawPlan.overdue.firstOrNull()
+                ?: rawPlan.allDayForDate.firstOrNull()
+                ?: visibleUndated.firstOrNull()
+        }
+
+        if ((!includeCourses || config.courses.isEmpty()) && pendingTodoCount == 0) {
+            val emptyTitle = if (displayConfig.displayMode == "todos_only") "今日待办已清零" else "课表与待办尚未导入"
+            val emptySummary = if (displayConfig.displayMode == "todos_only") {
+                "暂无未完成待办，点击进入查看"
+            } else {
+                "点击进入「课程表」导入课表或添加待办事项"
+            }
+            val emptyLine = if (displayConfig.displayMode == "todos_only") {
+                "当前没有待完成的待办事项，点击打开日程与待办。"
+            } else {
+                "当前还没有课程和待办数据，导入后将在这里常驻显示今日安排与待办清单。"
+            }
             return OngoingNotificationContent(
-                title = "课表与待办尚未导入",
-                summaryText = "点击进入「课程表」导入课表或添加待办事项",
-                expandedText = "当前还没有课程和待办数据，导入后将在这里常驻显示今日安排与待办清单。",
+                title = emptyTitle,
+                summaryText = emptySummary,
+                expandedText = emptyLine,
+                inboxLines = listOf(emptyLine),
+                inboxSummary = "个人助理常驻日程",
             )
         }
 
         val week = TimetableCalculator.currentWeekNumber(config, today)
-        val todaySessions = TimetableCalculator.sessionsForDate(config, today)
-        val (highlight, isOngoing) = TimetableCalculator.nextOrOngoingSession(config, now)
+        val todaySessions = if (includeCourses) TimetableCalculator.sessionsForDate(config, today) else emptyList()
+        val (highlight, isOngoing) = if (includeCourses) TimetableCalculator.nextOrOngoingSession(config, now) else (null to false)
         val tomorrow = today.plusDays(1)
-        val tomorrowSessions = TimetableCalculator.sessionsForDate(config, tomorrow)
-        val showTomorrowPreview = todaySessions.isNotEmpty() && highlight == null
+        val tomorrowSessions = if (includeCourses) TimetableCalculator.sessionsForDate(config, tomorrow) else emptyList()
+        val showTomorrowPreview = includeCourses && todaySessions.isNotEmpty() && highlight == null
 
         fun formatClassRow(s: ResolvedClassSession): String {
-            val room = if (s.entry.room.isNotBlank()) " · ${s.entry.room}" else ""
-            return "${s.startLabel}-${s.endLabel}  ${s.entry.name}$room"
+            val details = if (displayConfig.showRoomAndTeacher) {
+                listOfNotNull(
+                    s.entry.room.takeIf { it.isNotBlank() },
+                    s.entry.teacher.takeIf { it.isNotBlank() },
+                ).joinToString(" · ")
+            } else ""
+            val suffix = if (details.isNotBlank()) " · $details" else ""
+            return "${s.startLabel}-${s.endLabel}  ${s.entry.name}$suffix"
         }
 
         fun appendTodoFooter(lines: MutableList<String>) {
-            for (item in todoPlan.overdue) {
+            if (!includeTodos) return
+            for (item in rawPlan.overdue) {
                 lines += "[${item.dueLabel}] ${item.title}"
             }
-            for (item in todoPlan.allDayForDate) {
+            for (item in rawPlan.allDayForDate) {
                 lines += "[今日待办] ${item.title}"
             }
-            val undatedShown = todoPlan.undated.take(3)
+            val undatedShown = visibleUndated.take(3)
             for (item in undatedShown) {
                 lines += "[待办] ${item.title}"
             }
-            if (todoPlan.undated.size > 3) {
-                lines += "还有 ${todoPlan.undated.size - 3} 条无期限待办"
+            if (visibleUndated.size > 3) {
+                lines += "还有 ${visibleUndated.size - 3} 条无期限待办"
             }
         }
 
-        fun buildMergedTodayLines(sessions: List<ResolvedClassSession>): String {
+        fun buildMergedTodayLines(sessions: List<ResolvedClassSession>): List<String> {
             val timeline = mutableListOf<Pair<LocalTime, String>>()
             for (s in sessions) {
                 timeline += s.startTime to formatClassRow(s)
             }
-            for (t in todoPlan.timedForDate) {
-                val time = t.dueTime ?: LocalTime.MAX
-                timeline += time to "[待办 ${t.dueLabel}] ${t.title}"
+            if (includeTodos) {
+                for (t in rawPlan.timedForDate) {
+                    val time = t.dueTime ?: LocalTime.MAX
+                    timeline += time to "[待办 ${t.dueLabel}] ${t.title}"
+                }
             }
             val lines = timeline
                 .sortedBy { it.first }
                 .map { it.second }
                 .toMutableList()
             appendTodoFooter(lines)
-            return lines.joinToString("\n")
+            return lines
         }
 
-        val pendingTodoCount = todoPlan.totalPendingCount
+        val nextTimedTodo = if (includeTodos) rawPlan.timedForDate.firstOrNull() else null
+        val (countdownTargetMillis, countdownLabel) = when {
+            !displayConfig.showLiveCountdown -> null to ""
+            includeCourses && highlight != null && isOngoing -> {
+                today.atTime(highlight.endTime).atZone(zone).toInstant().toEpochMilli() to "距下课"
+            }
+            includeCourses && highlight != null -> {
+                today.atTime(highlight.startTime).atZone(zone).toInstant().toEpochMilli() to "距上课"
+            }
+            nextTimedTodo?.dueTime != null -> {
+                today.atTime(nextTimedTodo.dueTime).atZone(zone).toInstant().toEpochMilli() to "距待办"
+            }
+            else -> null to ""
+        }
+
         val todoBadgeSuffix = if (pendingTodoCount > 0) " · ${pendingTodoCount}项待办" else ""
 
-        if (highlight != null) {
-            val room = if (highlight.entry.room.isNotBlank()) " · ${highlight.entry.room}" else ""
+        if (includeCourses && highlight != null) {
+            val roomSuffix = if (displayConfig.showRoomAndTeacher && highlight.entry.room.isNotBlank()) " · ${highlight.entry.room}" else ""
             val title = if (isOngoing) {
-                "上课中：${highlight.entry.name}$room"
+                "上课中：${highlight.entry.name}$roomSuffix"
             } else {
                 val mins = ChronoUnit.MINUTES.between(now.toLocalTime(), highlight.startTime).coerceAtLeast(0L)
                 val waitLabel = if (mins < 60L) "${mins}分后" else "${mins / 60}小时后"
-                "下节($waitLabel)：${highlight.entry.name}$room"
+                "下节($waitLabel)：${highlight.entry.name}$roomSuffix"
             }
             val startIdx = todaySessions.indexOfFirst { it.entry.id == highlight.entry.id && it.startTime == highlight.startTime }
             val remaining = if (startIdx > 0) todaySessions.drop(startIdx) else todaySessions
-            val summaryText = "${highlight.startLabel}-${highlight.endLabel} · 今日${todaySessions.size}节课$todoBadgeSuffix"
-            val expandedText = buildMergedTodayLines(remaining)
-            return OngoingNotificationContent(title, summaryText, expandedText)
+            val countdownBit = if (countdownLabel.isNotBlank()) " · $countdownLabel" else ""
+            val summaryText = "${highlight.startLabel}-${highlight.endLabel}$countdownBit · 今日${todaySessions.size}节课$todoBadgeSuffix"
+            val allLines = buildMergedTodayLines(remaining)
+            return OngoingNotificationContent(
+                title = title,
+                summaryText = summaryText,
+                expandedText = allLines.joinToString("\n"),
+                inboxLines = capInboxLines(allLines),
+                inboxSummary = "第${week}周 · 今日${todaySessions.size}节课$todoBadgeSuffix",
+                countdownTargetMillis = countdownTargetMillis,
+                countdownLabel = countdownLabel,
+                quickCompleteTodoId = quickTodo?.id,
+                quickCompleteTodoTitle = quickTodo?.title,
+            )
         }
 
-        val prioritizedTodayTodo = todoPlan.timedForDate.firstOrNull()
-            ?: todoPlan.overdue.firstOrNull()
-            ?: todoPlan.allDayForDate.firstOrNull()
-            ?: todoPlan.undated.firstOrNull()
-
-        if (prioritizedTodayTodo != null) {
+        if (quickTodo != null) {
             val titlePrefix = if (showTomorrowPreview) "今日课程已结束 · " else ""
-            val title = "${titlePrefix}待办(${pendingTodoCount})：${prioritizedTodayTodo.title}"
+            val title = "${titlePrefix}待办(${pendingTodoCount})：${quickTodo.title}"
             val summaryText = buildString {
-                append(prioritizedTodayTodo.dueLabel)
+                append(quickTodo.dueLabel)
+                if (countdownLabel.isNotBlank()) append(" · $countdownLabel")
                 if (pendingTodoCount > 1) append(" · 共 ${pendingTodoCount} 项待办")
                 if (showTomorrowPreview && tomorrowSessions.isNotEmpty()) append(" · 明日${tomorrowSessions.size}节课")
             }
-            val lines = buildMergedTodayLines(emptyList()).let { existing ->
-                val out = mutableListOf<String>()
-                if (existing.isNotBlank()) out += existing
-                if (showTomorrowPreview && tomorrowSessions.isNotEmpty()) {
-                    out += "—— 明日课程预览 ——"
-                    out += tomorrowSessions.take(3).joinToString("\n") { formatClassRow(it) }
-                }
-                out.joinToString("\n")
+            val allLines = buildMergedTodayLines(emptyList()).toMutableList()
+            if (showTomorrowPreview && tomorrowSessions.isNotEmpty()) {
+                allLines += "—— 明日课程预览 ——"
+                allLines += tomorrowSessions.take(3).map { formatClassRow(it) }
             }
-            return OngoingNotificationContent(title, summaryText, lines)
+            return OngoingNotificationContent(
+                title = title,
+                summaryText = summaryText,
+                expandedText = allLines.joinToString("\n"),
+                inboxLines = capInboxLines(allLines),
+                inboxSummary = if (includeCourses) "第${week}周 · 待办 ${pendingTodoCount} 项" else "待办 ${pendingTodoCount} 项",
+                countdownTargetMillis = countdownTargetMillis,
+                countdownLabel = countdownLabel,
+                quickCompleteTodoId = quickTodo.id,
+                quickCompleteTodoTitle = quickTodo.title,
+            )
         }
 
         if (showTomorrowPreview) {
@@ -805,37 +959,49 @@ internal object TimetableOngoingNotification {
                 "明日全天无课，好好休息"
             } else {
                 val first = tomorrowSessions.first()
-                val room = if (first.entry.room.isNotBlank()) " · ${first.entry.room}" else ""
+                val room = if (displayConfig.showRoomAndTeacher && first.entry.room.isNotBlank()) " · ${first.entry.room}" else ""
                 "明日共 ${tomorrowSessions.size} 节 · 首节 ${first.startLabel} ${first.entry.name}$room"
             }
-            val expandedText = if (tomorrowSessions.isEmpty()) {
-                "明日全天无课。"
+            val allLines = if (tomorrowSessions.isEmpty()) {
+                listOf("明日全天无课。")
             } else {
-                tomorrowSessions.joinToString("\n") { formatClassRow(it) }
+                tomorrowSessions.map { formatClassRow(it) }
             }
-            return OngoingNotificationContent(title, summaryText, expandedText)
+            return OngoingNotificationContent(
+                title = title,
+                summaryText = summaryText,
+                expandedText = allLines.joinToString("\n"),
+                inboxLines = capInboxLines(allLines),
+                inboxSummary = "明日第${tomorrowWeek}周 · 共${tomorrowSessions.size}节",
+            )
         }
 
+        val freeTitle = "今日无课 · ${weekdayLabelCn(today.dayOfWeek.value)} 第${week}周"
+        val freeSummary = if (tomorrowSessions.isEmpty()) "今日全天无课，点击查看整周课表" else "今日无课，明日有 ${tomorrowSessions.size} 节课"
+        val allLines = if (tomorrowSessions.isEmpty()) {
+            listOf("今日全天无课，点击打开完整课程表。")
+        } else {
+            listOf("明日课程预览：") + tomorrowSessions.map { formatClassRow(it) }
+        }
         return OngoingNotificationContent(
-            title = "今日无课 · ${weekdayLabelCn(today.dayOfWeek.value)} 第${week}周",
-            summaryText = if (tomorrowSessions.isEmpty()) "今日全天无课，点击查看整周课表" else "今日无课，明日有 ${tomorrowSessions.size} 节课",
-            expandedText = if (tomorrowSessions.isEmpty()) {
-                "今日全天无课，点击打开完整课程表。"
-            } else {
-                "明日课程预览：\n" + tomorrowSessions.joinToString("\n") { formatClassRow(it) }
-            },
+            title = freeTitle,
+            summaryText = freeSummary,
+            expandedText = allLines.joinToString("\n"),
+            inboxLines = capInboxLines(allLines),
+            inboxSummary = "第${week}周 · ${weekdayLabelCn(today.dayOfWeek.value)}",
         )
     }
 
     fun ensureChannel(context: Context) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
         val mgr = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+        runCatching { mgr.deleteNotificationChannel(LEGACY_CHANNEL_TIMETABLE_ONGOING) }
         val channel = NotificationChannel(
             CHANNEL_TIMETABLE_ONGOING,
             "通知栏与锁屏常驻课表",
-            NotificationManager.IMPORTANCE_LOW,
+            NotificationManager.IMPORTANCE_DEFAULT,
         ).apply {
-            description = "静音展示今日及下一节课与待办时间安排，可在锁屏与下拉通知栏直接查看，不响铃不震动。"
+            description = "静音高可见展示今日课程、实时倒计时与待办清单，可在锁屏与通知栏顶部常驻查看，不响铃不震动。"
             setSound(null, null)
             enableVibration(false)
             enableLights(false)
@@ -843,6 +1009,32 @@ internal object TimetableOngoingNotification {
             lockscreenVisibility = Notification.VISIBILITY_PUBLIC
         }
         mgr.createNotificationChannel(channel)
+    }
+
+    fun openOngoingChannelSettings(context: Context): Pair<Boolean, String> {
+        val appCtx = context.applicationContext ?: context
+        ensureChannel(appCtx)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val channelIntent = Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS).apply {
+                putExtra(Settings.EXTRA_APP_PACKAGE, appCtx.packageName)
+                putExtra(Settings.EXTRA_CHANNEL_ID, CHANNEL_TIMETABLE_ONGOING)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            if (channelIntent.resolveActivity(appCtx.packageManager) != null &&
+                runCatching { appCtx.startActivity(channelIntent) }.isSuccess
+            ) {
+                return true to "已打开常驻课表通知渠道设置，请确认开启「锁屏显示 / 悬浮窗外显示」，设为静音即可置顶不打扰。"
+            }
+        }
+        val appNotifIntent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+            putExtra(Settings.EXTRA_APP_PACKAGE, appCtx.packageName)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return if (runCatching { appCtx.startActivity(appNotifIntent) }.isSuccess) {
+            true to "已打开系统通知权限设置页，请找到「通知栏与锁屏常驻课表」允许锁屏显示。"
+        } else {
+            false to "无法自动跳转系统通知设置，请在系统设置 → 通知与状态栏 → 个人助理中开启锁屏通知。"
+        }
     }
 
     fun setEnabled(context: Context, enabled: Boolean): Pair<Boolean, String> {
@@ -854,7 +1046,7 @@ internal object TimetableOngoingNotification {
         if (enabled) {
             syncIfEnabled(appCtx)
             TimetableWidgets.scheduleNextAutoRefresh(appCtx)
-            return true to "已开启通知栏与锁屏常驻课表与待办，状态将准点静默刷新。"
+            return true to "已开启通知栏与锁屏常驻课表与待办，支持实时倒计时与通知栏一键完成待办。"
         } else {
             runCatching { NotificationManagerCompat.from(appCtx).cancel(NOTIFICATION_ID) }
             if (TimetableWidgets.placementStatus(appCtx).totalCount == 0) {
@@ -875,7 +1067,8 @@ internal object TimetableOngoingNotification {
         ensureChannel(appCtx)
         val config = TimetableStore(appCtx).load()
         val todos = preloadedTodos ?: TimetableTodoPlanner.loadPendingTodos(appCtx)
-        val content = buildNotificationContent(config, rawTodos = todos)
+        val displayConfig = TimetableDesktopPrefs.loadOngoingConfig(appCtx)
+        val content = buildNotificationContent(config, rawTodos = todos, displayConfig = displayConfig)
 
         val openIntent = LocalReminderScheduler.buildLaunchIntent(
             appCtx,
@@ -900,22 +1093,64 @@ internal object TimetableOngoingNotification {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
 
-        val notification = NotificationCompat.Builder(appCtx, CHANNEL_TIMETABLE_ONGOING)
+        val inboxStyle = NotificationCompat.InboxStyle()
+            .setBigContentTitle(content.title)
+        if (content.inboxSummary.isNotBlank()) {
+            inboxStyle.setSummaryText(content.inboxSummary)
+        }
+        val lines = content.inboxLines.ifEmpty {
+            content.expandedText.lines().filter { it.isNotBlank() }
+        }
+        for (line in lines) {
+            inboxStyle.addLine(line)
+        }
+
+        val builder = NotificationCompat.Builder(appCtx, CHANNEL_TIMETABLE_ONGOING)
             .setSmallIcon(R.drawable.ic_appica_calendar_event)
             .setContentTitle(content.title)
             .setContentText(content.summaryText)
-            .setStyle(NotificationCompat.BigTextStyle().bigText(content.expandedText))
+            .setStyle(inboxStyle)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setSilent(true)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
             .setCategory(NotificationCompat.CATEGORY_STATUS)
             .setContentIntent(contentPi)
+
+        val targetMillis = content.countdownTargetMillis
+        if (targetMillis != null && targetMillis > System.currentTimeMillis()) {
+            builder
+                .setWhen(targetMillis)
+                .setShowWhen(true)
+                .setUsesChronometer(true)
+                .setChronometerCountDown(true)
+        } else {
+            builder
+                .setShowWhen(false)
+                .setUsesChronometer(false)
+        }
+
+        val quickTodoId = content.quickCompleteTodoId
+        if (!quickTodoId.isNullOrBlank()) {
+            val shortTitle = content.quickCompleteTodoTitle.orEmpty().trim().take(6).ifBlank { "待办" }
+            val completePi = PendingIntent.getBroadcast(
+                appCtx,
+                46_205,
+                Intent(appCtx, TimetableOngoingActionReceiver::class.java).apply {
+                    action = ACTION_ONGOING_COMPLETE_TODO
+                    putExtra(EXTRA_TODO_ID, quickTodoId)
+                    putExtra(EXTRA_TODO_TITLE, content.quickCompleteTodoTitle.orEmpty())
+                },
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            builder.addAction(0, "✓ 完成：$shortTitle", completePi)
+        }
+
+        builder
             .addAction(0, "刷新", refreshPi)
             .addAction(0, "关闭常驻", dismissPi)
-            .build()
 
-        runCatching { NotificationManagerCompat.from(appCtx).notify(NOTIFICATION_ID, notification) }
+        runCatching { NotificationManagerCompat.from(appCtx).notify(NOTIFICATION_ID, builder.build()) }
     }
 }

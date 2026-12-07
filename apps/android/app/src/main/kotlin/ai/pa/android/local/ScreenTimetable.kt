@@ -699,47 +699,112 @@ internal fun TimetableScreen(
                 HorizontalDivider(color = TodayPalette.BorderSubtle)
 
                 // Section B: Ongoing Lockscreen / Notification Shade Card
-                Row(
-                    Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Column(Modifier.weight(1f).padding(end = 8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text(
-                            "② 通知栏 / 锁屏常驻今日课表",
-                            style = MaterialTheme.typography.labelLarge,
-                            fontWeight = FontWeight.SemiBold,
-                            color = TodayPalette.Ink,
-                        )
-                        Text(
-                            "静音无震动，同时展示今日课程、定时待办与逾期/未完成待办，下拉通知栏或锁屏即可查看。",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = TodayPalette.Muted,
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(Modifier.weight(1f).padding(end = 8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                "② 通知栏 / 锁屏常驻今日课表",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.SemiBold,
+                                color = TodayPalette.Ink,
+                            )
+                            Text(
+                                "静音高可见常驻（不响铃不震动），支持锁屏实时倒计时与下拉一键完成待办。",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = TodayPalette.Muted,
+                            )
+                        }
+                        Switch(
+                            checked = bridgeSnapshot.ongoingEnabled,
+                            onCheckedChange = { checked ->
+                                if (checked) {
+                                    val notifEnabled = NotificationManagerCompat.from(context).areNotificationsEnabled()
+                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !notifEnabled) {
+                                        notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                    } else {
+                                        val (ok, msg) = TimetableOngoingNotification.setEnabled(context, true)
+                                        notice = msg
+                                        if (!ok) {
+                                            val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                                                putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+                                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                            }
+                                            runCatching { context.startActivity(intent) }
+                                        }
+                                    }
+                                } else {
+                                    notice = TimetableOngoingNotification.setEnabled(context, false).second
+                                }
+                            },
                         )
                     }
-                    Switch(
-                        checked = bridgeSnapshot.ongoingEnabled,
-                        onCheckedChange = { checked ->
-                            if (checked) {
-                                val notifEnabled = NotificationManagerCompat.from(context).areNotificationsEnabled()
-                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !notifEnabled) {
-                                    notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                                } else {
-                                    val (ok, msg) = TimetableOngoingNotification.setEnabled(context, true)
-                                    notice = msg
-                                    if (!ok) {
-                                        val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
-                                            putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
-                                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                        }
-                                        runCatching { context.startActivity(intent) }
-                                    }
-                                }
-                            } else {
-                                notice = TimetableOngoingNotification.setEnabled(context, false).second
+
+                    if (bridgeSnapshot.ongoingEnabled) {
+                        val ongoingCfg = bridgeSnapshot.ongoingConfig
+                        fun updateOngoing(transform: (OngoingDisplayConfig) -> OngoingDisplayConfig) {
+                            TimetableDesktopPrefs.updateOngoingConfig(context, transform)
+                            TimetableOngoingNotification.syncIfEnabled(context, pendingTodos)
+                        }
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Text("显示：", style = MaterialTheme.typography.labelSmall, color = TodayPalette.InkSecondary)
+                            listOf("both" to "课表+待办", "courses_only" to "仅课表", "todos_only" to "仅待办").forEach { (mode, label) ->
+                                FilterChip(
+                                    selected = ongoingCfg.displayMode == mode,
+                                    onClick = { updateOngoing { it.copy(displayMode = mode) } },
+                                    label = { Text(label, fontSize = 11.sp) },
+                                )
                             }
-                        },
-                    )
+                        }
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            FilterChip(
+                                selected = ongoingCfg.showUndatedTodos,
+                                onClick = { updateOngoing { it.copy(showUndatedTodos = !it.showUndatedTodos) } },
+                                label = { Text("含无期限待办", fontSize = 11.sp) },
+                            )
+                            FilterChip(
+                                selected = ongoingCfg.showRoomAndTeacher,
+                                onClick = { updateOngoing { it.copy(showRoomAndTeacher = !it.showRoomAndTeacher) } },
+                                label = { Text("教室与老师", fontSize = 11.sp) },
+                            )
+                            FilterChip(
+                                selected = ongoingCfg.showLiveCountdown,
+                                onClick = { updateOngoing { it.copy(showLiveCountdown = !it.showLiveCountdown) } },
+                                label = { Text("实时倒计时", fontSize = 11.sp) },
+                            )
+                        }
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            TextButton(
+                                onClick = { notice = TimetableOngoingNotification.openOngoingChannelSettings(context).second },
+                                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
+                            ) {
+                                Text("锁屏未显示？去通知渠道设置 ›", fontSize = 12.sp)
+                            }
+                            TextButton(
+                                onClick = {
+                                    TimetableOngoingNotification.syncIfEnabled(context, pendingTodos)
+                                    notice = "已立即刷新通知栏常驻卡片。"
+                                },
+                                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
+                            ) {
+                                Text("立即刷新通知", fontSize = 12.sp)
+                            }
+                        }
+                    }
                 }
             }
         }
